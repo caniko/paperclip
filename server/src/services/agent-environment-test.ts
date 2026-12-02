@@ -657,7 +657,10 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
   }
 
 
-  async function testAtlasEnvironment(agent: Parameters<typeof atlasAdmissionForAgent>[0]) {
+  async function testAtlasEnvironment(
+    agent: Parameters<typeof atlasAdmissionForAgent>[0],
+    options?: { lifecycleVersion?: number },
+  ): Promise<AdapterEnvironmentTestResult | null> {
     const binding = atlasAdmissionForAgent(agent, agent.companyId);
     if (!binding) throw forbidden("No qualified Atlas test binding");
     const { environment, lease } = await acquireAtlasExecution({ environments: environmentsSvc, binding, runId: null, issueId: null });
@@ -666,6 +669,9 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
       try {
         const [currentAgent] = await db.select().from(agents)
           .where(and(eq(agents.id, binding.agentId), eq(agents.companyId, binding.companyId)));
+        if (options?.lifecycleVersion !== undefined && currentAgent?.lifecycleVersion !== options.lifecycleVersion) {
+          return null;
+        }
         if (!currentAgent || atlasAdmissionForAgent(currentAgent, binding.companyId) !== binding) {
           throw forbidden("No qualified Atlas agent execution binding");
         }

@@ -77,9 +77,22 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
   const secrets = secretService(db);
   const environments = environmentService(db);
   async function verify(snapshot: LifecycleAgent): Promise<"complete" | "pending" | "waiting"> {
-    if (atlasExecutionPolicy()) throw forbidden("Atlas requires a qualified saved agent for runtime tests");
-    const [agent] = await db.select().from(agents).where(and(eq(agents.id, snapshot.id), eq(agents.lifecycleVersion, snapshot.lifecycleVersion)));
+    const policy = atlasExecutionPolicy();
+    if (policy && !policy.admissions.some((row) => row.companyId === snapshot.companyId && row.agentId === snapshot.id)) {
+      throw forbidden("Atlas requires a qualified saved agent for runtime tests");
+    }
+    const [agent] = await db.select().from(agents).where(and(
+      eq(agents.id, snapshot.id),
+      eq(agents.companyId, snapshot.companyId),
+      eq(agents.lifecycleVersion, snapshot.lifecycleVersion),
+    ));
     if (!agent) return "pending";
+    if (policy) {
+      const result = await tests.testAtlasEnvironment(agent, { lifecycleVersion: snapshot.lifecycleVersion });
+      if (!result) return "pending";
+      assertHarnessTestPassed(result);
+      return "complete";
+    }
     if (agent.adapterType === "paperclip_runner" && ["openai_dot", "grok_bot"].includes(String(agent.adapterConfig.provider))) {
       const binding = await dotRunnerBroker(db).bindingForAgent(agent.companyId, agent.id);
       return binding?.status === "ready" && binding.wakeVerified && binding.id === agent.adapterConfig[agent.adapterConfig.provider === "grok_bot" ? "externalBindingId" : "dotBindingId"] ? "complete" : "pending";

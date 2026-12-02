@@ -4,11 +4,12 @@ import os from "node:os";
 import path from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { eq } from "drizzle-orm";
-import { agents, aiProviderDefaults, companies, companyMemberships, connectionGrants, createDb, environments, plugins } from "@paperclipai/db";
+import { agents, aiProviderDefaults, companies, companyMemberships, connectionGrants, createDb, environmentLeases, environments, plugins } from "@paperclipai/db";
 import type { AdapterEnvironmentTestResult } from "@paperclipai/adapter-utils";
 import { agentHarnessVerificationService } from "../services/agent-harness-verification.js";
 import * as serverAdapters from "../adapters/index.js";
 import * as environmentTests from "../services/agent-environment-test.js";
+import * as environmentServices from "../services/environments.js";
 import { aiConnectionService } from "../services/ai-connections.js";
 import { secretService } from "../services/secrets.js";
 import { readAiConnectionConfigurationFailure } from "../services/ai-connection-configuration-failure.js";
@@ -36,7 +37,22 @@ describePostgres("saved harness account preflight", () => {
   const release = vi.fn<(status?: "released" | "failed") => Promise<void>>();
   const allocate = vi.fn<ReturnType<typeof realEnvironmentTests>["resolveAdapterTestExecutionContext"]>();
   const probe = vi.fn<ReturnType<typeof realEnvironmentTests>["testManagedEnvironment"]>();
+  const testAtlasEnvironment = vi.fn<ReturnType<typeof realEnvironmentTests>["testAtlasEnvironment"]>();
   const verify = () => agentHarnessVerificationService(db, {} as PluginWorkerManager).verify(agent);
+
+  function atlasAdmission() {
+    return {
+      companyId: agent.companyId, agentId: agent.id, environmentId: randomUUID(),
+      adapterType: "opencode_local", workspaceClass: "copy-scratch", command: "/fixture/opencode",
+      standalone: true, model: "openai/gpt-4.1", variant: "high", sshExecutable: "/fixture/ssh",
+      host: "127.0.0.1", port: 2222, username: "worker", remoteWorkspacePath: "/fixture/workspace",
+      privateKeyCredential: "atlas-key", hostKey: `ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI${"A".repeat(43)}`,
+    } satisfies deploymentRuntime.AtlasAdmission;
+  }
+
+  function useAtlasPolicy(...admissions: deploymentRuntime.AtlasAdmission[]) {
+    vi.spyOn(deploymentRuntime, "atlasExecutionPolicy").mockReturnValue({ admissions, home, credentialFiles: {} });
+  }
 
   beforeAll(async () => {
     home = await realpath(await mkdtemp(path.join(os.tmpdir(), "paperclip-harness-preflight-")));
@@ -52,11 +68,13 @@ describePostgres("saved harness account preflight", () => {
       executionTarget: null, environmentName: "Fixture execution target", fallbackChecks: [], release,
     });
     probe.mockReset().mockResolvedValue(passed);
+    testAtlasEnvironment.mockReset().mockResolvedValue(passed);
     vi.spyOn(environmentTests, "agentEnvironmentTestService").mockImplementation((database, manager) => ({
       ...realEnvironmentTests(database, manager),
       resolveAdapterTestEnvironmentId: vi.fn().mockResolvedValue(null),
       resolveAdapterTestExecutionContext: allocate,
       testManagedEnvironment: probe,
+      testAtlasEnvironment,
     }));
     vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("Unexpected provider request"));
     const companyId = randomUUID();
@@ -82,12 +100,102 @@ describePostgres("saved harness account preflight", () => {
   });
 
   it("rejects Atlas lifecycle verification before reading saved configuration", async () => {
-    vi.spyOn(deploymentRuntime, "atlasExecutionPolicy").mockReturnValue({ admissions: [], home, credentialFiles: {} });
+    const admission = atlasAdmission();
     const select = vi.spyOn(db, "select");
-    await expect(verify()).rejects.toMatchObject({ status: 403 });
+    for (const admissions of [[], [{ ...admission, agentId: randomUUID() }, { ...admission, companyId: randomUUID() }]]) {
+      useAtlasPolicy(...admissions);
+      await expect(verify()).rejects.toMatchObject({ status: 403 });
+    }
     expect(select).not.toHaveBeenCalled();
     expect(allocate).not.toHaveBeenCalled();
     expect(probe).not.toHaveBeenCalled();
+    expect(testAtlasEnvironment).not.toHaveBeenCalled();
+  });
+
+  it("keeps Atlas verification pending when the saved lifecycle version has advanced", async () => {
+    useAtlasPolicy(atlasAdmission());
+    await db.update(agents).set({ lifecycleVersion: agent.lifecycleVersion + 1 }).where(eq(agents.id, agent.id));
+    await expect(verify()).resolves.toBe("pending");
+    expect(testAtlasEnvironment).not.toHaveBeenCalled();
+  });
+
+  it("verifies the saved Atlas agent without reusing or writing a harness digest", async () => {
+    useAtlasPolicy(atlasAdmission());
+    const [saved] = await db.update(agents).set({ name: "Saved Atlas agent", harnessVerifiedDigest: "v2:hmac-sha256:existing" }).where(eq(agents.id, agent.id)).returning();
+    await expect(verify()).resolves.toBe("complete");
+    expect(testAtlasEnvironment).toHaveBeenCalledExactlyOnceWith(saved, { lifecycleVersion: agent.lifecycleVersion });
+    expect(allocate).not.toHaveBeenCalled();
+    expect(probe).not.toHaveBeenCalled();
+    const [verified] = await db.select().from(agents).where(eq(agents.id, agent.id));
+    expect(verified!.harnessVerifiedDigest).toBe("v2:hmac-sha256:existing");
+  });
+
+  it("rejects a failed Atlas test without writing a harness digest", async () => {
+    useAtlasPolicy(atlasAdmission());
+    testAtlasEnvironment.mockResolvedValueOnce({
+      ...passed, status: "fail",
+      checks: [{ code: "opencode_hello_probe_timed_out", level: "error", message: "Fixture probe timed out" }],
+    });
+    await expect(verify()).rejects.toMatchObject({ code: "harness_probe_timed_out" });
+    const [failed] = await db.select().from(agents).where(eq(agents.id, agent.id));
+    expect(failed!.harnessVerifiedDigest).toBeNull();
+  });
+
+  async function insertAtlasEnvironment(admission: deploymentRuntime.AtlasAdmission) {
+    const { host, port, username, remoteWorkspacePath, privateKeyCredential, hostKey } = admission;
+    await db.insert(environments).values({
+      id: admission.environmentId, name: `Atlas worker ${admission.environmentId}`, driver: "ssh", status: "active",
+      config: { host, port, username, remoteWorkspacePath, privateKeyCredential,
+        knownHosts: `[${host}]:${port} ${hostKey}`, strictHostKeyChecking: true },
+    });
+  }
+
+  it("returns pending and releases the Atlas lease when lifecycleVersion advances after lease acquisition", async () => {
+    const admission = atlasAdmission();
+    useAtlasPolicy(admission);
+    await insertAtlasEnvironment(admission);
+    const { command, standalone, model, variant } = admission;
+    [agent] = await db.update(agents).set({
+      defaultEnvironmentId: admission.environmentId,
+      runtimeConfig: {},
+      adapterConfig: { engine: "cli", command, standalone, model, variant },
+    }).where(eq(agents.id, agent.id)).returning();
+    const realFactory = environmentServices.environmentService;
+    const service = realFactory(db);
+    const realAcquire = service.acquireLease;
+    vi.spyOn(service, "acquireLease").mockImplementationOnce(async (input) => {
+      const lease = await realAcquire(input);
+      await db.update(agents).set({ lifecycleVersion: agent.lifecycleVersion + 1 }).where(eq(agents.id, agent.id));
+      return lease;
+    });
+    vi.spyOn(environmentServices, "environmentService").mockImplementation((...args) => args[0] === db ? service : realFactory(...args));
+    testAtlasEnvironment.mockImplementationOnce(realEnvironmentTests(db).testAtlasEnvironment);
+    const readCredential = vi.spyOn(deploymentRuntime, "readCredential");
+    const adapter = vi.spyOn(serverAdapters, "requireServerAdapter");
+    await expect(verify()).resolves.toBe("pending");
+    const [lease] = await db.select().from(environmentLeases).where(eq(environmentLeases.environmentId, admission.environmentId));
+    expect(lease).toMatchObject({ status: "released", provider: "ssh", heartbeatRunId: null });
+    expect(readCredential).not.toHaveBeenCalled();
+    expect(adapter).not.toHaveBeenCalled();
+  });
+
+  it("rejects a saved Atlas agent whose configuration drifts from its admission pin", async () => {
+    const admission = atlasAdmission();
+    useAtlasPolicy(admission);
+    await insertAtlasEnvironment(admission);
+    await db.update(agents).set({
+      defaultEnvironmentId: admission.environmentId,
+      runtimeConfig: {},
+      adapterConfig: { engine: "cli", command: admission.command, standalone: true, model: admission.model, variant: "low" },
+    }).where(eq(agents.id, agent.id));
+    testAtlasEnvironment.mockImplementationOnce(realEnvironmentTests(db).testAtlasEnvironment);
+    const insert = vi.spyOn(db, "insert");
+    const adapter = vi.spyOn(serverAdapters, "requireServerAdapter");
+    await expect(verify()).rejects.toMatchObject({ status: 403, message: "No qualified Atlas agent execution binding" });
+    expect(allocate).not.toHaveBeenCalled();
+    expect(probe).not.toHaveBeenCalled();
+    expect(insert).not.toHaveBeenCalled();
+    expect(adapter).not.toHaveBeenCalled();
   });
 
   it("rejects a missing default before allocating a target", async () => {
