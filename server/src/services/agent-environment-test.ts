@@ -9,6 +9,7 @@ import { and, eq } from "drizzle-orm";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import type { AdapterEnvironmentCheck, AdapterEnvironmentTestContext, AdapterEnvironmentTestResult } from "@paperclipai/adapter-utils";
 import { parseObject } from "@paperclipai/adapter-utils/server-utils";
+import { readAtlasInstructionsFile } from "@paperclipai/adapter-utils/ssh";
 import { aiRoutingHarness, ADAPTER_AUTH_MISSING_CHECK_CODE, AI_CONNECTION_CAPABILITIES, type AiConnectionBinding } from "@paperclipai/shared";
 import { requireServerAdapter } from "../adapters/index.js";
 import { forbidden, HttpError, unprocessable } from "../errors.js";
@@ -660,6 +661,9 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
   async function testAtlasEnvironment(agent: Parameters<typeof atlasAdmissionForAgent>[0]) {
     const binding = atlasAdmissionForAgent(agent, agent.companyId);
     if (!binding) throw forbidden("No qualified Atlas test binding");
+    if (binding.instructionsFilePath) {
+      await readAtlasInstructionsFile(binding.instructionsFilePath);
+    }
     const { environment, lease } = await acquireAtlasExecution({ environments: environmentsSvc, binding, runId: null, issueId: null });
     let scratchDir: string | null = null;
     try {

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { and, eq, sql } from "drizzle-orm";
@@ -253,6 +253,65 @@ describeEmbeddedPostgres("heartbeat local environment lifecycle", () => {
       await rm(home, { recursive: true, force: true });
     }
   });
+
+  it.each(["regular", "missing", "symlink"] as const)(
+    "validates pinned Atlas instructions before acquiring a probe lease (%s)",
+    async (kind) => {
+      const companyId = randomUUID(), agentId = randomUUID(), environmentId = randomUUID();
+      const home = await mkdtemp(join(tmpdir(), "paperclip-atlas-probe-pin-"));
+      const credential = join(home, "worker-key");
+      const regularFile = join(home, "instructions.md");
+      const instructionsFilePath = kind === "regular" ? regularFile : join(home, kind);
+      const binding: deployment.AtlasAdmission = {
+        companyId, agentId, environmentId, adapterType: "opencode_local", workspaceClass: "copy-scratch",
+        command: "/fixture/opencode", standalone: true, model: "openai/gpt-4.1", variant: "high",
+        sshExecutable: "/fixture/ssh", host: "127.0.0.1", port: 2222,
+        username: "worker", remoteWorkspacePath: "/fixture/workspace", privateKeyCredential: "atlas-key",
+        hostKey: `ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI${"A".repeat(43)}`,
+        instructionsFilePath,
+      };
+      try {
+        await writeFile(credential, "fixture-key", { mode: 0o600 });
+        await writeFile(regularFile, "Pinned probe policy.\n", "utf8");
+        if (kind === "symlink") await symlink(regularFile, instructionsFilePath);
+        await db.insert(companies).values({ id: companyId, name: `Atlas pin ${kind}`, issuePrefix: `P${kind.slice(0, 3).toUpperCase()}` });
+        const { host, port, username, remoteWorkspacePath, privateKeyCredential, hostKey, command, standalone, model, variant } = binding;
+        await db.insert(environments).values({ id: environmentId, name: `Atlas worker ${kind}`, driver: "ssh", status: "active",
+          config: { host, port, username, remoteWorkspacePath, privateKeyCredential,
+            knownHosts: `[${host}]:${port} ${hostKey}`, strictHostKeyChecking: true } });
+        const adapterConfig = { engine: "cli", command, standalone, model, variant };
+        const [agent] = await db.insert(agents).values({ id: agentId, companyId, name: "Saved agent", status: "idle",
+          adapterType: binding.adapterType, adapterConfig, defaultEnvironmentId: environmentId }).returning();
+        vi.spyOn(deployment, "atlasExecutionPolicy").mockReturnValue({ admissions: [binding], home,
+          credentialFiles: { [privateKeyCredential]: credential } });
+        const report = { adapterType: binding.adapterType, status: "pass" as const, checks: [], testedAt: new Date().toISOString() };
+        const openCodeProbe = vi.spyOn(adapters.requireServerAdapter("opencode_local"), "testEnvironment").mockResolvedValue(report);
+        const readCredential = vi.spyOn(deployment, "readCredential");
+
+        if (kind !== "regular") {
+          await expect(agentEnvironmentTestService(db).testAtlasEnvironment(agent!))
+            .rejects.toThrow(kind === "missing" ? "ENOENT" : "not a regular file");
+          expect(readCredential).not.toHaveBeenCalled();
+          expect(openCodeProbe).not.toHaveBeenCalled();
+          expect(await db.select().from(environmentLeases).where(eq(environmentLeases.environmentId, environmentId))).toEqual([]);
+        } else {
+          expect(await agentEnvironmentTestService(db).testAtlasEnvironment(agent!)).toEqual(report);
+          expect(openCodeProbe).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+            executionTarget: expect.objectContaining({
+              spec: expect.objectContaining({
+                atlas: expect.objectContaining({ probe: true, instructionsFilePath }),
+              }),
+            }),
+          }));
+          const [lease] = await db.select().from(environmentLeases).where(eq(environmentLeases.environmentId, environmentId));
+          expect(lease).toMatchObject({ status: "released", provider: "ssh", heartbeatRunId: null });
+        }
+      } finally {
+        vi.restoreAllMocks();
+        await rm(home, { recursive: true, force: true });
+      }
+    },
+  );
 
   it("runs work through the default Local environment lease", async () => {
     const companyId = randomUUID();

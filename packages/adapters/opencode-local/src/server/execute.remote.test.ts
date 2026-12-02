@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -128,10 +128,25 @@ describe("opencode remote execution", () => {
     }
   });
 
-  it.each(["protected", "missing", "unprotected", "setup-failure", "staging-failure", "probe-failure", "managed"])(
+  it.each([
+    "protected", "pinned-instructions", "missing-instructions", "symlink-instructions", "directory-instructions",
+    "missing", "unprotected", "setup-failure", "staging-failure", "probe-failure", "managed",
+  ])(
     "fences Atlas execution and its unauthenticated model probe (%s)", async (outcome) => {
       const workspace = await mkdtemp(path.join(os.tmpdir(), "opencode-atlas-scratch-"));
       cleanupDirs.push(workspace);
+      const runsExecution = outcome === "protected" || outcome === "pinned-instructions";
+      const badInstructions = outcome === "missing-instructions" || outcome === "symlink-instructions" || outcome === "directory-instructions";
+      let instructionsFilePath: string | undefined;
+      if (outcome === "pinned-instructions" || badInstructions) {
+        const controller = await mkdtemp(path.join(os.tmpdir(), "opencode-atlas-policy-"));
+        cleanupDirs.push(controller);
+        const regularFile = path.join(controller, "instructions.md");
+        await writeFile(regularFile, "Pinned OpenCode policy.");
+        instructionsFilePath = outcome === "pinned-instructions" ? regularFile : path.join(controller, outcome);
+        if (outcome === "symlink-instructions") await symlink(regularFile, instructionsFilePath);
+        if (outcome === "directory-instructions") await mkdir(instructionsFilePath);
+      }
       const configDir = path.join(process.env.XDG_CONFIG_HOME!, "opencode");
       const dataDir = path.join(process.env.XDG_CONFIG_HOME!, "data", "opencode");
       await mkdir(configDir);
@@ -146,7 +161,7 @@ describe("opencode remote execution", () => {
       const hostToken = "fake-controller-jwt";
       const tokenFile = `/tmp/paperclip-atlas-${"a".repeat(32)}/bearer`;
       const stop = vi.fn(async () => {});
-      if (outcome === "protected") startAdapterExecutionTargetPaperclipBridge.mockResolvedValueOnce({
+      if (runsExecution) startAdapterExecutionTargetPaperclipBridge.mockResolvedValueOnce({
         env: { PAPERCLIP_ATLAS_BRIDGE_TOKEN_FILE: tokenFile, PAPERCLIP_API_URL: "http://127.0.0.1:4310" }, stop,
       });
       if (outcome === "missing") startAdapterExecutionTargetPaperclipBridge.mockResolvedValueOnce(null);
@@ -170,27 +185,30 @@ describe("opencode remote execution", () => {
         context: { paperclipWorkspace: { cwd: workspace } },
         config: { command: "/worker/opencode", standalone: true, model: "openai/gpt-4.1", variant: "high",
           managedService: outcome === "managed", extraArgs: ["--attach", "http://caller.invalid"], managedAiConnection: true,
+          instructionsFilePath: "/etc/passwd",
           env: { PAPERCLIP_ATLAS_BRIDGE_TOKEN_FILE: "/untrusted-file", OPENAI_API_KEY: "caller-provider-key",
             OPENCODE_DISABLE_PROJECT_CONFIG: "0", CALLER_ONLY: "caller-env-marker" } },
         executionTarget: { kind: "remote", transport: "ssh", environmentId: "atlas", leaseId: "lease-1", remoteCwd,
           spec: { host: "127.0.0.1", port: 2222, username: "worker", remoteCwd,
             remoteWorkspacePath: remoteCwd, privateKey: "fixture-key", knownHosts: "fixture-host", strictHostKeyChecking: true,
-            atlas: { sshExecutable: "/bin/ssh", scratchDir: workspace } } },
+            atlas: { sshExecutable: "/bin/ssh", scratchDir: workspace, ...(instructionsFilePath ? { instructionsFilePath } : {}) } } },
         authToken: hostToken, onLog: async () => {},
       });
-      if (outcome === "protected") {
+      if (runsExecution) {
         expect(await result).toMatchObject({ exitCode: 0 });
       } else {
         await expect(result).rejects.toThrow(outcome === "managed" ? /standalone/i
           : outcome === "staging-failure" ? "asset staging failed"
           : outcome === "setup-failure" ? "bridge setup failed"
-          : outcome === "probe-failure" ? "Atlas OpenCode model probe failed" : "protected callback bridge");
+          : outcome === "probe-failure" ? "Atlas OpenCode model probe failed"
+          : outcome === "missing-instructions" ? "ENOENT"
+          : outcome === "symlink-instructions" || outcome === "directory-instructions" ? "not a regular file" : "protected callback bridge");
       }
       expect(prepareWorkspaceForSshExecution).not.toHaveBeenCalled();
       expect(restoreWorkspaceFromSshExecution).not.toHaveBeenCalled();
       expect(await readdir(workspace)).toEqual([]);
-      if (outcome === "managed") expect(syncDirectoryToSsh).not.toHaveBeenCalled();
-      if (outcome === "managed" || outcome === "staging-failure") {
+      if (outcome === "managed" || badInstructions) expect(syncDirectoryToSsh).not.toHaveBeenCalled();
+      if (outcome === "managed" || outcome === "staging-failure" || badInstructions) {
         expect(runChildProcess).not.toHaveBeenCalled();
         expect(startAdapterExecutionTargetPaperclipBridge).not.toHaveBeenCalled();
         return;
@@ -212,11 +230,17 @@ describe("opencode remote execution", () => {
       expect(startAdapterExecutionTargetPaperclipBridge).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
         hostApiToken: hostToken, target: expect.objectContaining({ remoteCwd: attemptDir }),
       }));
-      if (outcome === "protected") {
+      if (runsExecution) {
         const runCall = runChildProcess.mock.calls[1]!;
         expect(runCall[2]).toEqual(["run", "--standalone", "--format", "json", "--model", "openai/gpt-4.1#high"]);
         expect(runCall[3]).toMatchObject({ cwd: attemptDir, env: { PAPERCLIP_ATLAS_BRIDGE_TOKEN_FILE: tokenFile, OPENCODE_DISABLE_PROJECT_CONFIG: "1" },
           remoteExecution: { remoteCwd: attemptDir, atlas: { adapterType: "opencode_local" } } });
+        expect(runCall[3]).toMatchObject({ stdin: expect.not.stringContaining("/etc/passwd") });
+        if (outcome === "pinned-instructions") {
+          expect(runCall[3]).toMatchObject({ stdin: expect.stringMatching(/^Pinned OpenCode policy\./) });
+          expect((runCall[3] as { stdin: string }).stdin).not.toContain(instructionsFilePath!);
+          expect((runCall[3] as { stdin: string }).stdin).not.toContain("Resolve any relative file references");
+        }
       } else {
         expect(runChildProcess).toHaveBeenCalledTimes(1);
       }
@@ -224,7 +248,7 @@ describe("opencode remote execution", () => {
       for (const secret of [hostToken, "controller-provider-key", "caller-provider-key", "caller-env-marker", "controller.invalid", configDir, dataDir, "/untrusted-file"]) {
         expect(processCalls).not.toContain(secret);
       }
-      expect(stop).toHaveBeenCalledTimes(["protected", "unprotected"].includes(outcome) ? 1 : 0);
+      expect(stop).toHaveBeenCalledTimes(runsExecution || outcome === "unprotected" ? 1 : 0);
     },
   );
 

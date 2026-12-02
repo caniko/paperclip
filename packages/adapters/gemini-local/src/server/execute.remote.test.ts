@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readdir, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -107,6 +107,10 @@ describe("gemini remote execution", () => {
   it.each([
     "protected",
     "protected-skip-permissions",
+    "pinned-instructions",
+    "missing-instructions",
+    "symlink-instructions",
+    "directory-instructions",
     "missing",
     "unprotected",
     "setup-failure",
@@ -125,6 +129,17 @@ describe("gemini remote execution", () => {
     "fences Atlas agy execution and its unauthenticated model probe (%s)", async (outcome) => {
       const workspace = await mkdtemp(path.join(os.tmpdir(), "gemini-atlas-scratch-"));
       cleanupDirs.push(workspace);
+      const badInstructions = outcome === "missing-instructions" || outcome === "symlink-instructions" || outcome === "directory-instructions";
+      let instructionsFilePath: string | undefined;
+      if (outcome === "pinned-instructions" || badInstructions) {
+        const controller = await mkdtemp(path.join(os.tmpdir(), "gemini-atlas-policy-"));
+        cleanupDirs.push(controller);
+        const regularFile = path.join(controller, "instructions.md");
+        await writeFile(regularFile, "Pinned Gemini policy.");
+        instructionsFilePath = outcome === "pinned-instructions" ? regularFile : path.join(controller, outcome);
+        if (outcome === "symlink-instructions") await symlink(regularFile, instructionsFilePath);
+        if (outcome === "directory-instructions") await mkdir(instructionsFilePath);
+      }
       vi.stubEnv("GEMINI_API_KEY", "controller-gemini-key");
       vi.stubEnv("GOOGLE_API_KEY", "controller-google-key");
       vi.stubEnv("PAPERCLIP_API_URL", "http://controller.invalid");
@@ -135,6 +150,7 @@ describe("gemini remote execution", () => {
       const runsExecution = [
         "protected",
         "protected-skip-permissions",
+        "pinned-instructions",
         "silent-error",
         "finished-reason-error",
         "missing-terminal-result",
@@ -151,7 +167,7 @@ describe("gemini remote execution", () => {
       if (outcome === "staging-failure") {
         syncDirectoryToSsh.mockRejectedValueOnce(new Error("scratch staging failed"));
       }
-      const runsModelsProbe = !["acp-engine", "invalid-model", "db-skip-permissions", "staging-failure"].includes(outcome);
+      const runsModelsProbe = !["acp-engine", "invalid-model", "db-skip-permissions", "staging-failure"].includes(outcome) && !badInstructions;
       if (runsModelsProbe) {
         runChildProcess.mockImplementationOnce(async (_runId: string, _command: string, args: string[]) => {
           if (args[0] === "models") {
@@ -254,6 +270,7 @@ describe("gemini remote execution", () => {
             atlas: {
               sshExecutable: "/bin/ssh",
               scratchDir: workspace,
+              ...(instructionsFilePath ? { instructionsFilePath } : {}),
               ...(outcome === "protected-skip-permissions" ? { dangerouslySkipPermissions: true } : {}),
             },
           },
@@ -263,7 +280,7 @@ describe("gemini remote execution", () => {
         onUsage,
       });
 
-      if (outcome === "protected" || outcome === "protected-skip-permissions" || outcome === "truncated-tail-no-onUsage") {
+      if (outcome === "protected" || outcome === "protected-skip-permissions" || outcome === "pinned-instructions" || outcome === "truncated-tail-no-onUsage") {
         expect(await result).toMatchObject({
           exitCode: 0,
           billingType: "subscription",
@@ -308,6 +325,8 @@ describe("gemini remote execution", () => {
             : outcome === "setup-failure" ? "bridge setup failed"
             : outcome === "probe-failure" ? "Atlas Gemini model probe failed"
             : outcome === "probe-missing-model" ? "unavailable on the Atlas worker: gemini-4-neon-high"
+            : outcome === "missing-instructions" ? "ENOENT"
+            : outcome === "symlink-instructions" || outcome === "directory-instructions" ? "not a regular file"
             : "protected callback bridge",
         );
       }
@@ -316,7 +335,7 @@ describe("gemini remote execution", () => {
       expect(restoreWorkspaceFromSshExecution).not.toHaveBeenCalled();
       expect(runSshCommand).not.toHaveBeenCalled();
       expect(await readdir(workspace)).toEqual([]);
-      if (["acp-engine", "invalid-model", "db-skip-permissions"].includes(outcome)) {
+      if (["acp-engine", "invalid-model", "db-skip-permissions"].includes(outcome) || badInstructions) {
         expect(syncDirectoryToSsh).not.toHaveBeenCalled();
         expect(runChildProcess).not.toHaveBeenCalled();
         expect(startAdapterExecutionTargetPaperclipBridge).not.toHaveBeenCalled();
@@ -367,6 +386,12 @@ describe("gemini remote execution", () => {
         });
         const stdinLine = JSON.parse((runCall[3] as { stdin: string }).stdin);
         expect(stdinLine).toMatchObject({ event: "user", message: { role: "user", content: expect.any(String) } });
+        if (outcome === "pinned-instructions") {
+          expect(stdinLine.message.content).toMatch(/^Pinned Gemini policy\./);
+          expect(stdinLine.message.content).not.toContain(instructionsFilePath!);
+          expect(stdinLine.message.content).not.toContain("Resolve any relative file references");
+        }
+        expect(stdinLine.message.content).not.toContain("/etc/passwd");
         expect(stdinLine.message.content).toContain("PAPERCLIP_ATLAS_BRIDGE_TOKEN_FILE");
         expect(stdinLine.message.content).toContain("expectedStatuses");
         expect(stdinLine.message.content).toContain("if(!r.ok)");

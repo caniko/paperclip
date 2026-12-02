@@ -10,6 +10,7 @@ export const runtimeFile = z.string().refine((p) => isAbsolute(p) && normalize(p
 const credentialName = z.string().regex(/^[a-z][a-z0-9_-]{0,62}$/);
 const executablePath = z.string().regex(/^\/(?:[a-zA-Z0-9_+.-]+\/)*[a-zA-Z0-9_+.-]+$/)
   .refine((p) => normalize(p) === p && !p.split("/").some((part) => part === "." || part === ".."));
+const nixStoreFile = z.string().regex(/^\/nix\/store\/[0-9a-df-np-sv-z]{32}-[A-Za-z0-9._+?=-]+$/);
 const atlasAdmissionFields = {
   companyId: z.string().uuid(),
   agentId: z.string().uuid(),
@@ -23,6 +24,7 @@ const atlasAdmissionFields = {
   hostKey: z.string().regex(/^ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI[A-Za-z0-9+/]{43}$/),
   privateKeyCredential: credentialName,
   remoteWorkspacePath: executablePath,
+  instructionsFilePath: nixStoreFile.optional(),
 };
 export const atlasOpenCodePins = {
   command: executablePath,

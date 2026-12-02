@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { cp, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import fs, { cp, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -37,9 +37,9 @@ const {
   resolveCommandForLogs: vi.fn(async () => "ssh://fixture@127.0.0.1:2222/remote/workspace :: claude"),
   prepareWorkspaceForSshExecution: vi.fn(async () => ({ gitBacked: false })),
   restoreWorkspaceFromSshExecution: vi.fn(async () => undefined),
-  syncDirectoryToSsh: vi.fn(async (_input?: { localDir: string; remoteDir: string }) => undefined),
+  syncDirectoryToSsh: vi.fn(async (_input?: { localDir: string; remoteDir: string; followSymlinks?: boolean }) => undefined),
   runSshCommand: vi.fn(async (_spec: unknown, command: string) => ({ stdout: command.includes("mktemp -d") ? "/tmp/paperclip-ssh-runtime.claude\n" : "", stderr: "" })),
-  startAdapterExecutionTargetPaperclipBridge: vi.fn(async () => ({
+  startAdapterExecutionTargetPaperclipBridge: vi.fn(async (): Promise<{ env: Record<string, string>; stop: () => Promise<void> }> => ({
     env: {
       PAPERCLIP_API_URL: "http://127.0.0.1:4310",
       PAPERCLIP_API_KEY: "bridge-token",
@@ -129,6 +129,88 @@ describe("claude remote execution", () => {
     expect(prepareWorkspaceForSshExecution).not.toHaveBeenCalled();
     expect(restoreWorkspaceFromSshExecution).not.toHaveBeenCalled();
     expect(restore).not.toHaveBeenCalled();
+  });
+
+  it.each(["regular", "missing", "symlink", "directory", "unreadable", "acp"])("only injects a regular Atlas instructions file (%s)", async (kind) => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "paperclip-claude-atlas-policy-"));
+    cleanupDirs.push(root);
+    vi.stubEnv("PAPERCLIP_HOME", root);
+    const scratchDir = path.join(root, "scratch");
+    await mkdir(scratchDir, { mode: 0o700 });
+    const regularFile = path.join(root, "instructions.md");
+    const instructionsFilePath = kind === "regular" || kind === "unreadable" ? regularFile : path.join(root, kind);
+    await writeFile(regularFile, "Pinned Claude policy.");
+    if (kind === "symlink") await symlink(regularFile, instructionsFilePath);
+    if (kind === "directory") await mkdir(instructionsFilePath);
+
+    const stop = vi.fn(async () => {});
+    if (kind === "regular") startAdapterExecutionTargetPaperclipBridge.mockResolvedValueOnce({
+      env: {
+        PAPERCLIP_ATLAS_BRIDGE_TOKEN_FILE: `/tmp/paperclip-atlas-${"a".repeat(32)}/bearer`,
+        PAPERCLIP_API_URL: "http://127.0.0.1:4310",
+        PAPERCLIP_API_BRIDGE_MODE: "queue_v1",
+      },
+      stop,
+    });
+    const originalOpen = fs.open;
+    const openSpy = kind === "unreadable" ? vi.spyOn(fs, "open").mockImplementation(async (file, flags, mode) => {
+      if (file === instructionsFilePath) throw new Error("fixture read failure");
+      return originalOpen(file, flags, mode);
+    }) : undefined;
+    const stagedAssets: Array<{ localDir: string; remoteDir: string; followSymlinks?: boolean; content: string | null }> = [];
+    if (kind === "regular") {
+      syncDirectoryToSsh.mockImplementation(async (input) => {
+        if (!input) return;
+        const candidate = path.join(input.localDir, "agent-instructions.md");
+        const content = await readFile(candidate, "utf8").catch(() => null);
+        stagedAssets.push({ localDir: input.localDir, remoteDir: input.remoteDir, followSymlinks: input.followSymlinks, content });
+      });
+    }
+    try {
+    const attempt = execute({
+      ...managedSshAcpContext("cli"),
+      config: { engine: kind === "acp" ? "acp" : "cli", instructionsFilePath: "/etc/passwd", paperclipRuntimeSkills: [] },
+      context: { paperclipWorkspace: { cwd: scratchDir } },
+      executionTarget: { kind: "remote", transport: "ssh", environmentId: null, leaseId: null, remoteCwd: "/work",
+        spec: { host: "127.0.0.1", port: 2222, username: "worker", privateKey: "fixture", knownHosts: "fixture",
+          strictHostKeyChecking: true, remoteWorkspacePath: "/work", remoteCwd: "/work",
+          atlas: { scratchDir, sshExecutable: "/bin/ssh", instructionsFilePath } } },
+      authToken: "fixture",
+    });
+    if (kind !== "regular") {
+      try {
+        await expect(attempt).rejects.toThrow(kind === "missing" ? "ENOENT"
+          : kind === "unreadable" ? "fixture read failure"
+          : kind === "acp" ? "Atlas Claude requires engine=cli" : "not a regular file");
+      } finally {
+        openSpy?.mockRestore();
+      }
+      expect(executeAcp).not.toHaveBeenCalled();
+      expect(syncDirectoryToSsh).not.toHaveBeenCalled();
+      expect(startAdapterExecutionTargetPaperclipBridge).not.toHaveBeenCalled();
+      expect(runChildProcess.mock.calls.filter(call => !call[2].includes("--version"))).toHaveLength(0);
+      return;
+    }
+    expect(await attempt).toMatchObject({ exitCode: 0 });
+    const args = runChildProcess.mock.calls.find(call => call[2].includes("--append-system-prompt-file"))?.[2];
+    expect(args).toBeDefined();
+    const stagedFile = args![args!.indexOf("--append-system-prompt-file") + 1]!;
+    const stagedAsset = stagedAssets.find((asset) => asset.remoteDir === path.posix.dirname(stagedFile));
+    expect(stagedAsset).toBeDefined();
+    expect(stagedAsset!.followSymlinks).toBe(false);
+    expect(stagedAssets.every((asset) => !asset.localDir.includes("claude-prompt-cache"))).toBe(true);
+    expect(stagedAsset!.content).toBe("Pinned Claude policy.");
+    const skillsAsset = stagedAssets.find((asset) => asset.remoteDir.endsWith("/skills"));
+    expect(skillsAsset).toBeDefined();
+    await expect(stat(stagedAsset!.localDir)).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(stat(skillsAsset!.localDir)).rejects.toMatchObject({ code: "ENOENT" });
+    const runCall = runChildProcess.mock.calls.find(call => call[2].includes("--append-system-prompt-file"));
+    const runStdin = ((runCall as unknown[] | undefined)?.[3] as { stdin?: string } | undefined)?.stdin ?? "";
+    expect(runStdin).not.toContain(instructionsFilePath);
+    expect(runStdin).not.toContain("Resolve any relative file references");
+    } finally {
+      syncDirectoryToSsh.mockImplementation(async () => undefined);
+    }
   });
 
   function managedSshAcpContext(engine?: string) {

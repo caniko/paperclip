@@ -116,6 +116,7 @@ export async function prepareAtlasScratch(binding: AtlasAdmission) {
       atlas: {
         sshExecutable: binding.sshExecutable,
         scratchDir,
+        ...(binding.instructionsFilePath ? { instructionsFilePath: binding.instructionsFilePath } : {}),
         ...(binding.adapterType === "gemini_local" && binding.dangerouslySkipPermissions === true
           ? { dangerouslySkipPermissions: true }
           : {}),
@@ -132,6 +133,7 @@ export function assertAtlasDispatch(binding: AtlasAdmission, target: AdapterExec
     target.spec.knownHosts !== atlasKnownHosts(binding) || !target.spec.strictHostKeyChecking || !target.spec.privateKey ||
     target.spec.workspaceRealizationMode !== "copy" || target.spec.remoteWorkspacePath !== binding.remoteWorkspacePath ||
     target.spec.atlas?.sshExecutable !== binding.sshExecutable || target.spec.atlas.scratchDir !== cwd || target.spec.atlas.probe ||
+    target.spec.atlas.instructionsFilePath !== binding.instructionsFilePath ||
     (target.spec.atlas.dangerouslySkipPermissions === true) !== expectedSkipPermissions ||
     !matchesAtlasAdapterConfig(binding, config, true)) {
     throw forbidden("Final Atlas dispatch differs from the qualified binding");

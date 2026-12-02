@@ -36,6 +36,7 @@ export interface SshConnectionConfig {
   atlas?: Readonly<{
     sshExecutable: string;
     scratchDir: string;
+    instructionsFilePath?: string;
     probe?: true;
     adapterType?: "opencode_local" | "gemini_local";
     dangerouslySkipPermissions?: boolean;
@@ -60,6 +61,26 @@ export interface SshCommandResult {
 
 export interface SshRemoteExecutionSpec extends SshConnectionConfig {
   remoteCwd: string;
+}
+
+export async function readAtlasInstructionsFile(filePath: string): Promise<string> {
+  const handle = await fs
+    .open(filePath, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK)
+    .catch((err: NodeJS.ErrnoException) => {
+      if (err.code === "ELOOP") {
+        throw new Error(`Atlas instructions file is not a regular file: ${filePath}`, { cause: err });
+      }
+      throw err;
+    });
+  try {
+    const stat = await handle.stat();
+    if (!stat.isFile()) {
+      throw new Error(`Atlas instructions file is not a regular file: ${filePath}`);
+    }
+    return await handle.readFile("utf8");
+  } finally {
+    await handle.close();
+  }
 }
 
 export function createSshCommandManagedRuntimeRunner(input: {

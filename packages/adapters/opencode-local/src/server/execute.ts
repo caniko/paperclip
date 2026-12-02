@@ -1,5 +1,6 @@
 import { createProviderStoppedBoundary } from "@paperclipai/adapter-utils/provider-stopped-boundary";
 import { ATLAS_OPENCODE_ENV } from "@paperclipai/adapter-utils/remote-execution-env";
+import { readAtlasInstructionsFile } from "@paperclipai/adapter-utils/ssh";
 import { createUsageCheckpointLog } from "@paperclipai/adapter-utils/usage-checkpoint";
 import fs from "node:fs/promises";
 import os from "node:os";
@@ -384,6 +385,32 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       if (fromExtraArgs.length > 0) return fromExtraArgs;
       return asStringArray(config.args);
     })();
+    const instructionsFilePath = atlas ? atlas.instructionsFilePath ?? "" : asString(config.instructionsFilePath, "").trim();
+    const resolvedInstructionsFilePath = !atlas && instructionsFilePath
+      ? path.resolve(cwd, instructionsFilePath)
+      : instructionsFilePath;
+    const instructionsDir = resolvedInstructionsFilePath ? `${path.dirname(resolvedInstructionsFilePath)}/` : "";
+    let instructionsPrefix = "";
+    if (resolvedInstructionsFilePath) {
+      try {
+        const instructionsContents = atlas
+          ? await readAtlasInstructionsFile(resolvedInstructionsFilePath)
+          : await fs.readFile(resolvedInstructionsFilePath, "utf8");
+        instructionsPrefix = atlas
+          ? `${instructionsContents}\n\n`
+          : `${instructionsContents}\n\n` +
+            `The above agent instructions were loaded from ${resolvedInstructionsFilePath}. ` +
+            `Resolve any relative file references from ${instructionsDir}.\n\n`;
+      } catch (err) {
+        if (atlas) throw err;
+        const reason = err instanceof Error ? err.message : String(err);
+        await onLog(
+          "stdout",
+          `[paperclip] Warning: could not read agent instructions file "${resolvedInstructionsFilePath}": ${reason}\n`,
+        );
+      }
+    }
+
     let restoreRemoteWorkspace: (() => Promise<void>) | null = null;
     localSkillsDir = await buildOpenCodeSkillsDir(selectedSkills);
     let effectiveSkillsDir = localSkillsDir;
@@ -526,36 +553,16 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           `[paperclip] OpenCode session "${runtimeSessionId}" was saved for cwd "${runtimeSessionCwd}" and will not be resumed in "${effectiveExecutionCwd}".\n`,
         );
       }
-      const instructionsFilePath = asString(config.instructionsFilePath, "").trim();
-      const resolvedInstructionsFilePath = instructionsFilePath
-        ? path.resolve(cwd, instructionsFilePath)
-        : "";
-      const instructionsDir = resolvedInstructionsFilePath ? `${path.dirname(resolvedInstructionsFilePath)}/` : "";
-      let instructionsPrefix = "";
-      if (resolvedInstructionsFilePath) {
-        try {
-          const instructionsContents = await fs.readFile(resolvedInstructionsFilePath, "utf8");
-          instructionsPrefix =
-            `${instructionsContents}\n\n` +
-            `The above agent instructions were loaded from ${resolvedInstructionsFilePath}. ` +
-            `Resolve any relative file references from ${instructionsDir}.\n\n`;
-        } catch (err) {
-          const reason = err instanceof Error ? err.message : String(err);
-          await onLog(
-            "stdout",
-            `[paperclip] Warning: could not read agent instructions file "${resolvedInstructionsFilePath}": ${reason}\n`,
-          );
-        }
-      }
-
       const commandNotes = (() => {
         const notes = [...preparedRuntimeConfig.notes];
         if (!resolvedInstructionsFilePath) return notes;
         if (instructionsPrefix.length > 0) {
           notes.push(`Loaded agent instructions from ${resolvedInstructionsFilePath}`);
-          notes.push(
-            `Prepended instructions + path directive to stdin prompt (relative references from ${instructionsDir}).`,
-          );
+          if (!atlas) {
+            notes.push(
+              `Prepended instructions + path directive to stdin prompt (relative references from ${instructionsDir}).`,
+            );
+          }
           return notes;
         }
         notes.push(

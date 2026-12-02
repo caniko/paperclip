@@ -2,8 +2,10 @@ import { isOpenRouterUrl, openRouterClaudeHeaders } from "@paperclipai/shared/op
 import { applyObservabilityEnvironment } from "@paperclipai/adapter-utils/agent-observability";
 import { createProviderStoppedBoundary } from "@paperclipai/adapter-utils/provider-stopped-boundary";
 import { createUsageCheckpointLog } from "@paperclipai/adapter-utils/usage-checkpoint";
+import { readAtlasInstructionsFile } from "@paperclipai/adapter-utils/ssh";
 import { prepareSshConversationState } from "@paperclipai/adapter-utils/ssh-conversation-state";
 import fs from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { AdapterExecutionContext, AdapterExecutionResult } from "@paperclipai/adapter-utils";
@@ -413,6 +415,12 @@ export async function runClaudeLogin(input: {
 
 export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExecutionResult> {
   const providerStop = createProviderStoppedBoundary(ctx.onProviderStopped);
+  const executionTarget = readAdapterExecutionTarget({
+    executionTarget: ctx.executionTarget,
+    legacyRemoteExecution: ctx.executionTransport?.remoteExecution,
+  });
+  const atlas = executionTarget?.kind === "remote" && executionTarget.transport === "ssh" && executionTarget.spec.atlas;
+  if (atlas && ctx.config.engine !== "cli") throw new Error("Atlas Claude requires engine=cli");
   const engineSelection = await resolveClaudeExecutionEngineForRun(ctx);
   if (engineSelection.unavailableReason) {
     return {
@@ -431,11 +439,6 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   }
 
   const { runId, agent, runtime, config, context, onLog, onMeta, onSpawn, authToken } = ctx;
-  const atlas = ctx.executionTarget?.kind === "remote" && ctx.executionTarget.transport === "ssh" && ctx.executionTarget.spec.atlas;
-  const executionTarget = readAdapterExecutionTarget({
-    executionTarget: ctx.executionTarget,
-    legacyRemoteExecution: ctx.executionTransport?.remoteExecution,
-  });
   const executionTargetIsRemote = adapterExecutionTargetIsRemote(executionTarget);
   const executionTargetIsSandbox = executionTarget?.kind === "remote" && executionTarget.transport === "sandbox";
 
@@ -467,7 +470,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   const effectiveWorkspaceCwd = useConfiguredInsteadOfAgentHome ? "" : workspaceCwd;
   const hasExplicitClaudeConfigDir =
     typeof configEnv.CLAUDE_CONFIG_DIR === "string" && configEnv.CLAUDE_CONFIG_DIR.trim().length > 0;
-  const instructionsFilePath = asString(config.instructionsFilePath, "").trim();
+  const instructionsFilePath = atlas ? atlas.instructionsFilePath ?? "" : asString(config.instructionsFilePath, "").trim();
   const instructionsFileDir = instructionsFilePath ? `${path.dirname(instructionsFilePath)}/` : "";
   const runtimeConfig = await buildClaudeRuntimeConfig({
     agentIdentity: ctx.agentIdentity,
@@ -521,16 +524,23 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   let instructionsPathDirective = "";
   if (instructionsFilePath) {
     try {
-      const instructionsContent = await fs.readFile(instructionsFilePath, "utf-8");
-      instructionsPathDirective =
-        `Agent instructions for this run were loaded from ${instructionsFilePath}. ` +
-        `Resolve any relative file references from ${instructionsFileDir}. ` +
-        `This base directory is authoritative for sibling instruction files such as ` +
-        `./HEARTBEAT.md, ./SOUL.md, and ./TOOLS.md; do not resolve those from the parent agent directory. ` +
-        `This location replaces any instruction file location from earlier turns.`;
-      combinedInstructionsContents = instructionsContent +
-        "\nUse the agent instruction file location supplied in the current run prompt to resolve relative file references.";
+      const instructionsContent = atlas
+        ? await readAtlasInstructionsFile(instructionsFilePath)
+        : await fs.readFile(instructionsFilePath, "utf8");
+      if (atlas) {
+        combinedInstructionsContents = instructionsContent;
+      } else {
+        instructionsPathDirective =
+          `Agent instructions for this run were loaded from ${instructionsFilePath}. ` +
+          `Resolve any relative file references from ${instructionsFileDir}. ` +
+          `This base directory is authoritative for sibling instruction files such as ` +
+          `./HEARTBEAT.md, ./SOUL.md, and ./TOOLS.md; do not resolve those from the parent agent directory. ` +
+          `This location replaces any instruction file location from earlier turns.`;
+        combinedInstructionsContents = instructionsContent +
+          "\nUse the agent instruction file location supplied in the current run prompt to resolve relative file references.";
+      }
     } catch (err) {
+      if (atlas) throw err;
       const reason = err instanceof Error ? err.message : String(err);
       await onLog(
         "stderr",
@@ -565,12 +575,38 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       `[paperclip] Warning: skill "${entry.key}" is enabled for this agent but its files are unavailable and it was not mounted${entry.missingDetail ? `: ${entry.missingDetail}` : "."}\n`,
     );
   }
-  const promptBundle = await prepareClaudePromptBundle({
-    companyId: agent.companyId,
-    skills: mountableSkillEntries,
-    instructionsContents: combinedInstructionsContents,
-    onLog,
-  });
+  let atlasSkillsDir: string | null = null;
+  let atlasInstructionsDir: string | null = null;
+  try {
+  if (atlas) {
+    atlasSkillsDir = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-atlas-claude-skills-"));
+    const skillsHome = path.join(atlasSkillsDir, ".claude", "skills");
+    await fs.mkdir(skillsHome, { recursive: true, mode: 0o700 });
+    for (const entry of mountableSkillEntries) {
+      await fs.symlink(entry.source, path.join(skillsHome, entry.runtimeName));
+    }
+    if (combinedInstructionsContents) {
+      atlasInstructionsDir = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-atlas-claude-instructions-"));
+      await fs.writeFile(
+        path.join(atlasInstructionsDir, "agent-instructions.md"),
+        combinedInstructionsContents,
+        { encoding: "utf8", mode: 0o600, flag: "wx" },
+      );
+    }
+  }
+  const promptBundle = atlas
+    ? {
+        bundleKey: "atlas-ephemeral",
+        rootDir: atlasSkillsDir!,
+        addDir: atlasSkillsDir!,
+        instructionsFilePath: null,
+      }
+    : await prepareClaudePromptBundle({
+        companyId: agent.companyId,
+        skills: mountableSkillEntries,
+        instructionsContents: combinedInstructionsContents,
+        onLog,
+      });
   const runtimeMcpServers = ctx.runtimeMcp?.getServers() ?? [];
   const runtimeMcpIdentity = JSON.stringify(
     runtimeMcpServers.map(({ name, url, connectionId }) => ({ name, url, connectionId })),
@@ -657,6 +693,13 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
               localDir: localMcpConfigDir,
               followSymlinks: true,
             },
+            ...(atlasInstructionsDir
+              ? [{
+                key: "atlas-instructions",
+                localDir: atlasInstructionsDir,
+                followSymlinks: false,
+              }]
+              : []),
             ...(claudeConfigSeedDir
               ? [{
                 key: "config-seed",
@@ -698,11 +741,17 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       ? preparedExecutionTargetRuntime?.assetDirs.skills ??
         path.posix.join(effectiveExecutionCwd, ".paperclip-runtime", "claude", "skills")
       : promptBundle.addDir;
-    const effectiveInstructionsFilePath = promptBundle.instructionsFilePath
-      ? executionTargetIsRemote
-        ? path.posix.join(effectivePromptBundleAddDir, path.basename(promptBundle.instructionsFilePath))
-        : promptBundle.instructionsFilePath
-      : undefined;
+    const effectiveInstructionsFilePath = atlasInstructionsDir
+      ? path.posix.join(
+          preparedExecutionTargetRuntime?.assetDirs["atlas-instructions"] ??
+            path.posix.join(effectiveExecutionCwd, ".paperclip-runtime", "claude", "atlas-instructions"),
+          "agent-instructions.md",
+        )
+      : promptBundle.instructionsFilePath
+        ? executionTargetIsRemote
+          ? path.posix.join(effectivePromptBundleAddDir, path.basename(promptBundle.instructionsFilePath))
+          : promptBundle.instructionsFilePath
+        : undefined;
     const effectiveMcpConfigPath = executionTargetIsRemote
       ? path.posix.join(
           preparedExecutionTargetRuntime?.assetDirs["mcp-config"] ??
@@ -975,7 +1024,9 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       }
       if (attemptInstructionsFilePath && !resumeSessionId) {
         commandNotes.push(
-          `Injected agent instructions via --append-system-prompt-file ${instructionsFilePath} (with current file location in the run prompt)`,
+          atlas
+            ? `Injected agent instructions via --append-system-prompt-file ${instructionsFilePath}`
+            : `Injected agent instructions via --append-system-prompt-file ${instructionsFilePath} (with current file location in the run prompt)`,
         );
       }
       if (runtimeMcpServers.length > 0) {
@@ -1482,6 +1533,14 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           }
         }
       }
+    }
+  }
+  } finally {
+    if (atlasSkillsDir) {
+      await fs.rm(atlasSkillsDir, { recursive: true, force: true }).catch(() => undefined);
+    }
+    if (atlasInstructionsDir) {
+      await fs.rm(atlasInstructionsDir, { recursive: true, force: true }).catch(() => undefined);
     }
   }
 }
