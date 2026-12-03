@@ -69,6 +69,14 @@ describe("declarative startup credentials", () => {
     const accepts = (...admissions: unknown[]) =>
       deploymentDescriptorSchema.safeParse({ ...descriptor, atlasExecutionPolicy: { admissions } }).success;
     expect(accepts(binding)).toBe(true);
+    const instructionsFilePath = `/nix/store/${"a".repeat(32)}-paperclip-phemus-outreach.md`;
+    expect(accepts({ ...binding, instructionsFilePath })).toBe(true);
+    expect(accepts({ ...binding, instructionsFilePath: `/nix/store/${"a".repeat(32)}-paperclip-v1=2?ok.md` })).toBe(true);
+    for (const invalid of [
+      "/etc/passwd", "instructions.md", instructionsFilePath.slice(1),
+      `${instructionsFilePath}/child.md`, `/nix/store/../store/${instructionsFilePath.split("/").at(-1)}`,
+      instructionsFilePath.replace("a".repeat(32), "e".repeat(32)),
+    ]) expect(accepts({ ...binding, instructionsFilePath: invalid }), invalid).toBe(false);
     for (const change of [
       { standalone: undefined }, { standalone: false }, { model: undefined }, { model: "bare" }, { model: "/model" },
       { model: "provider/" }, { model: "provider/model\n" }, { model: "provider/model#low" }, { variant: undefined },

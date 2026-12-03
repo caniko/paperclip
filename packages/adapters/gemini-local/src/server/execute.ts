@@ -1,5 +1,6 @@
 import { createProviderStoppedBoundary } from "@paperclipai/adapter-utils/provider-stopped-boundary";
 import { ATLAS_GEMINI_ENV, atlasSshEnv } from "@paperclipai/adapter-utils/remote-execution-env";
+import { readAtlasInstructionsFile } from "@paperclipai/adapter-utils/ssh";
 import { createUsageCheckpointLog } from "@paperclipai/adapter-utils/usage-checkpoint";
 import fs from "node:fs/promises";
 import type { Dirent } from "node:fs";
@@ -481,6 +482,29 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     if (fromExtraArgs.length > 0) return fromExtraArgs;
     return asStringArray(config.args);
   })();
+  const instructionsFilePath = atlas ? atlas.instructionsFilePath ?? "" : asString(config.instructionsFilePath, "").trim();
+  const instructionsDir = instructionsFilePath ? `${path.dirname(instructionsFilePath)}/` : "";
+  let instructionsPrefix = "";
+  if (instructionsFilePath) {
+    try {
+      const instructionsContents = atlas
+        ? await readAtlasInstructionsFile(instructionsFilePath)
+        : await fs.readFile(instructionsFilePath, "utf8");
+      instructionsPrefix = atlas
+        ? `${instructionsContents}\n\n`
+        : `${instructionsContents}\n\n` +
+          `The above agent instructions were loaded from ${instructionsFilePath}. ` +
+          `Resolve any relative file references from ${instructionsDir}.\n\n`;
+    } catch (err) {
+      if (atlas) throw err;
+      const reason = err instanceof Error ? err.message : String(err);
+      await onLog(
+        "stdout",
+        `[paperclip] Warning: could not read agent instructions file "${instructionsFilePath}": ${reason}\n`,
+      );
+    }
+  }
+
   let restoreRemoteWorkspace: (() => Promise<void>) | null = null;
   let remoteSkillsDir: string | null = null;
   let localSkillsDir: string | null = null;
@@ -675,24 +699,6 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       );
     }
 
-    const instructionsFilePath = atlas ? "" : asString(config.instructionsFilePath, "").trim();
-    const instructionsDir = instructionsFilePath ? `${path.dirname(instructionsFilePath)}/` : "";
-    let instructionsPrefix = "";
-    if (instructionsFilePath) {
-      try {
-        const instructionsContents = await fs.readFile(instructionsFilePath, "utf8");
-        instructionsPrefix =
-          `${instructionsContents}\n\n` +
-          `The above agent instructions were loaded from ${instructionsFilePath}. ` +
-          `Resolve any relative file references from ${instructionsDir}.\n\n`;
-      } catch (err) {
-        const reason = err instanceof Error ? err.message : String(err);
-        await onLog(
-          "stdout",
-          `[paperclip] Warning: could not read agent instructions file "${instructionsFilePath}": ${reason}\n`,
-        );
-      }
-    }
     const commandNotes = (() => {
       const notes: string[] = isAgy
         ? ["Prompt is passed to agy via --input-format stream-json on stdin for non-interactive execution."]
@@ -706,10 +712,10 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       }
       if (!instructionsFilePath) return notes;
       if (instructionsPrefix.length > 0) {
-        notes.push(
-          `Loaded agent instructions from ${instructionsFilePath}`,
-          `Prepended instructions + path directive to prompt (relative references from ${instructionsDir}).`,
-        );
+        notes.push(`Loaded agent instructions from ${instructionsFilePath}`);
+        if (!atlas) {
+          notes.push(`Prepended instructions + path directive to prompt (relative references from ${instructionsDir}).`);
+        }
         return notes;
       }
       notes.push(

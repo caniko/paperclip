@@ -13,7 +13,7 @@ import { instanceSettingsService } from "../instance-settings.js";
 import { buildNativeExecutionInput } from "../native-runtime/native-execution-input.js";
 import { nativeRuntimeContextFixture } from "../native-runtime/runtime-context.test-fixture.js";
 import { resolveSshAuthenticationBeforeRouting, selectHeartbeatEnvironment, selectHeartbeatOverflowEnvironmentId, type HeartbeatEnvironmentSelectionInput } from "./environment-selection.js";
-import { acquireAtlasExecution, assertAtlasDispatch, atlasAdmissionForAgent } from "./atlas-execution.js";
+import { acquireAtlasExecution, assertAtlasDispatch, atlasAdmissionForAgent, prepareAtlasScratch } from "./atlas-execution.js";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import { atlasExecutionPolicy, type AtlasAdmission } from "../../deployment/runtime.js";
 import type { Environment, EnvironmentLease } from "@paperclipai/shared";
@@ -50,7 +50,7 @@ it("checks the same Atlas OpenCode pins at declaration and final dispatch", () =
       { model: undefined }, { model: "provider/other" }, { variant: undefined }, { variant: "low" },
       { managedService: true }, { managedAiConnection: true }, { extraArgs: [] }, { args: [] },
       { provider: "elsewhere" }, { config: {} }, { baseUrl: "http://example.invalid" }, { xdgConfigHome: "/elsewhere" },
-      { env: { OPENAI_API_KEY: "fixture" } },
+      { instructionsFilePath: "/etc/passwd" }, { env: { OPENAI_API_KEY: "fixture" } },
     ]) {
       const drifted = { ...config, ...change };
       expect(() => atlasAdmissionForAgent({ ...agent, adapterConfig: drifted }, agent.companyId)).toThrow("No qualified Atlas");
@@ -119,6 +119,54 @@ it("checks the same Atlas Gemini agy pins at declaration and final dispatch", ()
     )).not.toThrow();
   } finally {
     vi.mocked(atlasExecutionPolicy).mockReturnValue(null);
+  }
+});
+
+it("pins instructions only in controller policy and rejects DB instructionsFilePath", async () => {
+  const home = await mkdtemp(join(tmpdir(), "paperclip-atlas-pin-"));
+  const instructionsFilePath = `/nix/store/${"a".repeat(32)}-paperclip-phemus-outreach.md`;
+  const binding: AtlasAdmission = {
+    companyId: randomUUID(), agentId: randomUUID(), environmentId: randomUUID(), adapterType: "claude_local",
+    host: "127.0.0.1", port: 2222, username: "worker", hostKey: "ssh-ed25519 fixture", privateKeyCredential: "worker-key",
+    workspaceClass: "copy-scratch", remoteWorkspacePath: "/worker/work", command: "/worker/claude", sshExecutable: "/bin/ssh",
+    instructionsFilePath,
+  };
+  const config = { engine: "cli", command: binding.command };
+  const agent = { id: binding.agentId, companyId: binding.companyId, adapterType: binding.adapterType,
+    defaultEnvironmentId: binding.environmentId, adapterConfig: config, runtimeConfig: {} };
+  const credential = join(home, "key");
+  const policy = { home, credentialFiles: { "worker-key": credential } };
+  try {
+    await writeFile(credential, "fixture key", { mode: 0o600 });
+    vi.mocked(atlasExecutionPolicy).mockReturnValue({ ...policy, admissions: [binding] });
+    const admitted = atlasAdmissionForAgent(agent, agent.companyId);
+    expect(admitted).toBe(binding);
+    const target = { ...await prepareAtlasScratch(admitted!), leaseId: randomUUID() };
+    const cwd = target.spec.atlas.scratchDir;
+    expect(target.spec.atlas.instructionsFilePath).toBe(instructionsFilePath);
+    expect(() => assertAtlasDispatch(binding, target, { ...config, env: {} }, cwd)).not.toThrow();
+
+    for (const dbPath of [instructionsFilePath, "/etc/passwd", `/nix/store/${"b".repeat(32)}-different.md`]) {
+      const driftedConfig = { ...config, instructionsFilePath: dbPath };
+      expect(() => atlasAdmissionForAgent({ ...agent, adapterConfig: driftedConfig }, agent.companyId)).toThrow(expect.objectContaining({ status: 403 }));
+      expect(() => assertAtlasDispatch(binding, target, driftedConfig, cwd)).toThrow(expect.objectContaining({ status: 403 }));
+    }
+    for (const driftedPath of [undefined, "/etc/passwd", `/nix/store/${"b".repeat(32)}-different.md`]) {
+      const driftedTarget = { ...target, spec: { ...target.spec, atlas: { ...target.spec.atlas, instructionsFilePath: driftedPath } } };
+      expect(() => assertAtlasDispatch(binding, driftedTarget, config, cwd)).toThrow(expect.objectContaining({ status: 403 }));
+    }
+
+    const unpinned = { ...binding, instructionsFilePath: undefined };
+    vi.mocked(atlasExecutionPolicy).mockReturnValue({ ...policy, admissions: [unpinned] });
+    const unpinnedTarget = { ...await prepareAtlasScratch(unpinned), leaseId: randomUUID() };
+    expect(unpinnedTarget.spec.atlas).not.toHaveProperty("instructionsFilePath");
+    expect(() => atlasAdmissionForAgent({ ...agent, adapterConfig: { ...config, instructionsFilePath } }, agent.companyId))
+      .toThrow(expect.objectContaining({ status: 403 }));
+    expect(() => assertAtlasDispatch(unpinned, target, config, cwd))
+      .toThrow(expect.objectContaining({ status: 403 }));
+  } finally {
+    vi.mocked(atlasExecutionPolicy).mockReturnValue(null);
+    await rm(home, { recursive: true, force: true });
   }
 });
 

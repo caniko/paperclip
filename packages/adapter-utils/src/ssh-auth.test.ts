@@ -1,5 +1,5 @@
 import { execFile, spawn } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -12,6 +12,7 @@ import {
   createSshCommandManagedRuntimeRunner,
   getSshEnvLabSupport,
   parseSshRemoteExecutionSpec,
+  readAtlasInstructionsFile,
   startSshEnvLabFixture,
   stopSshEnvLabFixture,
   syncDirectoryToSsh,
@@ -380,4 +381,43 @@ describe("SSH authentication source", () => {
     expect(remoteExecutionSessionMatches(configured, { ...spec, useHostAuth: false })).toBe(true);
     expect(remoteExecutionSessionMatches(configured, { ...spec, useHostAuth: true })).toBe(false);
   });
+
+  it("reads regular Atlas instructions files and rejects symlinks, directories, missing files, and FIFOs without blocking", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "paperclip-atlas-instructions-"));
+    try {
+      const regular = path.join(root, "instructions.md");
+      const link = path.join(root, "link.md");
+      const dir = path.join(root, "dir");
+      const missing = path.join(root, "missing.md");
+      await writeFile(regular, "Pinned policy\n", "utf8");
+      await symlink(regular, link);
+      await mkdir(dir);
+
+      expect(await readAtlasInstructionsFile(regular)).toBe("Pinned policy\n");
+      await expect(readAtlasInstructionsFile(link)).rejects.toThrow("not a regular file");
+      await expect(readAtlasInstructionsFile(dir)).rejects.toThrow("not a regular file");
+      await expect(readAtlasInstructionsFile(missing)).rejects.toMatchObject({ code: "ENOENT" });
+
+      if (process.platform !== "win32") {
+        const fifo = path.join(root, "policy.fifo");
+        await execFileAsync("mkfifo", [fifo], { timeout: 5_000 });
+        const { stdout } = await execFileAsync(
+          process.execPath,
+          [
+            "--import", "tsx", "-e",
+            `import { readAtlasInstructionsFile } from "./src/ssh.ts";
+             readAtlasInstructionsFile(process.argv[1]).then(
+               () => { process.exit(2); },
+               (err) => { process.stdout.write(String(err)); },
+             );`,
+            fifo,
+          ],
+          { cwd: path.resolve(import.meta.dirname, ".."), timeout: 3_000, killSignal: "SIGKILL" },
+        );
+        expect(stdout).toContain("not a regular file");
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  }, 5_000);
 });
