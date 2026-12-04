@@ -93,7 +93,7 @@ import type { NativeChatWorkspaceScope } from "../native-runtime/native-chat-wor
 import type { TrustPresetResolution } from "../trust-preset-resolver.js";
 import type { environmentRunOrchestrator } from "../environment-run-orchestrator.js";
 import type { instanceSettingsService } from "../instance-settings.js";
-import type { executionWorkspaceService, TaskWorkspaceBindingPatch } from "../execution-workspaces.js";
+import { executionWorkspaceService, type TaskWorkspaceBindingPatch } from "../execution-workspaces.js";
 import type { workspaceOperationService } from "../workspace-operations.js";
 import type { watchLegacyControllerLease } from "../legacy-controller-lease.js";
 import type {
@@ -117,7 +117,10 @@ export class RetryWorkspaceRefused extends Error {}
 
 /** Prepares the workspace and environment; dispatch and terminal lease release stay with the caller. */
 import { buildEnvironmentLeaseContext } from "../environment-runtime.js";
-import { acquireAtlasExecution, atlasAdmissionForAgent, assertAtlasEnvironment, prepareAtlasScratch } from "./atlas-execution.js";
+import { isAtlasT3CodeAdmission } from "../../deployment/runtime.js";
+import { environmentService } from "../environments.js";
+import { atlasAdmissionForAgent, assertAtlasEnvironment, assertAtlasLinkedWorktree, assertAtlasWorktreePaths, atlasM3CheckoutKey, prepareAtlasScratch, prepareAtlasT3Target, resolveAtlasT3Workspace, type acquireAtlasExecution, type AtlasT3WorkspaceSelection } from "./atlas-execution.js";
+import { isDeepStrictEqual } from "node:util";
 
 export interface HeartbeatWorkspacePreparationInput {
   signal?: AbortSignal;
@@ -153,6 +156,7 @@ export interface HeartbeatWorkspacePreparationInput {
   };
   environment: {
     atlasLease?: Awaited<ReturnType<typeof acquireAtlasExecution>> | null;
+    atlasWorkspace?: AtlasT3WorkspaceSelection | null;
     selectedEnvironmentId: string | null;
     localEnvironment: Environment;
     selectedEnvironmentForConfig: Environment | null;
@@ -201,28 +205,112 @@ export async function prepareHeartbeatWorkspace(db: Db, input: HeartbeatWorkspac
   if (binding) {
     const acquired = input.environment.atlasLease;
     const config = input.config.runtimeConfig;
+    const local = isAtlasT3CodeAdmission(binding);
     if (!acquired || input.environment.selectedEnvironmentId !== binding.environmentId ||
-        !config || config.command !== binding.command || config.engine !== "cli") {
-      throw new Error("Atlas workspace preparation requires a qualified lease and CLI command");
+        !config || config.command !== binding.command ||
+        (!local && config.engine !== "cli")) {
+      throw new Error("Atlas workspace preparation requires a qualified lease and adapter config");
     }
     assertAtlasEnvironment(binding, acquired.environment);
     await input.controllerLease.assertOwned();
-    const executionTarget = { ...await prepareAtlasScratch(binding), leaseId: acquired.lease.id };
-    const cwd = executionTarget.spec.atlas.scratchDir;
+    const authorized = input.environment.atlasWorkspace;
+    const reload = local ? () => resolveAtlasT3Workspace(
+      db, binding, input.task.issueId, input.services.executionWorkspacesSvc,
+    ) : null;
+    const workspace = reload ? await reload() : null;
+    const assertSelection = (resolved: typeof workspace) => {
+      if (local && (!resolved || !isDeepStrictEqual(resolved.identity, authorized))) {
+        throw new Error("Atlas M3 issue workspace binding changed after selection");
+      }
+    };
+    assertSelection(workspace);
+    const worktree = workspace?.worktree;
+    const identity = workspace?.identity;
+    let atlasWorkspace = identity ?? null;
+    let persistedAtlasWorkspace = worktree ?? null;
+    let claimedCheckoutKey: string | undefined;
+    const realized = local && reload && workspace && identity?.strategy === "git_worktree" && !worktree
+      ? await realizeExecutionWorkspace({
+        base: {
+          baseCwd: identity.canonicalSourcePath, source: "project_primary", projectId: identity.projectId,
+          workspaceId: identity.projectWorkspaceId, repoUrl: workspace.repoUrl, repoRef: identity.baseRef,
+        },
+        config: { workspaceStrategy: { type: "git_worktree", worktreeParentDir: identity.worktreeParentDir,
+          branchTemplate: identity.branchTemplate } },
+        issue: input.task.issueRef, agent: input.agent, skipHostProvision: true, sanitizeGitExecution: true,
+        beforeSourceCopy: async (source, target) => {
+          await input.controllerLease.assertOwned();
+          assertSelection(await reload());
+          if (source !== identity.gitOwnerRoot) throw new Error("Atlas M3 source repository changed before worktree realization");
+          const targetPath = await assertAtlasWorktreePaths(binding, source, target);
+          const checkoutKey = await atlasM3CheckoutKey(targetPath, true);
+          await environmentService(db).claimAtlasM3Worktree(acquired.lease, checkoutKey);
+          claimedCheckoutKey = checkoutKey;
+        },
+        beforeWorktreeReuse: async (source, target) => {
+          await assertAtlasLinkedWorktree(await assertAtlasWorktreePaths(binding, source, target), source);
+        },
+      })
+      : null;
+    const executionTarget = local
+      ? prepareAtlasT3Target(binding, realized?.cwd ?? identity!.cwd, acquired.lease.id)
+      : { ...await prepareAtlasScratch(binding), leaseId: acquired.lease.id };
+    const cwd = executionTarget.kind === "local"
+      ? executionTarget.workspaceRealization.authoritativeRoot
+      : executionTarget.spec.atlas.scratchDir;
+    if (local && realized && input.task.issueId && identity) {
+      await assertAtlasLinkedWorktree(cwd, identity.gitOwnerRoot!);
+      const checkoutKey = cwd;
+      if (checkoutKey !== claimedCheckoutKey) throw new Error("Atlas M3 worktree changed after its checkout claim");
+      const issueId = input.task.issueId;
+      const bound = await db.transaction(async transaction => {
+        const tx = transaction as unknown as Db;
+        const workspaces = executionWorkspaceService(tx);
+        await tx.select({ id: issues.id }).from(issues)
+          .where(and(eq(issues.companyId, binding.companyId), eq(issues.id, issueId))).for("no key update");
+        assertSelection(await resolveAtlasT3Workspace(tx, binding, issueId, workspaces));
+        const stored = await workspaces.create({
+          companyId: binding.companyId, projectId: identity.projectId, projectWorkspaceId: identity.projectWorkspaceId,
+          sourceIssueId: issueId, name: realized.branchName ?? "Atlas M3 worktree",
+          mode: "isolated_workspace", strategyType: "git_worktree", providerType: "git_worktree",
+          cwd, providerRef: cwd, repoUrl: realized.repoUrl, baseRef: realized.repoRef, branchName: realized.branchName,
+        });
+        if (!stored) throw new Error("Could not persist the realized Atlas M3 worktree");
+        const task = await workspaces.bindTaskWorkspace(binding.companyId, issueId, stored.id);
+        const [leased] = await tx.update(environmentLeases).set({ executionWorkspaceId: stored.id }).where(and(
+          eq(environmentLeases.id, acquired.lease.id), eq(environmentLeases.status, "active"),
+          eq(environmentLeases.heartbeatRunId, input.run.id),
+        )).returning({ id: environmentLeases.id });
+        if (!leased) throw new Error("Atlas M3 lease changed during worktree binding");
+        return { workspace: stored, revision: task.workspaceBindingRevision };
+      });
+      atlasWorkspace = { ...identity, cwd, checkoutKey, issue: {
+        ...identity.issue!, executionWorkspaceId: bound.workspace.id, workspaceBindingRevision: bound.revision,
+      } };
+      persistedAtlasWorkspace = bound.workspace;
+    }
     const resolvedWorkspace: ResolvedWorkspaceForRun = {
-      cwd, source: "agent_home" as const, projectId: null, workspaceId: null, repoUrl: null, repoRef: null,
+      cwd, source: worktree ? "task_session" : workspace?.identity.projectWorkspaceId ? "project_primary" : "agent_home",
+      projectId: workspace?.identity.projectId ?? null, workspaceId: workspace?.identity.projectWorkspaceId ?? null,
+      repoUrl: workspace?.repoUrl ?? null, repoRef: workspace?.repoRef ?? null,
       warnings: [], baseCwdFallback: false, materializationFailures: [], workspaceHints: [],
       additionalWorkspaces: [], referencedProjectFailures: [],
     };
-    const executionWorkspace: RealizedExecutionWorkspace = {
-      cwd, baseCwd: cwd, source: "agent_home", projectId: null, workspaceId: null, repoUrl: null, repoRef: null,
-      strategy: "project_primary", branchName: null, worktreePath: null, warnings: [], created: true, branchCreatedByRuntime: false,
-    };
-    const workspaceRealization = { driver: "ssh", workspaceClass: binding.workspaceClass };
+    const { source, projectId, workspaceId, repoUrl, repoRef } = resolvedWorkspace;
+    const strategyType = identity?.strategy ?? "project_primary";
+    const executionWorkspace: RealizedExecutionWorkspace = realized
+      ? { ...realized, cwd, worktreePath: cwd }
+      : {
+        cwd, baseCwd: identity?.canonicalSourcePath ?? cwd, source, projectId, workspaceId, repoUrl, repoRef,
+        strategy: strategyType, branchName: worktree?.branchName ?? null, worktreePath: worktree ? cwd : null,
+        warnings: [], created: !local, branchCreatedByRuntime: false,
+      };
+    const workspaceRealization = local ? { driver: "local" } : { driver: "ssh", workspaceClass: binding.workspaceClass };
     const latestWorkspaceConfigMetadata = buildEffectiveRunWorkspaceConfigMetadata({
-      mode: "isolated_workspace", projectId: null, projectWorkspaceId: null, strategyType: "project_primary",
-      workspaceStrategy: null, repoUrl: null, repoRef: null, configSnapshot: input.config.configSnapshot,
-      environment: { selectedEnvironmentId: binding.environmentId, driver: "ssh" }, realization: workspaceRealization,
+      mode: strategyType === "git_worktree" || !local ? "isolated_workspace" : workspaceId ? "shared_workspace" : "agent_default",
+      projectId, projectWorkspaceId: workspaceId, strategyType,
+      workspaceStrategy: null, repoUrl, repoRef, configSnapshot: input.config.configSnapshot,
+      environment: { selectedEnvironmentId: binding.environmentId, driver: acquired.environment.driver }, realization: workspaceRealization,
       secretManifest: [],
     });
     const workspaceConfigFreshness = resolveExecutionWorkspaceConfigFreshness({
@@ -230,18 +318,19 @@ export async function prepareHeartbeatWorkspace(db: Db, input: HeartbeatWorkspac
     });
     const now = Date.now();
     return {
-      workspaceOwnership: undefined, resolvedWorkspace, executionWorkspace,
+      atlasWorkspace, workspaceOwnership: undefined, resolvedWorkspace, executionWorkspace,
       hostExecutionWorkspaceConfig: {}, skipHostProvision: true,
       latestWorkspaceConfigMetadata, workspaceConfigFreshness,
       workspaceOperationRecorder: input.services.workspaceOperationsSvc.createRecorder({
-        companyId: input.agent.companyId, heartbeatRunId: input.run.id, issueId: input.task.issueId, executionWorkspaceId: null,
+        companyId: input.agent.companyId, heartbeatRunId: input.run.id, issueId: input.task.issueId,
+        executionWorkspaceId: persistedAtlasWorkspace?.id ?? null,
       }),
-      reusedExecutionWorkspace: false, persistedExecutionWorkspace: null, projectRepositoryPaths: [],
+      reusedExecutionWorkspace: Boolean(worktree || (realized && !realized.created)), persistedExecutionWorkspace: persistedAtlasWorkspace, projectRepositoryPaths: [],
       resolvedWorkspaceReusePolicy: resolveExecutionWorkspaceReuseProvisioningPolicy({ requestedShouldReuseExisting: false, workspaceConfigFreshness }),
       environmentAcquireStartedAtMs: now, environmentRealizeEndedAtMs: now,
       selectedEnvironment: acquired.environment,
-      activeEnvironmentLease: { ...acquired, leaseContext: buildEnvironmentLeaseContext({ persistedExecutionWorkspace: null }) },
-      realizationResult: { ...acquired, workspaceRealization, executionTarget, remoteExecution: null, persistedExecutionWorkspace: null },
+      activeEnvironmentLease: { ...acquired, leaseContext: buildEnvironmentLeaseContext({ persistedExecutionWorkspace: persistedAtlasWorkspace }) },
+      realizationResult: { ...acquired, workspaceRealization, executionTarget, remoteExecution: null, persistedExecutionWorkspace: persistedAtlasWorkspace },
       workspaceRealization, executionTarget, workspaceRestoreSource: acquired.lease,
     };
   }

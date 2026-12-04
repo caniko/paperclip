@@ -3,13 +3,18 @@ import { environmentLeases, type Db } from "@paperclipai/db";
 import type { ProviderResourceDisposition } from "./environment-runtime.js";
 import { ENVIRONMENT_CLEANUP_RETRY_MS, pendingCleanupDeadlineSql } from "./environment-cleanup-state.js";
 
-
+// Missing proof on a legacy Atlas M3 run is unverified, not permission to release.
+export function atlasM3LeaseCanRelease() {
+  return sql`(${environmentLeases.metadata}->'atlasM3' is distinct from 'true'::jsonb
+    or ${environmentLeases.metadata}->'stopVerificationRequired' = 'false'::jsonb
+    or ${environmentLeases.metadata}->'stopVerified' = 'true'::jsonb) is true`;
+}
 
 export function pendingRunLeaseReleaseCondition(destroy: boolean) {
-  return or(eq(environmentLeases.status, "active"),
+  return and(atlasM3LeaseCanRelease(), or(eq(environmentLeases.status, "active"),
     and(eq(environmentLeases.status, "pending_cleanup"),
       sql`(${environmentLeases.metadata} ? 'nativeWorkspaceExportResume' or ${environmentLeases.metadata} ? 'sandboxStopAndRetain')`),
-    destroy ? and(eq(environmentLeases.status, "retained"), eq(environmentLeases.cleanupStatus, "failed")) : undefined);
+    destroy ? and(eq(environmentLeases.status, "retained"), eq(environmentLeases.cleanupStatus, "failed")) : undefined));
 }
 
 export function runLeaseReleaseDeadlineSql(now = Date.now()) {

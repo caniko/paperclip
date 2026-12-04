@@ -1,16 +1,245 @@
+import { execFile } from "node:child_process";
+import { existsSync, realpathSync } from "node:fs";
 import fs from "node:fs/promises";
+import { hostname } from "node:os";
 import path from "node:path";
+import { promisify } from "node:util";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
-import type { agents } from "@paperclipai/db";
-import type { Environment } from "@paperclipai/shared";
-import { atlasExecutionPolicy, readCredential, type AtlasAdmission } from "../../deployment/runtime.js";
+import { readT3Options } from "@paperclipai/adapter-t3code-local/options";
+import { canonicalT3Workspace } from "@paperclipai/adapter-t3code-local/server";
+import { parseObject } from "../../adapters/utils.js";
+import { issues, projects, projectWorkspaces, type Db, type agents } from "@paperclipai/db";
+import { and, eq } from "drizzle-orm";
+import { readRemoteWorkspaceAuthority, type Environment, type ExecutionWorkspace } from "@paperclipai/shared";
+import { atlasExecutionPolicy, isAtlasT3CodeAdmission, readCredential, type AtlasAdmission, type AtlasSshAdmission, type AtlasT3CodeAdmission } from "../../deployment/runtime.js";
 import { forbidden } from "../../errors.js";
 import type { environmentService } from "../environments.js";
+import type { executionWorkspaceService } from "../execution-workspaces.js";
+import { resolveProjectDefaultWorkspaceId } from "../project-default-workspace.js";
+import {
+  applyDefaultIsolatedExecutionWorkspacePolicy, gateProjectExecutionWorkspacePolicy,
+  parseIssueExecutionWorkspaceSettings, parseProjectExecutionWorkspacePolicy, resolveExecutionWorkspaceMode,
+} from "../execution-workspace-policy.js";
+import { instanceSettingsService } from "../instance-settings.js";
+import { resolveHomeAwarePath } from "../../home-paths.js";
+import { resolveGitOwnerRepoRoot, sanitizedWorkspaceGit } from "../workspace-runtime.js";
 
 type Agent = Pick<typeof agents.$inferSelect, "id" | "companyId" | "adapterType" | "adapterConfig" | "runtimeConfig" | "defaultEnvironmentId">;
 
+const ATLAS_T3_CONFIG_KEYS = ["command", "provider", "model", "options", "timeoutSec", "graceSec", "instructionsFilePath", "cwd", "env"];
+const execFileAsync = promisify(execFile);
+
+function atlasT3Environment(binding: AtlasT3CodeAdmission): Record<string, string> {
+  return { M3CODE_BASE_DIR: binding.baseDir, T3CODE_HOME: binding.baseDir, M3CODE_HOME: path.join(binding.baseDir, "m3") };
+}
+
+export function pinnedAtlasT3Config(binding: AtlasT3CodeAdmission, saved: Record<string, unknown>, dispatchCwd?: string) {
+  return {
+    command: binding.command, provider: binding.provider, model: binding.model,
+    ...(binding.options ? { options: { ...binding.options } } : {}),
+    ...(binding.instructionsFilePath ? { instructionsFilePath: binding.instructionsFilePath } : {}),
+    ...(typeof saved.timeoutSec === "number" ? { timeoutSec: saved.timeoutSec } : {}),
+    ...(typeof saved.graceSec === "number" ? { graceSec: saved.graceSec } : {}),
+    cwd: dispatchCwd ?? (typeof saved.cwd === "string" ? saved.cwd : binding.allowedWorkspaceRoots[0]!),
+    ...(dispatchCwd === undefined ? {} : { allowedWorkspaceRoots: binding.allowedWorkspaceRoots, enforcePinnedSession: true }),
+    env: atlasT3Environment(binding),
+  };
+}
+
+function matchesAtlasT3Config(binding: AtlasT3CodeAdmission, config: Record<string, unknown>, dispatch: boolean) {
+  const { allowedWorkspaceRoots, enforcePinnedSession, ...saved } = config;
+  if (dispatch
+    ? allowedWorkspaceRoots !== binding.allowedWorkspaceRoots || enforcePinnedSession !== true
+    : Object.hasOwn(config, "allowedWorkspaceRoots") || Object.hasOwn(config, "enforcePinnedSession")) return false;
+  if (config.provider !== binding.provider || config.model !== binding.model ||
+      config.instructionsFilePath !== binding.instructionsFilePath ||
+      !Object.keys(saved).every((key) => ATLAS_T3_CONFIG_KEYS.includes(key)) ||
+      (config.cwd !== undefined && (typeof config.cwd !== "string" || !path.isAbsolute(config.cwd) || config.cwd.includes("\0")))) return false;
+  const actualOptions = readT3Options(config.options);
+  if (actualOptions === null || JSON.stringify(actualOptions) !== JSON.stringify(readT3Options(binding.options))) return false;
+  if (config.env === undefined) return !dispatch;
+  const env = atlasT3Environment(binding);
+  // A server URL is not pinned by this admission; do not accept it as an override.
+  return typeof config.env === "object" && config.env !== null && Object.getPrototypeOf(config.env) === Object.prototype &&
+    (!dispatch || Object.keys(config.env).length === Object.keys(env).length) &&
+    Object.entries(config.env).every(([key, value]) => Object.hasOwn(env, key) && env[key] === value);
+}
+
+function requireAtlasT3Workspace(binding: AtlasT3CodeAdmission, cwd: string) {
+  const canonical = canonicalT3Workspace(cwd, binding.allowedWorkspaceRoots);
+  if (canonical) return canonical;
+  throw forbidden("Atlas M3 workspace must be an existing directory inside an allowed workspace root");
+}
+
+export interface AtlasT3WorkspaceSelection {
+  issue: Pick<typeof issues.$inferSelect, "projectId" | "projectWorkspaceId" | "executionWorkspaceId" | "workspaceBindingRevision">
+    & { settings: unknown; intent: typeof issues.$inferSelect.workspaceSelection } | undefined;
+  projectId: string | null;
+  projectWorkspaceId: string | null;
+  canonicalSourcePath: string;
+  cwd: string;
+  checkoutKey: string;
+  strategy: "git_worktree" | "project_primary";
+  worktreeParentDir: string | null;
+  gitOwnerRoot: string | null;
+  baseRef: string | null;
+  branchTemplate: string | null;
+}
+
+// For linked worktrees this is the individual checkout, not its Git owner.
+export async function atlasM3CheckoutKey(canonicalCwd: string, allowMissing = false): Promise<string> {
+  let gitRoot: string;
+  try {
+    const git = sanitizedWorkspaceGit(["rev-parse", "--show-toplevel"], { ...process.env, LC_ALL: "C" });
+    const { stdout } = await execFileAsync("git", git.args, { cwd: canonicalCwd, env: git.env, timeout: 30_000 });
+    gitRoot = stdout.replace(/\n$/, "");
+  } catch (error) {
+    const failure = error as NodeJS.ErrnoException & { stderr?: string };
+    if (failure.stderr?.startsWith("fatal: not a git repository") ||
+        failure.stderr?.startsWith("fatal: this operation must be run in a work tree") ||
+        (allowMissing && failure.code === "ENOENT" && !existsSync(canonicalCwd))) return canonicalCwd;
+    throw error;
+  }
+  return realpathSync(gitRoot);
+}
+
+export async function assertAtlasLinkedWorktree(cwd: string, gitOwnerRoot: string) {
+  if (cwd === gitOwnerRoot || !(await fs.lstat(path.join(cwd, ".git")).catch(() => null))?.isFile()
+      || await atlasM3CheckoutKey(cwd).catch(() => null) !== cwd
+      || await resolveGitOwnerRepoRoot(cwd, true).catch(() => null) !== gitOwnerRoot) {
+    throw forbidden("Atlas M3 requires a real linked Git worktree of the selected source repository");
+  }
+  const gitDirCommand = sanitizedWorkspaceGit(["rev-parse", "--absolute-git-dir"]);
+  const { stdout: gitDirOutput } = await execFileAsync("git", gitDirCommand.args, {
+    cwd, env: gitDirCommand.env, timeout: 30_000,
+  });
+  const gitDir = gitDirOutput.replace(/\n$/, "");
+  const backPointer = await fs.readFile(path.join(gitDir, "gitdir"), "utf8")
+    .then(pointer => fs.realpath(path.resolve(gitDir, pointer.replace(/\n$/, ""))))
+    .catch(() => null);
+  if (backPointer !== path.join(cwd, ".git")) {
+    throw forbidden("Atlas M3 requires a real linked Git worktree whose registration points back to its checkout");
+  }
+  const git = sanitizedWorkspaceGit(["worktree", "list", "--porcelain", "-z"]);
+  const { stdout } = await execFileAsync("git", git.args, { cwd, env: git.env, timeout: 30_000 });
+  if (!stdout.split("\0\0").slice(1).some(entry => entry.startsWith(`worktree ${cwd}\0`))) {
+    throw forbidden("Atlas M3 requires a real linked Git worktree registered with the selected source repository");
+  }
+}
+
+export async function resolveAtlasT3Workspace(
+  db: Db, binding: AtlasT3CodeAdmission, issueId: string | null,
+  workspaces: Pick<ReturnType<typeof executionWorkspaceService>, "getStoredById">,
+): Promise<{ identity: AtlasT3WorkspaceSelection; worktree: ExecutionWorkspace | null; repoUrl: string | null; repoRef: string | null }> {
+  const [issue] = issueId ? await db.select({
+    projectId: issues.projectId, projectWorkspaceId: issues.projectWorkspaceId,
+    executionWorkspaceId: issues.executionWorkspaceId, workspaceBindingRevision: issues.workspaceBindingRevision,
+    settings: issues.executionWorkspaceSettings, intent: issues.workspaceSelection,
+  }).from(issues).where(and(eq(issues.id, issueId), eq(issues.companyId, binding.companyId))) : [];
+  if (issueId && !issue) throw forbidden("Atlas M3 issue workspace binding is unavailable");
+  let worktree: ExecutionWorkspace | null = null;
+  if (issue?.executionWorkspaceId) {
+    worktree = await workspaces.getStoredById(binding.companyId, issue.executionWorkspaceId);
+    if (!worktree || worktree.status !== "active" || worktree.strategyType !== "git_worktree"
+      || (worktree.providerType !== "git_worktree" && worktree.providerType !== "local_fs")
+      || readRemoteWorkspaceAuthority(worktree.metadata)) {
+      throw forbidden("Atlas M3 requires a bound local git worktree");
+    }
+  }
+  const projectId = worktree?.projectId ?? issue?.projectId ?? null;
+  const sourceId = worktree?.projectWorkspaceId ?? issue?.projectWorkspaceId ??
+    (projectId ? await resolveProjectDefaultWorkspaceId(db, { companyId: binding.companyId, projectId }) : null);
+  const [source] = sourceId ? await db.select().from(projectWorkspaces).where(and(
+    eq(projectWorkspaces.companyId, binding.companyId), eq(projectWorkspaces.id, sourceId),
+  )).limit(1) : [];
+  if (sourceId && !source) throw forbidden("Atlas M3 project workspace is unavailable");
+  if (source && (source.sourceType === "remote_managed" || source.remoteProvider || source.remoteWorkspaceRef)) {
+    throw forbidden("Atlas M3 requires a local project workspace");
+  }
+  if (source && !source.cwd) throw forbidden("Atlas M3 project workspace directory is unavailable");
+  const canonicalSourcePath = requireAtlasT3Workspace(binding, source?.cwd ?? binding.allowedWorkspaceRoots[0]!);
+  const cwd = worktree ? requireAtlasT3Workspace(binding, worktree.cwd ?? "") : canonicalSourcePath;
+  const resolvedProjectId = source?.projectId ?? projectId;
+  const [project] = resolvedProjectId ? await db.select({ policy: projects.executionWorkspacePolicy })
+    .from(projects).where(and(eq(projects.id, resolvedProjectId), eq(projects.companyId, binding.companyId))) : [];
+  const rawPolicy = parseObject(project?.policy);
+  const rawStrategy = parseObject(rawPolicy.workspaceStrategy);
+  const storedPolicy = parseProjectExecutionWorkspacePolicy(rawPolicy);
+  if (rawPolicy.storageProviderPluginId != null || rawPolicy.environmentId != null ||
+      (rawStrategy.type != null && rawStrategy.type !== "git_worktree" && rawStrategy.type !== "project_primary") ||
+      Object.entries(rawStrategy).some(([key, value]) => value != null &&
+        (!["type", "worktreeParentDir", "baseRef", "branchTemplate"].includes(key) || typeof value !== "string"))) {
+    throw forbidden("Atlas M3 permits only its controller-allowed workspace without execution overrides");
+  }
+  const experimental = resolvedProjectId ? await instanceSettingsService(db).getExperimentalReadOnly() : null;
+  const policy = applyDefaultIsolatedExecutionWorkspacePolicy({
+    projectPolicy: gateProjectExecutionWorkspacePolicy(storedPolicy, experimental?.enableIsolatedWorkspaces === true),
+    defaultIsolatedWorkspacesEnabled: experimental?.enableIsolatedWorkspaces === true && experimental.enableIsolatedWorkspacesByDefault === true,
+    hasProjectWorkspace: Boolean(source),
+  });
+  const issueSettings = parseIssueExecutionWorkspaceSettings(issue?.settings);
+  const selected = issue?.intent?.selection;
+  const effectiveMode = issueSettings?.mode === "reuse_existing" ? "reuse_existing"
+    : resolveExecutionWorkspaceMode({ projectPolicy: policy, legacyUseProjectWorkspace: null, issueSettings });
+  if ((effectiveMode !== "shared_workspace" && effectiveMode !== "isolated_workspace" && effectiveMode !== "reuse_existing") ||
+      (effectiveMode === "reuse_existing" && !worktree)) {
+    throw forbidden(`Atlas M3 does not support execution workspace mode "${effectiveMode}"`);
+  }
+  const mode = selected?.kind === "configured_source" && (!issueSettings?.mode || issueSettings.mode === "inherit")
+    ? selected.mode === "managed_isolated" ? "isolated_workspace" : "shared_workspace"
+    : effectiveMode;
+  const strategy = worktree || mode === "isolated_workspace" ? "git_worktree" : "project_primary";
+  if (strategy === "git_worktree" && !source?.cwd) throw forbidden("Atlas M3 project workspace directory is unavailable");
+  const gitOwnerRoot = strategy === "git_worktree" ? await resolveGitOwnerRepoRoot(canonicalSourcePath, true) : null;
+  if (worktree && gitOwnerRoot) await assertAtlasLinkedWorktree(cwd, gitOwnerRoot);
+  else if (gitOwnerRoot) requireAtlasT3Workspace(binding, gitOwnerRoot);
+  const { worktreeParentDir: configuredParent, baseRef, branchTemplate } = policy?.workspaceStrategy ?? {};
+  const worktreeParentDir = gitOwnerRoot && configuredParent
+    ? await resolveAtlasWorktreePath(binding, configuredParent.startsWith("~") || path.isAbsolute(configuredParent)
+      ? resolveHomeAwarePath(configuredParent) : path.resolve(gitOwnerRoot, configuredParent))
+    : null;
+  return {
+    identity: {
+      issue, projectId: resolvedProjectId, projectWorkspaceId: source?.id ?? null,
+      canonicalSourcePath, cwd, checkoutKey: await atlasM3CheckoutKey(cwd), strategy, worktreeParentDir,
+      gitOwnerRoot, baseRef: baseRef ?? source?.repoRef ?? null, branchTemplate: branchTemplate ?? null,
+    },
+    worktree, repoUrl: worktree?.repoUrl ?? source?.repoUrl ?? null,
+    repoRef: worktree?.baseRef ?? source?.repoRef ?? null,
+  };
+}
+
+export async function assertAtlasWorktreePaths(binding: AtlasT3CodeAdmission, source: string, target: string) {
+  requireAtlasT3Workspace(binding, source);
+  return resolveAtlasWorktreePath(binding, target);
+}
+
+async function resolveAtlasWorktreePath(binding: AtlasT3CodeAdmission, target: string) {
+  // Resolve a not-yet-created path through its closest existing ancestor.
+  let ancestor = target;
+  for (;;) {
+    try {
+      await fs.lstat(ancestor);
+      return path.join(requireAtlasT3Workspace(binding, ancestor), path.relative(ancestor, target));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      ancestor = path.dirname(ancestor);
+    }
+  }
+}
+
+export function prepareAtlasT3Target(binding: AtlasT3CodeAdmission, cwd: string, leaseId: string) {
+  const canonical = requireAtlasT3Workspace(binding, cwd);
+  return {
+    kind: "local", environmentId: binding.environmentId, leaseId,
+    workspaceRealization: { mode: "in_place", authoritativeRoot: canonical, pathAliases: [], outboundRestorePaths: [] },
+  } satisfies AdapterExecutionTarget;
+}
+
 function matchesAtlasAdapterConfig(binding: AtlasAdmission, config: Record<string, unknown> | null | undefined, dispatch = false) {
-  if (config?.engine !== "cli" || config.command !== binding.command) return false;
+  if (config?.command !== binding.command) return false;
+  if (isAtlasT3CodeAdmission(binding)) return matchesAtlasT3Config(binding, config, dispatch);
+  if (config.engine !== "cli") return false;
   const allowed = binding.adapterType === "gemini_local"
     ? ["engine", "command", "model", "timeoutSec", "cliFlavor"]
     : ["engine", "command", "model", "timeoutSec", "dangerouslySkipPermissions"];
@@ -41,11 +270,18 @@ export function atlasAdmissionForAgent(agent: Agent, companyId: string): AtlasAd
   return admission;
 }
 
-function atlasKnownHosts(binding: AtlasAdmission) {
+function atlasKnownHosts(binding: AtlasSshAdmission) {
   return `${binding.port === 22 ? binding.host : `[${binding.host}]:${binding.port}`} ${binding.hostKey}`;
 }
 
 export function assertAtlasEnvironment(binding: AtlasAdmission, environment: Environment | null): asserts environment is Environment {
+  if (isAtlasT3CodeAdmission(binding)) {
+    if (environment?.id !== binding.environmentId || environment.driver !== "local" ||
+        environment.status !== "active" || Object.keys(environment.envVars ?? {}).length > 0) {
+      throw forbidden("Atlas M3 environment is unavailable or differs from the controller pin");
+    }
+    return;
+  }
   const knownHosts = atlasKnownHosts(binding);
   const config = environment?.config;
   if (!environment || environment.id !== binding.environmentId || environment.driver !== "ssh" || environment.status !== "active" ||
@@ -67,26 +303,45 @@ export async function acquireAtlasExecution(input: {
   binding: AtlasAdmission;
   runId: string | null;
   issueId: string | null;
+  workspace?: AtlasT3WorkspaceSelection | null;
   assertOwned?: () => Promise<void>;
 }) {
   const { environments, binding } = input;
   const environment = await environments.getById(binding.environmentId);
   assertAtlasEnvironment(binding, environment);
-  // Unlike the ordinary SSH driver's acquire, this only reserves a DB slot. It
-  // doesn't resolve credentials or prepare the directory on the worker.
+  const placement = isAtlasT3CodeAdmission(binding)
+    ? { driver: "local" as const, atlasM3: true, atlasM3Host: hostname(), stopVerificationRequired: false, stopVerified: false }
+    : { driver: "ssh" as const, remoteCwd: binding.remoteWorkspacePath };
+  const capacity = placement.driver === "local" ? parseObject(environment.config.capacity).maxConcurrentRuns : undefined;
+  const maxConcurrentRuns = typeof capacity === "number" && Number.isFinite(capacity)
+    ? Math.max(1, Math.min(16, Math.floor(capacity))) : 1;
+  const { workspace } = input;
+  if (isAtlasT3CodeAdmission(binding) && input.runId && !workspace) {
+    throw forbidden("Atlas M3 run requires a selected checkout");
+  }
+  const atlasM3Workspace = isAtlasT3CodeAdmission(binding) && workspace &&
+      (workspace.strategy === "project_primary" || workspace.issue?.executionWorkspaceId)
+    ? workspace.checkoutKey
+    : undefined;
+  // Reserve only the DB slot; the generic driver must not prepare directories
+  // or resolve credentials outside the admitted execution path.
   const lease = await environments.acquireLease({
     companyId: binding.companyId, environmentId: binding.environmentId,
     issueId: input.issueId, heartbeatRunId: input.runId, assertCompanyBinding: true,
-    leasePolicy: "ephemeral", provider: "ssh", maxConcurrentRuns: 1,
-    metadata: { agentId: binding.agentId, driver: "ssh", remoteCwd: binding.remoteWorkspacePath },
+    leasePolicy: "ephemeral", provider: placement.driver, maxConcurrentRuns,
+    atlasM3Workspace, executionWorkspaceId: workspace?.issue?.executionWorkspaceId ?? null,
+    metadata: { agentId: binding.agentId, ...placement },
   });
   try {
     await input.assertOwned?.();
     const acquired = await environments.getById(lease.environmentId ?? "");
     assertAtlasEnvironment(binding, acquired);
-    if (lease.companyId !== binding.companyId || lease.provider !== "ssh" || lease.status !== "active" ||
-        lease.metadata?.driver !== "ssh" || lease.metadata.agentId !== binding.agentId ||
-        lease.metadata.remoteCwd !== binding.remoteWorkspacePath || lease.heartbeatRunId !== input.runId) {
+    if (lease.companyId !== binding.companyId || lease.environmentId !== binding.environmentId ||
+        lease.provider !== placement.driver || lease.status !== "active" ||
+        lease.metadata?.driver !== placement.driver || lease.metadata.agentId !== binding.agentId ||
+        (atlasM3Workspace && lease.metadata.atlasM3WorkspacePath !== atlasM3Workspace) ||
+        (!isAtlasT3CodeAdmission(binding) && lease.metadata.remoteCwd !== binding.remoteWorkspacePath) ||
+        lease.heartbeatRunId !== input.runId) {
       throw forbidden("Acquired Atlas lease differs from the admitted execution binding");
     }
     return { environment: acquired, lease };
@@ -96,7 +351,7 @@ export async function acquireAtlasExecution(input: {
   }
 }
 
-export async function prepareAtlasScratch(binding: AtlasAdmission) {
+export async function prepareAtlasScratch(binding: AtlasSshAdmission) {
   const policy = atlasExecutionPolicy()!;
   const home = await fs.realpath(policy.home);
   const root = path.join(home, "atlas-quarantine");
@@ -126,6 +381,17 @@ export async function prepareAtlasScratch(binding: AtlasAdmission) {
 }
 
 export function assertAtlasDispatch(binding: AtlasAdmission, target: AdapterExecutionTarget | null | undefined, config: Record<string, unknown>, cwd: string) {
+  if (isAtlasT3CodeAdmission(binding)) {
+    if (target?.kind !== "local" || target.environmentId !== binding.environmentId || !target.leaseId ||
+        target.workspaceRealization?.mode !== "in_place" || target.workspaceRealization.authoritativeRoot !== cwd ||
+        config.cwd !== cwd || !matchesAtlasAdapterConfig(binding, config, true)) {
+      throw forbidden("Final Atlas M3 dispatch differs from the qualified binding");
+    }
+    if (requireAtlasT3Workspace(binding, cwd) !== cwd) {
+      throw forbidden("Final Atlas M3 dispatch requires the canonical workspace path");
+    }
+    return;
+  }
   const expectedSkipPermissions = binding.adapterType === "gemini_local" && binding.dangerouslySkipPermissions === true;
   if (target?.kind !== "remote" || target.transport !== "ssh" || target.environmentId !== binding.environmentId || !target.leaseId ||
     target.remoteCwd !== binding.remoteWorkspacePath || target.spec.remoteCwd !== target.remoteCwd ||

@@ -306,6 +306,8 @@ export interface AdapterExecutionContext {
   onDispatch?: () => void;
   onSpawn?: (meta: { pid: number; processGroupId: number | null; startedAt: string }) => Promise<void>;
   authToken?: string;
+  /** Controller-owned renewal of a run token. Null ends renewal. */
+  authTokenRefresh?: { intervalMs: number; refresh: () => Promise<string | null> };
   /**
    * The injected OpenTelemetry startup trace context (tracer + root
    * parent-context helper). The server passes the real, endpoint-gated

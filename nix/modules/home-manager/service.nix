@@ -148,7 +148,7 @@ in {
       type = lib.types.nullOr json.type;
       default = null;
       example = {admissions = [];};
-      description = "Controller-owned Atlas SSH admission policy. Only credential references, never credential contents. Empty admissions permit Board access but no agent runs.";
+      description = "Controller-owned Atlas admission policy for qualified SSH workers and pinned local t3code_local agents. Use credential references, never credential contents. Empty admissions permit Board access but no agent runs.";
     };
     manifest = lib.mkOption {
       inherit (json) type;

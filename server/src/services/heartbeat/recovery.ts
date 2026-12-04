@@ -1,6 +1,6 @@
 import { settleOwnableKind } from "../recovery/ownership-invariant-report.js";
 import { isRunHandedOffForShutdown, markRunHandedOffForShutdown } from "./shutdown-handoff.js";
-import { ORPHANED_RUN_LEASE_FAILURE_REASON } from "../environment-run-lease-settlement.js";
+import { ORPHANED_RUN_LEASE_FAILURE_REASON, recheckHeldAtlasM3Lease } from "../environment-run-lease-settlement.js";
 import { ENVIRONMENT_LEASE_CONTROLLER_KEY } from "../environment-lease-controller.js";
 import { leaseReleaseRetryDueAt, readLeaseReleaseDeferral } from "../environment-lease-release-deferral.js";
 import { readNativeStartupCleanup, readNativeStartupContext } from "../native-runtime/native-startup-cleanup.js";
@@ -1872,6 +1872,13 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
         && await preserveOrphanedNativeWorkspace(db, lease, { onDeferredDeadline: opts.onDeferredDeadline })) recovered += 1;
     }
     for (const { lease } of scoped) {
+      if (lease.heartbeatRunId && !localRuns.has(lease.heartbeatRunId) && lease.metadata?.atlasM3StopReceipt) {
+        if (await recheckHeldAtlasM3Lease(db, lease)) {
+          recovered += 1;
+          continue;
+        }
+        opts.onDeferredDeadline?.(Date.now() + 60_000);
+      }
       if (await retryTerminalRunLeaseRelease(lease, localRuns, opts.onDeferredDeadline)) recovered += 1;
     }
 

@@ -60,7 +60,7 @@ import { readRecoverableRunLog } from "./native-runtime/native-run-log-recovery.
 import { observabilitySecretValues } from "@paperclipai/adapter-utils/agent-observability";
 import { prepareHeartbeatSession, resolveHeartbeatAdapterSession } from "./heartbeat/session-preparation.js";
 import { prepareHeartbeatTaskContext } from "./heartbeat/task-context.js";
-import { acquireAtlasExecution, assertAtlasDispatch, assertAtlasEnvironment, atlasAdmissionForAgent } from "./heartbeat/atlas-execution.js";
+import { acquireAtlasExecution, atlasAdmissionForAgent } from "./heartbeat/atlas-execution.js";
 import { selectHeartbeatEnvironment, selectHeartbeatOverflowEnvironmentId, resolveSshAuthenticationBeforeRouting } from "./heartbeat/environment-selection.js";
 import { reconcileMuseNativeTerminalRun } from "./native-runtime/muse-terminal-reconciliation.js";
 import { prepareHeartbeatWorkspace, RetryWorkspaceRefused } from "./heartbeat/workspace-preparation.js";
@@ -2969,6 +2969,7 @@ export function heartbeatService(
       };
       const atlasLease = atlasBinding ? await acquireAtlasExecution({
         environments: environmentsSvc, binding: atlasBinding, runId: run.id, issueId,
+        workspace: workspaceSelection.atlasWorkspace,
         assertOwned: controllerLease.assertOwned,
       }).catch(deferEnvironmentCapacity) : null;
       if (atlasBinding) {
@@ -3277,7 +3278,7 @@ export function heartbeatService(
           }
         }
       };
-      if (!workspaceOwnership && (!executionTarget || executionTarget.kind === "local")) {
+      if (!atlasBinding && !workspaceOwnership && (!executionTarget || executionTarget.kind === "local")) {
         try {
           runScratch = await prepareHeartbeatRunScratch({
             companyId: agent.companyId,
@@ -3324,7 +3325,7 @@ export function heartbeatService(
       if (issueId && (!executionTarget || executionTarget.kind === "local")) {
         await recordLegacyCaseHandoffCleanupIntent(db, { runId: run.id, issueId, controllerBootId: legacyControllerBootId, scratch: runScratch });
       }
-      const gitExecutionEnv = atlasBinding ? {} : workspaceOwnership ? parseObject(runtimeConfig.env) as Record<string, string> : await timePreparation("github_environment", () => prepareGitHubExecutionEnvironment({
+      const gitExecutionEnv = atlasBinding || workspaceOwnership ? parseObject(runtimeConfig.env) as Record<string, string> : await timePreparation("github_environment", () => prepareGitHubExecutionEnvironment({
         target: executionTarget,
         cwd: executionWorkspace.cwd,
         env: Object.fromEntries(
@@ -3435,6 +3436,7 @@ export function heartbeatService(
         strategy: executionWorkspace.strategy,
         projectId: executionWorkspace.projectId,
         workspaceId: executionWorkspace.workspaceId,
+        ...(atlasBinding?.adapterType === "t3code_local" ? { executionWorkspaceId: persistedExecutionWorkspace?.id ?? null } : {}),
         repoUrl: executionWorkspace.repoUrl,
         repoRef: executionWorkspace.repoRef,
         branchName: executionWorkspace.branchName,
@@ -3765,12 +3767,6 @@ export function heartbeatService(
         if (!runtimeSelection.selected) return;
         const { nativeExecution, nativeRunnerInstanceId, getNativeFreshSessionHandoff } = runtimeSelection;
         nativeWorkspaceSync = runtimeSelection.nativeWorkspaceSync;
-        if (atlasBinding) {
-          const currentAgent = await getAgent(agent.id);
-          if (!currentAgent || atlasAdmissionForAgent(currentAgent, run.companyId) !== atlasBinding) throw new Error("Atlas agent binding changed before dispatch");
-          assertAtlasEnvironment(atlasBinding, await environmentsSvc.getById(atlasBinding.environmentId));
-          assertAtlasDispatch(atlasBinding, executionTarget, runtimeConfig, executionWorkspace.cwd);
-        }
         const execution = await measureRunPhase("execution.runtime", () => executeHeartbeatRuntime(db, {
           run, agent, options,
           task: {
@@ -3794,6 +3790,7 @@ export function heartbeatService(
             runOptions,
           },
           workspace: {
+            atlasWorkspace: "atlasWorkspace" in preparedWorkspace ? preparedWorkspace.atlasWorkspace : null,
             persistedExecutionWorkspace,
             executionWorkspace,
             executionTarget,

@@ -96,7 +96,8 @@ export interface HeartbeatExecutionConfigurationInput {
   onIdentityRedactorPrepared: (redactor: ReturnType<typeof createAgentIdentityRedactor>) => void;
 }
 
-import { atlasAdmissionForAgent } from "./atlas-execution.js";
+import { isAtlasT3CodeAdmission } from "../../deployment/runtime.js";
+import { atlasAdmissionForAgent, pinnedAtlasT3Config } from "./atlas-execution.js";
 
 export function buildHeartbeatWorkspaceConfiguration(
   sourceWorkspaceConfig: Record<string, unknown>,
@@ -123,9 +124,11 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
   const { selectedEnvironmentId, selectedEnvironmentForConfig, resolvedInstanceSettings, persistedNativeExecutionInput } = input.environment;
   const atlas = atlasAdmissionForAgent(agent, run.companyId);
   if (atlas) {
-    const mergedConfig: Record<string, unknown> = { ...agent.adapterConfig, engine: "cli", command: atlas.command };
+    const mergedConfig: Record<string, unknown> = isAtlasT3CodeAdmission(atlas)
+      ? pinnedAtlasT3Config(atlas, agent.adapterConfig)
+      : { ...agent.adapterConfig, engine: "cli", command: atlas.command };
     return {
-      prepared: true as const, mergedConfig, resolvedConfig: mergedConfig, runtimeConfig: { ...mergedConfig, env: {} },
+      prepared: true as const, mergedConfig, resolvedConfig: mergedConfig, runtimeConfig: isAtlasT3CodeAdmission(atlas) ? mergedConfig : { ...mergedConfig, env: {} },
       configSnapshot: buildExecutionWorkspaceConfigSnapshot(mergedConfig, selectedEnvironmentId),
       runScopedMentionedSkillKeys: [], githubSelection: { configured: false as const }, useHostGitHub: false,
       configuredTaskEnvironment: {}, secretKeys: new Set<string>(), secretManifest: [], runtimeSkillEntries: [],

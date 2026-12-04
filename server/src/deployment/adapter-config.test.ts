@@ -110,6 +110,26 @@ describe("native declaration adapter contracts", () => {
     expect(() => validateDeclaredAdapterConfig("t3code_local", { command: "t3" }, {})).not.toThrow();
   });
 
+  it("accepts Canix M3 declarations with typed provider options", () => {
+    expect(() => validateDeclaredAdapterConfig("t3code_local", {
+      command: "/run/current-system/sw/bin/m3", provider: "codex", model: "vendor/gpt-5.5",
+      env: { M3CODE_BASE_DIR: "/var/lib/m3code-native" },
+      options: { " thought_level ": " high ", fast: "false" },
+    }, {})).not.toThrow();
+    expect(() => validateDeclaredAdapterConfig("t3code_local", { options: {} }, {})).not.toThrow();
+  });
+
+  it.each([
+    { options: { fast: "  " } }, { options: { fast: "a\0b" } }, { options: { "bad/key": true } },
+    { options: { fast: 1 } }, { options: { fast: true, " fast ": false } },
+    { provider: undefined }, { model: undefined }, { provider: " ", model: " " },
+    { enforcePinnedSession: true }, { allowedWorkspaceRoots: ["/srv/workspace"] },
+  ])("rejects malformed or incomplete M3 declarations (%j)", (overrides) => {
+    expect(() => validateDeclaredAdapterConfig("t3code_local", {
+      provider: "codex", model: "gpt-5.5", options: { fast: true }, ...overrides,
+    }, {})).toThrow("Invalid declared adapter configuration");
+  });
+
   it("accepts structured HTTP and Hermes payloads without using form field types", () => {
     expect(() => validateDeclaredAdapterConfig("http", {
       url: "https://worker.example.test/invoke", headers: { Accept: "application/json" },

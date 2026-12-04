@@ -12,6 +12,7 @@ import {
   runChildProcess,
 } from "@paperclipai/adapter-utils/server-utils";
 import { firstNonEmptyLine, isT3ProjectNotFound, isT3ServerUnavailable } from "./parse.js";
+import { readT3Options, T3_OPTIONS_INVALID, T3_OPTIONS_NEED_MODEL } from "./options.js";
 
 const PROBE_TIMEOUT_SEC = 15;
 const START_SERVER_HINT = "Start the T3 Code server: `t3 serve`, or `systemctl --user start t3code` when it runs as a user service.";
@@ -40,13 +41,24 @@ export async function testEnvironment(ctx: AdapterEnvironmentTestContext): Promi
   const config = parseObject(ctx.config);
   const command = asString(config.command, "t3");
   const cwd = asString(config.cwd, "") || process.cwd();
-  if (Boolean(asString(config.provider, "").trim()) !== Boolean(asString(config.model, "").trim())) {
+  const provider = asString(config.provider, "").trim();
+  const model = asString(config.model, "").trim();
+  if (Boolean(provider) !== Boolean(model)) {
     checks.push({
       code: "t3code_provider_model_pair",
       level: "error",
       message: "Set provider and model together, or neither to use the project's default model.",
     });
   }
+  const options = readT3Options(config.options);
+  if (options === null || (options && (!provider || !model))) {
+    checks.push({
+      code: "t3code_options_invalid",
+      level: "error",
+      message: options === null ? T3_OPTIONS_INVALID : T3_OPTIONS_NEED_MODEL,
+    });
+  }
+  if (checks.length > 0) return finish();
   const env = Object.fromEntries(
     Object.entries(parseObject(config.env)).filter(
       (entry): entry is [string, string] => typeof entry[1] === "string" && !isForbiddenConfigEnvKey(entry[0]),

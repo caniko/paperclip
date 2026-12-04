@@ -1,5 +1,6 @@
+import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdtemp, mkdir, rm, writeFile, readFile } from "node:fs/promises";
+import { mkdtemp, mkdir, realpath, rm, symlink, writeFile, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { agents, companies, createDb, deploymentResources, environments, environmentLeases, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issues, projects, projectWorkspaces, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, type Db } from "@paperclipai/db";
@@ -13,7 +14,7 @@ import { instanceSettingsService } from "../instance-settings.js";
 import { buildNativeExecutionInput } from "../native-runtime/native-execution-input.js";
 import { nativeRuntimeContextFixture } from "../native-runtime/runtime-context.test-fixture.js";
 import { resolveSshAuthenticationBeforeRouting, selectHeartbeatEnvironment, selectHeartbeatOverflowEnvironmentId, type HeartbeatEnvironmentSelectionInput } from "./environment-selection.js";
-import { acquireAtlasExecution, assertAtlasDispatch, atlasAdmissionForAgent, prepareAtlasScratch } from "./atlas-execution.js";
+import { acquireAtlasExecution, assertAtlasDispatch, assertAtlasEnvironment, atlasAdmissionForAgent, pinnedAtlasT3Config, prepareAtlasScratch, prepareAtlasT3Target, resolveAtlasT3Workspace } from "./atlas-execution.js";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import { atlasExecutionPolicy, type AtlasAdmission } from "../../deployment/runtime.js";
 import type { Environment, EnvironmentLease } from "@paperclipai/shared";
@@ -45,6 +46,8 @@ it("checks the same Atlas OpenCode pins at declaration and final dispatch", () =
   try {
     expect(atlasAdmissionForAgent(agent, agent.companyId)).toBe(binding);
     expect(() => assertAtlasDispatch(binding, target, { ...config, env: {} }, cwd)).not.toThrow();
+    expect(() => assertAtlasDispatch(binding, { kind: "local", environmentId: binding.environmentId, leaseId: target.leaseId }, { ...config, env: {} }, cwd))
+      .toThrow("Final Atlas dispatch");
     for (const change of [
       { command: undefined }, { command: "/other/opencode" }, { standalone: undefined }, { standalone: false },
       { model: undefined }, { model: "provider/other" }, { variant: undefined }, { variant: "low" },
@@ -89,6 +92,8 @@ it("checks the same Atlas Gemini agy pins at declaration and final dispatch", ()
   try {
     expect(atlasAdmissionForAgent(agent, agent.companyId)).toBe(binding);
     expect(() => assertAtlasDispatch(binding, target, { ...config, env: {} }, cwd)).not.toThrow();
+    expect(() => assertAtlasDispatch(binding, { kind: "local", environmentId: binding.environmentId, leaseId: target.leaseId }, { ...config, env: {} }, cwd))
+      .toThrow("Final Atlas dispatch");
     for (const change of [
       { engine: "acp" }, { engine: undefined }, { command: undefined }, { command: "/other/agy" },
       { cliFlavor: undefined }, { cliFlavor: "gemini" }, { model: undefined }, { model: "gemini-3.8-flash" },
@@ -141,10 +146,12 @@ it("pins instructions only in controller policy and rejects DB instructionsFileP
     vi.mocked(atlasExecutionPolicy).mockReturnValue({ ...policy, admissions: [binding] });
     const admitted = atlasAdmissionForAgent(agent, agent.companyId);
     expect(admitted).toBe(binding);
-    const target = { ...await prepareAtlasScratch(admitted!), leaseId: randomUUID() };
+    const target = { ...await prepareAtlasScratch(binding), leaseId: randomUUID() };
     const cwd = target.spec.atlas.scratchDir;
     expect(target.spec.atlas.instructionsFilePath).toBe(instructionsFilePath);
     expect(() => assertAtlasDispatch(binding, target, { ...config, env: {} }, cwd)).not.toThrow();
+    expect(() => assertAtlasDispatch(binding, { kind: "local", environmentId: binding.environmentId, leaseId: target.leaseId }, { ...config, env: {} }, cwd))
+      .toThrow("Final Atlas dispatch");
 
     for (const dbPath of [instructionsFilePath, "/etc/passwd", `/nix/store/${"b".repeat(32)}-different.md`]) {
       const driftedConfig = { ...config, instructionsFilePath: dbPath };
@@ -190,6 +197,99 @@ it("releases an Atlas slot if the actual acquired target differs before preparat
   } })).rejects.toThrow("differs from the controller pin");
   expect(releaseLease).toHaveBeenCalledExactlyOnceWith("lease", "failed");
 });
+
+it("admits only the pinned M3 config and checks workspace containment again at dispatch", async () => {
+  const home = await mkdtemp(join(tmpdir(), "paperclip-atlas-m3-"));
+  const root = join(home, "work");
+  const cwd = join(root, "nested");
+  const outside = join(home, "work-sibling");
+  const link = join(root, "escape");
+  const binding: AtlasAdmission = {
+    companyId: randomUUID(), agentId: randomUUID(), environmentId: randomUUID(), adapterType: "t3code_local",
+    command: "/fixture/bin/m3", baseDir: join(home, "m3-native"), provider: "codex", model: "vendor/model",
+    options: { fast: false, thought_level: "high" }, allowedWorkspaceRoots: [root],
+    instructionsFilePath: `/nix/store/${"a".repeat(32)}-m3-agent.md`,
+  };
+  vi.mocked(atlasExecutionPolicy).mockReturnValue({ admissions: [binding], home, credentialFiles: {} });
+  try {
+    await mkdir(cwd, { recursive: true });
+    await mkdir(outside);
+    await symlink(outside, link);
+    const saved = { ...pinnedAtlasT3Config(binding, { cwd, timeoutSec: 30, graceSec: 8 }),
+      options: { thought_level: " high ", " fast ": "false" }, env: { M3CODE_BASE_DIR: binding.baseDir } };
+    const canonical = await realpath(cwd);
+    const config = pinnedAtlasT3Config(binding, saved, canonical);
+    const agent = { id: binding.agentId, companyId: binding.companyId, adapterType: binding.adapterType,
+      defaultEnvironmentId: binding.environmentId, adapterConfig: saved, runtimeConfig: {} };
+    expect(atlasAdmissionForAgent(agent, binding.companyId)).toBe(binding);
+    for (const change of [
+      { command: "/bin/m3" }, { provider: "other" }, { model: "other" }, { args: [] }, { cwd: "relative" },
+      { instructionsFilePath: undefined }, { options: { fast: "true", thought_level: "high" } },
+      { enforcePinnedSession: true }, { allowedWorkspaceRoots: binding.allowedWorkspaceRoots },
+      { env: { T3CODE_HOME: "/wrong" } }, { env: { OPENAI_API_KEY: "unexpected" } },
+      { env: { T3CODE_SERVER_URL: "https://example.invalid" } },
+    ]) expect(() => atlasAdmissionForAgent({ ...agent, adapterConfig: { ...saved, ...change } }, binding.companyId))
+      .toThrow("No qualified Atlas");
+    const noOptions = { ...binding, options: undefined };
+    vi.mocked(atlasExecutionPolicy).mockReturnValue({ admissions: [noOptions], home, credentialFiles: {} });
+    expect(atlasAdmissionForAgent({ ...agent, adapterConfig: { ...saved, options: {} } }, binding.companyId)).toBe(noOptions);
+
+    const target = prepareAtlasT3Target(binding, cwd, "lease");
+    assertAtlasDispatch(binding, target, config, canonical);
+    expect(() => assertAtlasDispatch(binding, { ...target, environmentId: randomUUID() }, config, canonical)).toThrow("Final Atlas M3");
+    expect(() => assertAtlasDispatch(binding, target, saved, canonical)).toThrow("Final Atlas M3");
+    const rootAlias = join(home, "root-alias");
+    await symlink(root, rootAlias);
+    expect(prepareAtlasT3Target(binding, join(rootAlias, "nested"), "lease"))
+      .toMatchObject({ workspaceRealization: { authoritativeRoot: canonical } });
+    for (const refused of [outside, link, join(link, "missing"), join(root, "missing")]) {
+      expect(() => prepareAtlasT3Target(binding, refused, "lease")).toThrow("allowed workspace root");
+    }
+    await rm(cwd, { recursive: true });
+    await symlink(outside, cwd);
+    expect(() => assertAtlasDispatch(binding, target, config, canonical)).toThrow("allowed workspace root");
+  } finally {
+    vi.mocked(atlasExecutionPolicy).mockReturnValue(null);
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+it.each([[undefined, 1], [4, 4], [100, 16], [0, 1]])(
+  "uses the bounded local M3 reservation cap (%s → %s) and rejects environment drift",
+  async (maxConcurrentRuns, expectedCap) => {
+  const binding: AtlasAdmission = {
+    companyId: randomUUID(), agentId: randomUUID(), environmentId: randomUUID(), adapterType: "t3code_local",
+    command: "/fixture/bin/m3", baseDir: "/fixture/m3", provider: "codex", model: "model", allowedWorkspaceRoots: ["/fixture/work"],
+  };
+  const environment: Environment = { id: binding.environmentId, name: "Atlas M3", description: null, metadata: null,
+    createdAt: new Date(), updatedAt: new Date(), driver: "local", status: "active", envVars: {},
+    config: maxConcurrentRuns === undefined ? {} : { capacity: { maxConcurrentRuns } } };
+  for (const invalid of [{ ...environment, id: randomUUID() }, { ...environment, driver: "ssh" as const }, { ...environment, status: "archived" as const }]) {
+    expect(() => assertAtlasEnvironment(binding, invalid)).toThrow("differs from the controller pin");
+  }
+  const acquireLease = vi.fn(async () => ({ id: "lease", environmentId: environment.id }) as EnvironmentLease);
+  const releaseLease = vi.fn(async () => null);
+  const cwd = binding.allowedWorkspaceRoots[0]!;
+  await expect(acquireAtlasExecution({ binding, issueId: null, runId: "run", environments: {
+    acquireLease, releaseLease, getById: vi.fn().mockResolvedValue(environment),
+  } })).rejects.toThrow("requires a selected checkout");
+  await expect(acquireAtlasExecution({ binding, issueId: null, runId: "run",
+    workspace: { issue: undefined, projectId: null, projectWorkspaceId: null, canonicalSourcePath: cwd, cwd, checkoutKey: cwd,
+      strategy: "project_primary", worktreeParentDir: null, gitOwnerRoot: null, baseRef: null, branchTemplate: null },
+    environments: {
+    acquireLease, releaseLease, getById: vi.fn().mockResolvedValueOnce(environment)
+      .mockResolvedValueOnce({ ...environment, envVars: { OPENAI_API_KEY: "unexpected" } }),
+  } })).rejects.toThrow("differs from the controller pin");
+  expect(acquireLease).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    companyId: binding.companyId, environmentId: binding.environmentId, provider: "local", leasePolicy: "ephemeral",
+    maxConcurrentRuns: expectedCap,
+    atlasM3Workspace: cwd,
+    metadata: expect.objectContaining({ driver: "local", atlasM3: true, atlasM3Host: expect.any(String),
+      agentId: binding.agentId, stopVerificationRequired: false, stopVerified: false }),
+  }));
+  expect(releaseLease).toHaveBeenCalledExactlyOnceWith("lease", "failed");
+  },
+);
 
 const restoration = vi.hoisted(() => ({ removed: false }));
 vi.mock("../git-workspace-restoration.js", async importOriginal => {
@@ -257,6 +357,128 @@ describe.skipIf(!support.supported)("heartbeat environment selection boundary", 
     };
     return { input, issue, project, workspace, recover };
   }
+
+  it("admits a registered local issue workspace without accepting explicit or provider placement", async () => {
+    const { input, issue, project } = await fixture();
+    const environment = await environmentService(db).ensureLocalEnvironment(input.agent.companyId);
+    const [source] = await db.insert(projectWorkspaces).values({ companyId: input.agent.companyId,
+      projectId: project.id, name: "Source", cwd: home, sourceType: "local_path" }).returning();
+    await db.update(issues).set({ projectWorkspaceId: source.id }).where(eq(issues.id, issue.id));
+    input.task.issueRef!.projectWorkspaceId = source.id;
+    input.task.workspaceProjectContext = { hasWorkspace: true };
+    input.task.hasSelectedWorkspaceSource = true;
+    const binding: AtlasAdmission = {
+      adapterType: "t3code_local", companyId: input.agent.companyId, agentId: input.agent.id, environmentId: environment.id,
+      command: "/bin/m3", baseDir: home, provider: "codex", model: "model", allowedWorkspaceRoots: [home],
+    };
+    input.agent = { ...input.agent, adapterType: binding.adapterType, defaultEnvironmentId: environment.id,
+      adapterConfig: { command: binding.command, provider: binding.provider, model: binding.model } };
+    vi.mocked(atlasExecutionPolicy).mockReturnValue({ admissions: [binding], home, credentialFiles: {} });
+    try {
+      await expect(selectHeartbeatEnvironment(db, input)).resolves.toMatchObject({ selectedEnvironmentId: environment.id });
+      input.task.context.cwd = "/untrusted";
+      await expect(selectHeartbeatEnvironment(db, input)).rejects.toThrow("without execution overrides");
+      delete input.task.context.cwd;
+      input.policy.projectExecutionWorkspacePolicy = { enabled: true, storageProviderPluginId: randomUUID() };
+      await expect(selectHeartbeatEnvironment(db, input)).rejects.toThrow("without execution overrides");
+    } finally {
+      vi.mocked(atlasExecutionPolicy).mockReturnValue(null);
+    }
+  });
+
+  it("atomically serializes canonical aliases across distinct Atlas M3 agents with spare slots", async () => {
+    const { input, issue, project } = await fixture();
+    const service = environmentService(db);
+    const environment = await service.ensureLocalEnvironment();
+    await db.update(environments).set({ config: { capacity: { maxConcurrentRuns: 4 } } }).where(eq(environments.id, environment.id));
+    const sourcePath = join(home, "serialized");
+    const alias = join(home, "serialized-alias");
+    const otherPath = join(home, "independent");
+    await mkdir(sourcePath);
+    await mkdir(otherPath);
+    await symlink(sourcePath, alias);
+    await db.update(projects).set({ executionWorkspacePolicy: { enabled: true, sharedWorkspaceConcurrency: "allow" } })
+      .where(eq(projects.id, project.id));
+    const companyId = input.agent.companyId;
+    const [source, aliasSource, other] = await db.insert(projectWorkspaces).values(
+      [sourcePath, alias, otherPath].map((cwd, index) => ({ companyId, projectId: project.id, name: `Source ${index}`, cwd, sourceType: "local_path" as const })),
+    ).returning();
+    const [agent] = await db.insert(agents).values({ companyId, name: "Second Atlas agent", adapterType: "t3code_local" }).returning();
+    const [aliasIssue, otherIssue] = await db.insert(issues).values([
+      { companyId, projectId: project.id, projectWorkspaceId: aliasSource!.id, title: "Alias" },
+      { companyId, projectId: project.id, projectWorkspaceId: other!.id, title: "Independent" },
+    ]).returning();
+    await db.update(issues).set({ projectWorkspaceId: source!.id }).where(eq(issues.id, issue.id));
+    const binding = {
+      adapterType: "t3code_local", companyId, agentId: input.agent.id, environmentId: environment.id,
+      command: "/bin/m3", baseDir: home, provider: "codex", model: "model", allowedWorkspaceRoots: [home],
+    } as const;
+    const reserve = async (target: typeof issue, agentId: string) => {
+      const admission = { ...binding, agentId };
+      const { identity } = await resolveAtlasT3Workspace(db, admission, target.id, executionWorkspaceService(db));
+      return acquireAtlasExecution({ environments: service, binding: admission, runId: null, issueId: target.id, workspace: identity });
+    };
+    const results = await Promise.allSettled([reserve(issue, input.agent.id), reserve(aliasIssue!, agent!.id)]);
+    const [held] = results.flatMap(result => result.status === "fulfilled" ? [result.value.lease] : []);
+    expect(results.filter(result => result.status === "rejected")).toEqual([
+      expect.objectContaining({ reason: expect.any(EnvironmentCapacityExhaustedError) }),
+    ]);
+    expect(held?.metadata).toMatchObject({ atlasM3WorkspacePath: await realpath(sourcePath) });
+    await expect(reserve(otherIssue!, agent!.id)).resolves.toMatchObject({ lease: { status: "active" } });
+    await db.update(environmentLeases).set({
+      metadata: sql`${environmentLeases.metadata} || '{"stopVerificationRequired":true,"stopVerified":false,"atlasM3WorkspaceSerial":false}'::jsonb`,
+    }).where(eq(environmentLeases.id, held!.id));
+    expect(await service.releaseLease(held!.id)).toBeNull();
+    await expect(reserve(aliasIssue!, agent!.id)).rejects.toBeInstanceOf(EnvironmentCapacityExhaustedError);
+    await db.update(environmentLeases).set({
+      metadata: sql`${environmentLeases.metadata} || '{"stopVerified":true}'::jsonb`,
+    }).where(eq(environmentLeases.id, held!.id));
+    expect(await service.releaseLease(held!.id)).toMatchObject({ status: "released" });
+    await expect(reserve(aliasIssue!, agent!.id)).resolves.toMatchObject({ lease: { status: "active" } });
+  });
+
+  it("resolves the worktree parent against the Git owner and rejects an out-of-root owner before lease reservation", async () => {
+    const { input, issue, project } = await fixture();
+    await instanceSettingsService(db).updateExperimental({ enableIsolatedWorkspaces: true });
+    const companyId = input.agent.companyId;
+    const root = await mkdtemp(join(home, "relative-parent-"));
+    const allowed = join(root, "allowed");
+    const owner = join(allowed, "owner");
+    const linked = join(allowed, "nested", "linked");
+    const outsideOwner = join(root, "outside-owner");
+    const outsideLinked = join(allowed, "outside-linked");
+    await mkdir(join(allowed, "nested"), { recursive: true });
+    for (const [repo, wt] of [[owner, linked], [outsideOwner, outsideLinked]] as const) {
+      execFileSync("git", ["init", "-q", "--initial-branch=main", repo]);
+      execFileSync("git", ["-C", repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
+        "commit", "-qm", "Initial", "--allow-empty"]);
+      execFileSync("git", ["-C", repo, "worktree", "add", "-qb", "linked", wt]);
+    }
+    const [source] = await db.insert(projectWorkspaces).values({ companyId, projectId: project.id,
+      name: "Linked source", cwd: linked, sourceType: "local_path" }).returning();
+    const [outsideSource] = await db.insert(projectWorkspaces).values({ companyId, projectId: project.id,
+      name: "Outside-owner linked source", cwd: outsideLinked, sourceType: "local_path" }).returning();
+    await db.update(issues).set({ projectWorkspaceId: source!.id }).where(eq(issues.id, issue.id));
+    const setParent = (worktreeParentDir: string) => db.update(projects).set({ executionWorkspacePolicy: {
+      enabled: true, defaultMode: "isolated_workspace", workspaceStrategy: { type: "git_worktree", worktreeParentDir },
+    } }).where(eq(projects.id, project.id));
+    const binding = {
+      adapterType: "t3code_local", companyId, agentId: input.agent.id, environmentId: randomUUID(),
+      command: "/bin/m3", baseDir: home, provider: "codex", model: "model", allowedWorkspaceRoots: [allowed],
+    } as const;
+    const resolve = () => resolveAtlasT3Workspace(db, binding, issue.id, executionWorkspaceService(db));
+    try {
+      await setParent("managed");
+      await expect(resolve()).resolves.toMatchObject({ identity: { worktreeParentDir: join(owner, "managed") } });
+      await setParent("../../outside");
+      await expect(resolve()).rejects.toThrow("inside an allowed workspace root");
+      await db.update(issues).set({ projectWorkspaceId: outsideSource!.id }).where(eq(issues.id, issue.id));
+      await setParent("../allowed/managed");
+      await expect(resolve()).rejects.toThrow("inside an allowed workspace root");
+    } finally {
+      await instanceSettingsService(db).updateExperimental({ enableIsolatedWorkspaces: false });
+    }
+  });
 
   it("denies Atlas implicit/local, unmanaged, stale, foreign and overridden bindings before selecting workspace or local/overflow state", async () => {
     const { input } = await fixture();

@@ -75,11 +75,11 @@ export const T3_STOPPED_STATUSES = new Set([
 ]);
 
 export function isT3ServerUnavailable(text: string): boolean {
-  return /No (running )?T3 Code server|Could not reach the T3 Code server/i.test(text);
+  return /No running (?:T3|M3) Code server/i.test(text);
 }
 
 export function isT3ProjectNotFound(text: string): boolean {
-  return /No T3 Code project matches/i.test(text);
+  return /No (?:T3|M3) Code project matches/i.test(text);
 }
 
 export function isT3ThreadNotFound(text: string): boolean {

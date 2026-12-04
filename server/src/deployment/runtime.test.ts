@@ -1,9 +1,10 @@
-import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, writeFileSync, rmSync, symlinkSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { chmodSync } from "node:fs";
-import { deploymentDescriptorSchema, deploymentEnvironment, readCredential, validateDeploymentConfig } from "./runtime.js";
+import { atlasExecutionPolicy, deploymentDescriptorSchema, deploymentEnvironment, isAtlasT3CodeAdmission, readCredential, validateDeploymentConfig } from "./runtime.js";
+import { prepareAtlasT3Target } from "../services/heartbeat/atlas-execution.js";
 
 const dirs: string[] = [];
 afterEach(() => dirs.splice(0).forEach((d) => rmSync(d, { recursive: true, force: true })));
@@ -116,5 +117,72 @@ describe("declarative startup credentials", () => {
       { host: "192.0.2.1" }, { command: "/worker/../agy" }, { username: "root" },
     ]) expect(accepts({ ...binding, ...change }), JSON.stringify(change)).toBe(false);
     expect(accepts(binding, binding)).toBe(false);
+  });
+
+  it("allows local M3 and SSH admissions together without waiving the SSH credential", () => {
+    const descriptor = { version: 1, home: "/var/lib/paperclip", instance: "one", configFile: "/config.json", executionProfile: "atlas-ssh" };
+    const identity = {
+      companyId: "01c386b4-02a5-4071-9e07-bea5d4f2824d", agentId: "978d03ab-e5da-44f8-9b88-2f614bf5f047",
+      environmentId: "91b06dd5-36df-45f8-94aa-d63c03436aeb",
+    };
+    const m3 = {
+      ...identity, adapterType: "t3code_local", command: "/opt/m3/bin/m3", baseDir: "/var/lib/m3",
+      provider: "codex", model: "vendor/gpt-5.5", options: { fast: true, thought_level: "high" },
+      allowedWorkspaceRoots: ["/srv/workspace"],
+    };
+    const ssh = {
+      ...identity, agentId: "5fd7a6a4-7e54-4970-830d-0a57b457dc87", adapterType: "claude_local", workspaceClass: "copy-scratch",
+      command: "/worker/claude", sshExecutable: "/bin/ssh", remoteWorkspacePath: "/worker/scratch",
+      host: "127.0.0.1", port: 2222, username: "worker", privateKeyCredential: "worker",
+      hostKey: `ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI${"A".repeat(43)}`,
+    };
+    const accepts = (admissions: unknown[], credentialFiles = {}) =>
+      deploymentDescriptorSchema.safeParse({ ...descriptor, atlasExecutionPolicy: { admissions }, credentialFiles }).success;
+    expect(accepts([m3])).toBe(true);
+    expect(accepts([m3, ssh])).toBe(false);
+    expect(accepts([m3, ssh], { worker: "/run/paperclip/key" })).toBe(true);
+    expect(accepts([m3, { ...ssh, privateKeyCredential: undefined }], { worker: "/run/paperclip/key" })).toBe(false);
+    const normalized = deploymentDescriptorSchema.parse({
+      ...descriptor, atlasExecutionPolicy: { admissions: [{ ...m3, options: { " fast ": " true ", thought_level: " high " } }] },
+    }).atlasExecutionPolicy!.admissions[0];
+    expect(normalized).toMatchObject({ options: { fast: true, thought_level: "high" } });
+    for (const change of [
+      { environmentId: "local" }, { host: "127.0.0.1" }, { privateKeyCredential: "worker" }, { baseDir: "relative" },
+      { baseDir: "/nix/store" }, { provider: "codex fast" }, { model: "-fast" }, { model: "vendor/" }, { model: "model#high" },
+      { options: { "bad=key": true } }, { options: { fast: 1 } }, { options: { fast: "" } }, { allowedWorkspaceRoots: [] },
+      { options: { fast: " " } }, { options: { fast: "no\0nul" } }, { options: { fast: true, " fast ": false } },
+      { allowedWorkspaceRoots: ["/"] }, { allowedWorkspaceRoots: ["/srv/../etc"] }, { allowedWorkspaceRoots: ["/nix/store/foo"] },
+      { instructionsFilePath: "/tmp/agent.md" },
+    ]) expect(accepts([{ ...m3, ...change }]), JSON.stringify(change)).toBe(false);
+  });
+
+  it("pins live Atlas workspace roots even if the configured alias is retargeted", () => {
+    const home = mkdtempSync(join(tmpdir(), "paperclip-atlas-policy-"));
+    dirs.push(home);
+    const original = join(home, "original"), outside = join(home, "outside"), alias = join(home, "alias");
+    mkdirSync(original); mkdirSync(outside); symlinkSync(original, alias);
+    const auth = join(home, "auth");
+    writeFileSync(auth, "x".repeat(32), { mode: 0o600 });
+    const base = { version: 1 as const, home, instance: "one", configFile: "/config.json", credentialFiles: {}, serverCredentials: { auth } };
+    const descriptor = deploymentDescriptorSchema.parse({
+      ...base, executionProfile: "atlas-ssh", atlasExecutionPolicy: { admissions: [{
+        companyId: "01c386b4-02a5-4071-9e07-bea5d4f2824d", agentId: "978d03ab-e5da-44f8-9b88-2f614bf5f047",
+        environmentId: "91b06dd5-36df-45f8-94aa-d63c03436aeb", adapterType: "t3code_local",
+        command: "/opt/m3/bin/m3", baseDir: home, provider: "codex", model: "vendor/model", allowedWorkspaceRoots: [alias],
+      }] },
+    });
+    try {
+      deploymentEnvironment(descriptor, {});
+      const admission = atlasExecutionPolicy()?.admissions[0];
+      if (!admission || !isAtlasT3CodeAdmission(admission)) throw new Error("Missing live M3 admission");
+      expect(admission.allowedWorkspaceRoots).toEqual([realpathSync(original)]);
+      unlinkSync(alias); symlinkSync(outside, alias);
+      expect(prepareAtlasT3Target(admission, original, "lease").workspaceRealization.authoritativeRoot).toBe(realpathSync(original));
+      expect(() => prepareAtlasT3Target(admission, alias, "lease")).toThrow("allowed workspace root");
+      unlinkSync(alias);
+      expect(() => deploymentEnvironment(descriptor, {})).toThrow(/ENOENT/);
+    } finally {
+      deploymentEnvironment(base, {});
+    }
   });
 });

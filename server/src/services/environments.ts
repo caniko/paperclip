@@ -7,7 +7,8 @@ import { notifyChatInboundWakeNotices } from "./chat-inbound-wake-notice-notific
 import { notifyEnvironmentCleanup } from "./environment-cleanup-notifications.js";
 import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
 import { withoutCleanupVerification } from "./cleanup-verification-proof.js";
-import { withEnvironmentLeaseController } from "./environment-lease-controller.js";
+import { ENVIRONMENT_LEASE_CONTROLLER_KEY, withEnvironmentLeaseController } from "./environment-lease-controller.js";
+import { atlasM3LeaseCanRelease } from "./environment-lease-release-state.js";
 import { retryTransientLockContention } from "./transient-lock-contention.js";
 import { randomUUID } from "node:crypto";
 
@@ -410,6 +411,23 @@ export class EnvironmentCapacityExhaustedError extends Error {
     super(`Environment ${environmentId} has no free run slot`);
     this.name = "EnvironmentCapacityExhaustedError";
   }
+}
+
+async function assertAtlasM3CheckoutAvailable(
+  tx: Parameters<Parameters<Db["transaction"]>[0]>[0],
+  environmentId: string,
+  checkoutPath: string,
+  leaseId?: string,
+) {
+  // The key is host-wide. The advisory lock serializes both lease acquisition
+  // and a fresh worktree's later claim; the active lease row keeps the claim.
+  await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`atlas-m3-workspace:${checkoutPath}`}, 0))`);
+  const [holder] = await tx.select({ id: environmentLeases.id }).from(environmentLeases)
+    .where(and(eq(environmentLeases.status, "active"),
+      sql`${environmentLeases.metadata}->>'atlasM3WorkspacePath' = ${checkoutPath}`,
+      leaseId ? ne(environmentLeases.id, leaseId) : undefined))
+    .limit(1);
+  if (holder) throw new EnvironmentCapacityExhaustedError(environmentId);
 }
 
 export function environmentService(db: Db) {
@@ -1544,6 +1562,24 @@ export function environmentService(db: Db) {
       return rows.map(toEnvironmentLease);
     },
 
+    claimAtlasM3Worktree: async (lease: EnvironmentLease, path: string) => {
+      const { environmentId, heartbeatRunId } = lease;
+      if (!environmentId || !heartbeatRunId) throw new Error("Atlas M3 worktree requires a run lease");
+      await db.transaction(async (tx) => {
+        await assertAtlasM3CheckoutAvailable(tx, environmentId, path, lease.id);
+        const [claimed] = await tx.update(environmentLeases).set({
+          metadata: sql`${environmentLeases.metadata} || ${JSON.stringify({
+            atlasM3WorkspacePath: path,
+          })}::jsonb`,
+        }).where(and(eq(environmentLeases.id, lease.id), eq(environmentLeases.status, "active"),
+          eq(environmentLeases.environmentId, environmentId), eq(environmentLeases.heartbeatRunId, heartbeatRunId),
+          sql`${environmentLeases.metadata}->'atlasM3' = 'true'::jsonb`,
+          sql`${environmentLeases.metadata}->'stopVerificationRequired' = 'false'::jsonb`))
+          .returning({ id: environmentLeases.id });
+        if (!claimed) throw new Error("Atlas M3 lease changed during worktree claim");
+      });
+    },
+
     acquireLease: async (input: {
       creationOperationId?: string;
       companyId: string;
@@ -1589,6 +1625,7 @@ export function environmentService(db: Db) {
        * EnvironmentCapacityExhaustedError and creates no lease.
        */
       maxConcurrentRuns?: number;
+      atlasM3Workspace?: string;
     }): Promise<EnvironmentLease> => {
       if (input.creationOperationId) {
         const { creationOperationId, ...leaseInput } = input;
@@ -1600,6 +1637,9 @@ export function environmentService(db: Db) {
       if (metadata) {
         delete metadata.adapterExecution;
         delete metadata.workspaceOwnership;
+        delete metadata.atlasM3WorkspacePath;
+        delete metadata.atlasM3WorkspaceSerial;
+        delete metadata.atlasM3StopReceipt;
       }
       const replacementLeaseId = input.replacesReusableLeaseId ? randomUUID() : null;
       const values = {
@@ -1620,7 +1660,11 @@ export function environmentService(db: Db) {
         failureReason: null,
         cleanupStatus: null,
         // The holder stamp is written with the row that makes the lease active.
-        metadata: withEnvironmentLeaseController(withoutReusableLeaseHandoff(withoutCleanupVerification(metadata))),
+        metadata: withEnvironmentLeaseController(withoutReusableLeaseHandoff(withoutCleanupVerification(
+          input.atlasM3Workspace ? {
+            ...metadata, atlasM3WorkspacePath: input.atlasM3Workspace,
+          } : metadata,
+        ))),
         createdAt: now,
         updatedAt: now,
       };
@@ -1646,7 +1690,8 @@ export function environmentService(db: Db) {
         input.assertCompanyBinding ||
         input.replacesReusableLeaseId ||
         input.reusesReusableLeaseId ||
-        input.maxConcurrentRuns !== undefined
+        input.maxConcurrentRuns !== undefined ||
+        input.atlasM3Workspace
           ? await db.transaction(async (tx) => {
               if (input.heartbeatRunId) await notifyNativeEnvironmentSettlement(tx, {
                 companyId: input.companyId, runId: input.heartbeatRunId,
@@ -1672,6 +1717,9 @@ export function environmentService(db: Db) {
                 if (countFromRows(active) >= input.maxConcurrentRuns) {
                   throw new EnvironmentCapacityExhaustedError(input.environmentId);
                 }
+              }
+              if (input.atlasM3Workspace) {
+                await assertAtlasM3CheckoutAvailable(tx, input.environmentId, input.atlasM3Workspace);
               }
               if (input.replacesReusableLeaseId) {
                 await notifyChatInboundWakeNotices(tx, { companyId: input.companyId });
@@ -1834,11 +1882,12 @@ export function environmentService(db: Db) {
           ? and(eq(environmentLeases.status, "pending_cleanup"),
               sql`${environmentLeases.metadata}->>'pendingCleanupAttemptId' = ${options.expectedPendingCleanupAttemptId}`)
           : undefined);
+        const releasable = and(condition, atlasM3LeaseCanRelease());
         const [previous] = await tx.select({ companyId: environmentLeases.companyId, issueId: environmentLeases.issueId,
           heartbeatRunId: environmentLeases.heartbeatRunId, status: environmentLeases.status,
           cleanupStatus: environmentLeases.cleanupStatus, releasedAt: environmentLeases.releasedAt,
           creationOperationId: sql<string | null>`${environmentLeases.metadata}->>'creationOperationId'`,
-        }).from(environmentLeases).where(condition).for("update");
+        }).from(environmentLeases).where(releasable).for("update");
         if (!previous) return null;
         await notifyEnvironmentCleanup(tx, { companyId: previous.companyId, runId: previous.heartbeatRunId ?? undefined, leaseId: id });
         if (previous.heartbeatRunId && (previous.status !== status ||
@@ -1878,7 +1927,7 @@ export function environmentService(db: Db) {
             ? sql`coalesce(${releaseMetadata}, '{}'::jsonb) || '{"pendingCleanupInFlight":false,"pendingCleanupLeaseExpiresAtMs":0}'::jsonb`
             : releaseMetadata,
         })
-        .where(and(condition, leaseAdapterExecutionNotHeldCondition(), options?.sshPreparationCancelledRunId
+        .where(and(releasable, leaseAdapterExecutionNotHeldCondition(), options?.sshPreparationCancelledRunId
           ? and(eq(environmentLeases.provider, "ssh"), eq(environmentLeases.heartbeatRunId, options.sshPreparationCancelledRunId))
           : undefined))
         .returning()
@@ -1974,10 +2023,20 @@ export function environmentService(db: Db) {
         const [lease] = await tx.select({ companyId: environmentLeases.companyId, heartbeatRunId: environmentLeases.heartbeatRunId, metadata: environmentLeases.metadata })
           .from(environmentLeases).where(eq(environmentLeases.id, id)).for("update");
         if (!lease) return null;
+        // Stop proof belongs to the controller, not an ordinary lease metadata writer.
+        let nextMetadata = withoutCleanupVerification(metadata);
+        for (const key of ["atlasM3", "atlasM3Host", "stopVerificationRequired", "stopVerified", "atlasM3WorkspacePath", "atlasM3WorkspaceSerial", "atlasM3StopReceipt"]) {
+          if (Object.hasOwn(lease.metadata ?? {}, key)) {
+            (nextMetadata ??= {})[key] = lease.metadata![key];
+          } else if (nextMetadata) delete nextMetadata[key];
+        }
+        if (lease.metadata?.atlasM3 === true) {
+          (nextMetadata ??= {})[ENVIRONMENT_LEASE_CONTROLLER_KEY] = lease.metadata[ENVIRONMENT_LEASE_CONTROLLER_KEY];
+        }
         await notifyEnvironmentCleanup(tx, { companyId: lease.companyId, runId: lease.heartbeatRunId ?? undefined, leaseId: id });
         return tx.update(environmentLeases)
         .set({
-          metadata: preserveAdapterExecutionMetadata(preserveReusableLeaseHandoff(lease.metadata, withoutCleanupVerification(metadata))),
+          metadata: preserveAdapterExecutionMetadata(preserveReusableLeaseHandoff(lease.metadata, nextMetadata)),
           lastUsedAt: new Date(),
           updatedAt: new Date(),
         })
@@ -2016,6 +2075,7 @@ export function environmentService(db: Db) {
             eq(environmentLeases.heartbeatRunId, heartbeatRunId),
             eq(environmentLeases.status, "active"),
             leaseAdapterExecutionNotHeldCondition(),
+            atlasM3LeaseCanRelease(),
           ),
         )
         .returning();

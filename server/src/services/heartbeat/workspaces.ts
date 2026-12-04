@@ -3569,9 +3569,7 @@ export function createHeartbeatWorkspaceResolver(db: Db) {
     const inPlaceCwd = await resolveInPlaceWorkspacePath({
       driver: opts?.executionEnvironmentDriver,
       environmentConfig: opts?.executionEnvironmentConfig,
-      cwd: selectedWorkspace?.cwd ?? (!resolvedProjectId
-        ? opts?.configuredCwd ?? readNonEmptyString(parseObject(agent.adapterConfig).cwd)
-        : null),
+      cwd: selectedWorkspace?.cwd ?? (!resolvedProjectId ? opts?.configuredCwd ?? readNonEmptyString(parseObject(agent.adapterConfig).cwd) : null),
     });
     if (inPlaceCwd !== null) {
       if (preferredProjectWorkspaceId && !selectedWorkspace) {

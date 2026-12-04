@@ -11,6 +11,11 @@ import { OWNER_GONE_ATTESTATION_KEY } from "./recovery/owner-gone-attestation.js
 import type { InProgressRecord, SettleOutcome } from "./recovery/ownership-registry.js";
 import { isBuiltinSandboxProvider } from "./sandbox-provider-runtime.js";
 import { prepareSandboxStopAndRetain } from "./sandbox-stop-and-retain.js";
+import { atlasM3LeaseCanRelease } from "./environment-lease-release-state.js";
+import { confirmPinnedThreadIdle } from "@paperclipai/adapter-t3code-local/server";
+import { hostname } from "node:os";
+import { isAbsolute } from "node:path";
+import { environmentService } from "./environments.js";
 
 /** Failure reason written on a run lease the shared ownership path settled. */
 export const ORPHANED_RUN_LEASE_FAILURE_REASON = "orphaned_active_lease_recovered";
@@ -19,6 +24,44 @@ const TERMINAL_RUN_STATUSES = ["succeeded", "failed", "cancelled", "timed_out", 
 const TERMINAL_NATIVE_PHASES = ["committed", "terminal_failure", "applied"];
 
 type LeaseRow = typeof environmentLeases.$inferSelect;
+
+/** Recheck a finished Atlas run without trusting a process exit or issuing a stop. */
+export async function recheckHeldAtlasM3Lease(db: Db, lease: LeaseRow, verify = confirmPinnedThreadIdle): Promise<boolean> {
+  const metadata = lease.metadata;
+  if (!lease.heartbeatRunId || metadata?.atlasM3 !== true || metadata.stopVerificationRequired !== true ||
+      metadata.stopVerified !== false) return false;
+  // RPC goes to a daemon on this host. Unlike a PID proof it can survive reboot.
+  if (metadata.atlasM3Host !== hostname()) return false;
+  const receipt = metadata.atlasM3StopReceipt;
+  if (!receipt || typeof receipt !== "object") return false;
+  const { threadId, runId, command, baseDir } = receipt as Record<string, unknown>;
+  if (typeof threadId !== "string" || !threadId || typeof runId !== "string" || !runId ||
+      typeof command !== "string" || !isAbsolute(command) || typeof baseDir !== "string" || !isAbsolute(baseDir)) return false;
+  const unchanged = and(eq(environmentLeases.id, lease.id), eq(environmentLeases.status, "active"),
+    eq(environmentLeases.heartbeatRunId, lease.heartbeatRunId),
+    sql`exists (select 1 from ${heartbeatRuns} where ${heartbeatRuns.id} = ${environmentLeases.heartbeatRunId}
+      and ${inArray(heartbeatRuns.status, TERMINAL_RUN_STATUSES)})`,
+    sql`${environmentLeases.metadata} = ${JSON.stringify(metadata)}::jsonb`);
+  const [held] = await db.select({ id: environmentLeases.id }).from(environmentLeases).where(unchanged);
+  if (!held) return false;
+  try {
+    if (!await verify({
+      runId: lease.heartbeatRunId, command, cwd: baseDir,
+      env: { M3CODE_BASE_DIR: baseDir, T3CODE_HOME: baseDir, M3CODE_HOME: `${baseDir}/m3` },
+    }, threadId, runId)) return false;
+  } catch {
+    return false;
+  }
+  // Compare the same lease and receipt after the RPC; do not hold row locks
+  // across a daemon call or apply proof to a different generation.
+  return db.transaction(async transaction => {
+    const tx = transaction as unknown as Db;
+    const [verified] = await tx.update(environmentLeases).set({ metadata: { ...metadata, stopVerified: true } })
+      .where(unchanged).returning({ id: environmentLeases.id });
+    if (!verified) return false;
+    return await environmentService(tx).releaseLease(lease.id, "released", { cleanupStatus: "success" }) !== null;
+  });
+}
 
 /**
  * Settle of the `environment_run_lease_active` ownership kind (plan Phase 2).
@@ -58,6 +101,10 @@ export async function settleEnvironmentRunLease(db: Db, record: InProgressRecord
     const [run] = await tx.select({ status: heartbeatRuns.status, controllerBootId: heartbeatRuns.controllerBootId })
       .from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
     if (run && !TERMINAL_RUN_STATUSES.includes(run.status)) return { settled: false, reason: "owner_run_active" };
+    // The Paperclip process disappearing is not evidence that the M3 daemon stopped.
+    if (lease.metadata?.atlasM3 === true && lease.metadata.stopVerificationRequired !== false && lease.metadata.stopVerified !== true) {
+      return { settled: false, reason: "t3code_stop_unverified" };
+    }
     if (record.owner.kind === "run" && !context.proof.localExecutionsKnown
       && await currentBootOwnsRun(tx, lease, run?.controllerBootId ?? null)) {
       // A lease saved before holders were stamped: this boot may be releasing
@@ -84,6 +131,7 @@ export async function settleEnvironmentRunLease(db: Db, record: InProgressRecord
           pendingCleanupRecoveredAtMs: context.now.getTime() })}::jsonb` })
       .where(and(eq(environmentLeases.id, lease.id), eq(environmentLeases.status, "active"),
         eq(environmentLeases.heartbeatRunId, runId),
+        atlasM3LeaseCanRelease(),
         sql`${environmentLeases.metadata} is not distinct from ${lease.metadata === null ? null : JSON.stringify(lease.metadata)}::jsonb`))
       .returning({ id: environmentLeases.id }), { companyId: lease.companyId, runId, leaseId: lease.id });
     return flipped.length ? { settled: true, reason: context.proof.reason } : { settled: false, reason: "lease_no_longer_active" };

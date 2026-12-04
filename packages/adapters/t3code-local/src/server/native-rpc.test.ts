@@ -4,7 +4,7 @@ import path from "node:path";
 import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { WebSocketServer } from "ws";
-import { isNativeThreadStopped, stopNativeThread } from "./native-rpc.js";
+import { confirmPinnedThreadIdle, inspectPinnedThread, isNativeThreadStopped, resolvePinnedProject, stopNativeThread } from "./native-rpc.js";
 
 const FAKE_T3 = `#!/usr/bin/env node
 const fs = require("fs");
@@ -29,6 +29,7 @@ const tempRoots: string[] = [];
 const servers: WebSocketServer[] = [];
 
 async function setup(options: {
+  commandName?: "m3" | "t3";
   authExit?: number;
   runtime?: boolean;
   requireToken?: string;
@@ -45,10 +46,12 @@ async function setup(options: {
   const home = path.join(root, "home");
   await fs.mkdir(fakeDir);
   await fs.mkdir(home, { recursive: true });
-  const command = path.join(fakeDir, "t3");
+  const command = path.join(fakeDir, options.commandName ?? "t3");
   await fs.writeFile(command, FAKE_T3, { mode: 0o755 });
   const {
     T3CODE_HOME: _inheritedT3Home,
+    M3CODE_BASE_DIR: _inheritedM3Base,
+    M3CODE_HOME: _inheritedM3Home,
     VITE_DEV_SERVER_URL: _inheritedDevUrl,
     HOME: _inheritedHome,
     ...inheritedEnv
@@ -74,6 +77,8 @@ async function setup(options: {
     home,
     env: {
       ...inheritedEnv,
+      M3CODE_BASE_DIR: "",
+      M3CODE_HOME: "",
       ...(options.useT3Home === false ? {} : { T3CODE_HOME: home }),
       ...(options.homeOverride ? { HOME: home } : {}),
       T3_FAKE_DIR: fakeDir,
@@ -251,6 +256,86 @@ describe("native T3 RPC stop", () => {
 
     expect(error).toBeNull();
     expect(env.authorizations).toEqual(["Bearer tok-secret"]);
+  });
+
+  it.each([
+    ["M3CODE_BASE_DIR overrides both homes", "m3", "runtime/userdata", { M3CODE_BASE_DIR: "$HOME/runtime", T3CODE_HOME: "$HOME/ignored/m3code-native", M3CODE_HOME: "$HOME/also-ignored/m3" }],
+    ["M3CODE_HOME overrides T3CODE_HOME and XDG", "m3", "runtime/userdata", { T3CODE_HOME: "$HOME/ignored/m3code-native", M3CODE_HOME: "$HOME/runtime/m3/./" }],
+    ["plain T3 ignores M3 homes", "t3", "runtime/userdata", { T3CODE_HOME: "~/runtime", M3CODE_HOME: "~/ignored" }],
+    ["M3 accepts T3CODE_HOME named m3code-native", "m3", "other/m3code-native/userdata", { T3CODE_HOME: "$HOME/other/m3code-native" }],
+    ["M3 ignores an unrelated T3CODE_HOME and falls back to XDG", "m3", "data/m3code-native/userdata", { T3CODE_HOME: "/some/other/t3code-native" }],
+    ["M3 uses the XDG default with no explicit home", "m3", "data/m3code-native/userdata", { T3CODE_HOME: "" }],
+    ["M3 ignores relative and tilde overrides and uses adapter HOME", "m3", ".local/share/m3code-native/userdata",
+      { M3CODE_BASE_DIR: "relative", M3CODE_HOME: "~/ignored/m3", T3CODE_HOME: "~/ignored/m3code-native", XDG_DATA_HOME: "~/data" }],
+    ["plain T3 uses its explicit home instead of XDG", "t3", "runtime/userdata", { T3CODE_HOME: "~/runtime" }],
+    ["plain T3 uses the dev fallback without an explicit home", "t3", ".t3/dev", { T3CODE_HOME: "" }],
+  ] as const)("discovers the runtime when %s", async (_label, commandName, stateDir, envKeys) => {
+    const env = await setup({
+      commandName,
+      homeOverride: true,
+      env: { VITE_DEV_SERVER_URL: "http://localhost:5173" },
+      stateFile: (home) => path.join(home, stateDir, "server-runtime.json"),
+    });
+    Object.assign(env.env, { XDG_DATA_HOME: path.join(env.home, "data") },
+      Object.fromEntries(Object.entries(envKeys).map(([key, value]) => [key, value.replace("$HOME", env.home)])));
+    env.serve([stopped]);
+    expect(await stopNativeThread({
+      runId: "run-1", command: env.command, cwd: env.home, env: env.env,
+      threadId: "thr-1", deadline: Date.now() + 2_000, pollMs: 10,
+    })).toBeNull();
+    expect(env.authorizations).toEqual(["Bearer tok-secret"]);
+  });
+
+  it.each([
+    ["", "/.local/share/m3code-native/userdata/server-runtime.json"],
+    [undefined, `${os.homedir()}/.local/share/m3code-native/userdata/server-runtime.json`],
+  ])("matches the M3 XDG fallback with HOME=%s", async (home, stateFile) => {
+    const env = await setup({ commandName: "m3", runtime: false, useT3Home: false,
+      env: { T3CODE_HOME: "", XDG_DATA_HOME: "", ...(home === undefined ? {} : { HOME: home }) } });
+    const read = vi.spyOn(fs, "readFile").mockRejectedValueOnce(new Error("fixture has no runtime"));
+    try {
+      await inspectPinnedThread({ runId: "paperclip-run", command: env.command, cwd: env.home, env: env.env }, "thr-1");
+      expect(read).toHaveBeenCalledWith(stateFile, "utf8");
+    } finally {
+      read.mockRestore();
+    }
+  });
+
+  it.each([
+    [[{ id: "different-run", status: "completed" }], false],
+    [[{ id: "known-run", status: "queued" }], false],
+    [[{ id: "known-run", status: "completed" }], true],
+  ] as const)("requires terminal evidence for the exact daemon run (%j)", async (runs, verified) => {
+    const env = await setup();
+    env.serve([{ ...stopped, runs, thread: { id: "thr-1" }, providerThreads: [], turnItems: [] }]);
+    expect(await confirmPinnedThreadIdle({
+      runId: "paperclip-run", command: env.command, cwd: env.home, env: env.env,
+    }, "thr-1", "known-run")).toBe(verified);
+    expect(env.frames.map(({ tag }) => tag)).toEqual(["orchestration.getThreadProjection"]);
+  });
+
+  it("cannot prove a pinned stop without the daemon run ID, even on an idle thread", async () => {
+    const env = await setup();
+    env.serve([{ ...stopped, runs: [], thread: { id: "thr-1" }, providerThreads: [], turnItems: [] }]);
+    const ctx = { runId: "paperclip-run", command: env.command, cwd: env.home, env: env.env };
+    expect(await inspectPinnedThread(ctx, "thr-1")).toMatchObject({ stopped: false });
+    expect(await stopNativeThread({ ...ctx, pinned: true, threadId: "thr-1", deadline: Date.now() + 2_000 }))
+      .toContain("no exact daemon run ID");
+    expect(env.frames.map(({ tag }) => tag)).toEqual(["orchestration.getThreadProjection"]);
+    expect((await env.authCalls()).filter(({ args }) => args.includes("issue"))).toHaveLength(1);
+  });
+
+  it.each(["https://example.invalid:443", "ftp://127.0.0.1:8080", "http://localhost@example.invalid",
+    "http://127.0.0.1:65536", "http://127.0.0.1/other"])("rejects runtime origin %s before issuing any RPC credentials", async (origin) => {
+    const env = await setup();
+    await fs.writeFile(path.join(env.home, "userdata", "server-runtime.json"), JSON.stringify({ origin, pid: process.pid }));
+    const ctx = { runId: "paperclip-run", command: env.command, cwd: env.home, env: env.env };
+    expect(await resolvePinnedProject(ctx, [env.home])).toBeNull();
+    expect(await confirmPinnedThreadIdle(ctx, "thr-1", "run-1")).toBe(false);
+    expect(await stopNativeThread({ ...ctx, pinned: true, threadId: "thr-1", daemonRunId: "run-1",
+      deadline: Date.now() + 2_000 })).toContain("Could not find the running T3 Code server");
+    expect(await env.authCalls()).toEqual([]);
+    expect(env.authorizations).toEqual([]);
   });
 
   it.each(["method not found", "resource not found", "Thread thr-1 was not found."])(

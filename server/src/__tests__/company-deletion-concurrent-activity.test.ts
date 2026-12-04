@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { eq, sql } from "drizzle-orm";
-import { activityLog, agents, companies, createDb, heartbeatRuns, type Db } from "@paperclipai/db";
+import { activityLog, agents, companies, createDb, environmentLeases, heartbeatRuns, type Db } from "@paperclipai/db";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
@@ -116,6 +116,32 @@ describeEmbeddedPostgres("company deletion with a concurrent activity writer", (
     await writer;
     return deleted;
   }
+
+  it.each([false, true])("keeps an unverified Atlas M3 lease and its company (armed during deletion: %s)", async (late) => {
+    const seeded = await seedCompany();
+    const [lease] = await db.insert(environmentLeases).values({
+      companyId: seeded.companyId, heartbeatRunId: seeded.runId, provider: "local",
+      metadata: { atlasM3: true, stopVerificationRequired: !late, stopVerified: false },
+    }).returning();
+    if (late) {
+      hook.duringDelete = async () => {
+        await db.update(environmentLeases).set({
+          metadata: { atlasM3: true, stopVerificationRequired: true, stopVerified: false },
+        }).where(eq(environmentLeases.id, lease!.id));
+      };
+    }
+    await expect(deleteCompany(db, seeded.companyId)).rejects.toMatchObject({
+      status: 409, message: expect.stringContaining("daemon termination remains unverified"),
+    });
+    expect(await db.select().from(environmentLeases).where(eq(environmentLeases.id, lease!.id))).toEqual([
+      expect.objectContaining({ status: "active", heartbeatRunId: seeded.runId }),
+    ]);
+    await db.update(environmentLeases).set({
+      metadata: { atlasM3: true, stopVerificationRequired: true, stopVerified: true },
+    }).where(eq(environmentLeases.id, lease!.id));
+    expect(await deleteCompany(db, seeded.companyId)).toMatchObject({ id: seeded.companyId });
+    await expectGone(seeded);
+  });
 
   it("deletes the company when a background writer commits an activity entry after the activity sweep", async () => {
     const seeded = await seedCompany();
