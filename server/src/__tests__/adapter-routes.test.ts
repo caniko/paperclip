@@ -434,7 +434,7 @@ describe("adapter routes", () => {
     expect(t3codeAdapter.capabilities).toMatchObject({
       supportsInstructionsBundle: true,
       supportsSkills: false,
-      supportsLocalAgentJwt: false,
+      supportsLocalAgentJwt: true,
       requiresMaterializedRuntimeSkills: false,
       supportsAcp: false,
     });
