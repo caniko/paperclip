@@ -326,6 +326,7 @@ async function executeTurn(ctx: AdapterExecutionContext, runContext: string): Pr
         "thread", "start", projectRef, "-",
         ...(provider ? ["--provider", provider, "--model", model] : []),
         ...(options ? Object.keys(options).sort().flatMap((key) => ["--option", `${key}=${options[key]}`]) : []),
+        ...(pinned ? ["--tag", "paperclip"] : []),
         "--title", title, "--wait", "--json",
       ];
     await onMeta?.({
