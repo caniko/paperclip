@@ -37,7 +37,9 @@ import { WorkspaceBusyDeferral, environmentCapacityDeferral, type createHeartbea
 import { ConfigurationIncompleteFailure } from "./run-preparation.js";
 import { resolveNativeRecoveryExecutionWorkspaceBinding, resolveExecutionWorkspaceReuseRequestForIssue, WorkspaceValidationFailure } from "./workspaces.js";
 import { environmentOverflowDeps, selectOverflowEnvironmentId } from "./environment-overflow.js";
-import { assertAtlasEnvironment, atlasAdmissionForAgent } from "./atlas-execution.js";
+import { assertAtlasEnvironment, atlasAdmissionForAgent, resolveAtlasT3Workspace } from "./atlas-execution.js";
+import { isAtlasT3CodeAdmission } from "../../deployment/runtime.js";
+import { isDeepStrictEqual } from "node:util";
 
 type Issue = typeof issues.$inferSelect;
 
@@ -157,12 +159,51 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
   const { executionWorkspacesSvc, environmentsSvc, instanceSettings, findSharedWorkspaceHolder, findExecutionWorkspaceHolder } = input.services;
   const atlasBinding = atlasAdmissionForAgent(agent, run.companyId);
   if (atlasBinding) {
+    const local = isAtlasT3CodeAdmission(atlasBinding);
+    const resolvedAtlas = local ? await resolveAtlasT3Workspace(db, atlasBinding, issueId, executionWorkspacesSvc) : null;
+    const atlasWorkspace = resolvedAtlas?.identity ?? null;
+    const worktree = resolvedAtlas?.worktree ?? null;
+    const intent = taskWorkspaceIntent?.selection;
+    const isolated = atlasWorkspace?.strategy === "git_worktree";
+    const registeredIntent = taskWorkspaceIntent?.source !== "operator_cwd" && (
+      intent?.kind === "configured_source" && intent.mode === (isolated ? "managed_isolated" : "shared") &&
+        intent.projectWorkspaceId === issueRef?.projectWorkspaceId ||
+      intent?.kind === "existing" && worktree && intent.workspaceId === worktree.id
+    );
+    const mode = isolated ? "isolated_workspace" : "shared_workspace";
+    const strategy = isolated ? "git_worktree" : "project_primary";
+    const compatibleSettings = (value: unknown) => Object.entries(parseObject(value)).every(([key, setting]) =>
+      setting == null || (key === "mode" && (setting === mode || setting === "inherit" || (worktree && setting === "reuse_existing"))) ||
+      (key === "sharedWorkspaceConcurrency" && (setting === "auto" || setting === "serialize" || setting === "allow")) ||
+      (key === "workspaceStrategy" && parseObject(setting).type === strategy &&
+        Object.entries(parseObject(setting)).every(([name, value]) => name === "type" || value == null)),
+    );
+    const unsupportedWorkspace = local
+      ? ((issueRef?.executionWorkspaceId || boundSourceWorkspace) && !worktree) ||
+        (issueRef?.projectWorkspaceId && !worktree && !hasSelectedWorkspaceSource) ||
+        (taskWorkspaceIntent && !registeredIntent) ||
+        !compatibleSettings(issueContext?.executionWorkspaceSettings) || !compatibleSettings(issueExecutionWorkspaceSettings) ||
+        Boolean(projectExecutionWorkspacePolicy?.storageProviderPluginId || projectExecutionWorkspacePolicy?.environmentId) ||
+        context.cwd != null || context.paperclipWorkspace != null ||
+        (context.projectWorkspaceId != null && context.projectWorkspaceId !== issueRef?.projectWorkspaceId)
+      : issueRef?.projectWorkspaceId || issueRef?.executionWorkspaceId || boundSourceWorkspace ||
+        hasSelectedWorkspaceSource || workspaceProjectContext?.hasWorkspace || taskWorkspaceIntent || projectExecutionWorkspacePolicy;
     if (run.runtimeMode === "native" || heartbeatExternalProvider({ run, agent }) || resolveProviderApiPlacement({ run, agent }) ||
-        trustPreset.kind !== "standard" ||
-        issueAssigneeOverrides || issueRef?.projectWorkspaceId || issueRef?.executionWorkspaceId || boundSourceWorkspace ||
-        hasSelectedWorkspaceSource || workspaceProjectContext?.hasWorkspace || taskWorkspaceIntent || issueExecutionWorkspaceSettings ||
-        projectExecutionWorkspacePolicy || input.task.freshWorkspace) {
-      throw new Error("Atlas permits only fresh controller-selected scratch without execution overrides");
+        trustPreset.kind !== "standard" || issueAssigneeOverrides || unsupportedWorkspace ||
+        (!local && issueExecutionWorkspaceSettings) || input.task.freshWorkspace) {
+      throw new Error(local
+        ? "Atlas M3 permits only its controller-allowed workspace without execution overrides"
+        : "Atlas permits only fresh controller-selected scratch without execution overrides");
+    }
+    if (local) {
+      const actor = { type: "agent" as const, agentId: agent.id, companyId: agent.companyId,
+        source: "agent_jwt" as const, runId: run.id, onBehalfOfUserId: responsibleUserId === "local-board" ? null : responsibleUserId };
+      if (issueId && (worktree || issueRef?.projectWorkspaceId)) {
+        await assertTaskWorkspaceExecutionAccess(db, actor, agent.companyId, { issueId,
+          workspaceId: worktree?.id, projectWorkspaceId: worktree ? null : issueRef?.projectWorkspaceId });
+      } else if (issueId && executionProjectId && workspaceProjectContext?.hasWorkspace) {
+        await assertTaskWorkspaceSourceProjectAccess(db, actor, agent.companyId, executionProjectId);
+      }
     }
     const selectedEnvironmentForConfig = await environmentsSvc.getById(atlasBinding.environmentId);
     assertAtlasEnvironment(atlasBinding, selectedEnvironmentForConfig);
@@ -172,18 +213,29 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
       managedSandboxOnly: (await instanceSettings.getExperimental()).enableManagedSandboxOnly === true,
     };
     if (executionPolicy.managedSandboxOnly || isExecutionForcedToKubernetes(executionPolicy)) {
-      throw new Error("Instance execution policy conflicts with the Atlas SSH profile");
+      throw new Error("Instance execution policy conflicts with the Atlas execution profile");
     }
     const workspaceReuseRequest = resolveExecutionWorkspaceReuseRequestForIssue({
       issueExecutionWorkspaceId: null, issueExecutionWorkspacePreference: null, existingExecutionWorkspaceStatus: null,
     });
+    if (atlasWorkspace && (
+      (atlasWorkspace.issue?.executionWorkspaceId ?? null) !== (issueRef?.executionWorkspaceId ?? null) ||
+      (atlasWorkspace.issue?.projectWorkspaceId ?? null) !== (issueRef?.projectWorkspaceId ?? null) ||
+      (atlasWorkspace.projectWorkspaceId !== null && atlasWorkspace.projectId !== executionProjectId) ||
+      (atlasWorkspace.issue && (!isDeepStrictEqual(atlasWorkspace.issue.intent, taskWorkspaceIntent) ||
+        !isDeepStrictEqual(atlasWorkspace.issue.settings, issueContext?.executionWorkspaceSettings ?? null))) ||
+      (context.projectId != null && context.projectId !== atlasWorkspace.issue?.projectId)
+    )) throw new Error("Atlas M3 issue workspace binding changed during selection");
+    // The local lease uses this canonical workspace snapshot as its lock key.
+    // Preparation and dispatch must re-resolve it, not derive another path.
     return {
+      atlasWorkspace,
       persistedRunnerProfile: {}, persistedNativeExecutionInput: null, isDotRun: false, providerApiPlacement: null,
       existingExecutionWorkspace: null, nativeRecoveryExecutionWorkspaceId: null, workspaceReuseRequest,
-      requestedShouldReuseExisting: false, reusableExistingExecutionWorkspace: null, requestedReusableExecutionWorkspaceConfig: null,
+      requestedShouldReuseExisting: false, reusableExistingExecutionWorkspace: worktree, requestedReusableExecutionWorkspaceConfig: null,
       localEnvironment: selectedEnvironmentForConfig, resolvedInstanceSettings,
       environmentResolution: { source: "agent" as const, environmentId: atlasBinding.environmentId },
-      effectiveExecutionWorkspaceMode: "isolated_workspace" as const,
+      effectiveExecutionWorkspaceMode: !local || isolated ? "isolated_workspace" as const : "shared_workspace" as const,
       executionPolicy, selectedEnvironmentId: atlasBinding.environmentId, selectedEnvironmentForConfig,
       nativeChatWorkspaceScope: null, nativeChatExpectedCwd: null, materializeNativeChatWorktree: false,
       explicitTaskDirectory: false, useIsolatedTaskDirectory: false,
@@ -655,6 +707,7 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
     ],
   }));
   return {
+    atlasWorkspace: null,
     persistedRunnerProfile,
     persistedNativeExecutionInput,
     isDotRun,

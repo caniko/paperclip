@@ -18,13 +18,15 @@ import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notificatio
 import { agentObservabilityService } from "./agent-observability.js";
 import { withAccountHomeSecretMutationLock } from "@paperclipai/adapter-codex-local/server";
 import type { Db } from "@paperclipai/db";
-import { eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import { createAgentLifecycle, processAgentLifecycle } from "./agent-lifecycle.js";
 import { requestRestorePointDeletion } from "./git-restore-point-ledger.js";
 import { requestCompanyStoredObjectDeletion } from "./tool-access/connections/stored-object-deletion.js";
 import { queueCompanyGoogleRevocations } from "./tool-access/connections/google-pending-revocation.js";
 import { agentLifecycleCompanyDeletion } from "../modules/agent-lifecycle/company-deletion.js";
 import { executionAdmissionCompanyDeletion } from "../modules/execution-admission/company-deletion.js";
+import { conflict } from "../errors.js";
+import { atlasM3LeaseCanRelease } from "./environment-lease-release-state.js";
 import {
   companies,
   agents,
@@ -40,6 +42,7 @@ import {
   executionWorkspaces,
   goals,
   heartbeatRuns,
+  environmentLeases,
   runIdentityContexts,
   heartbeatRunEvents,
   costEvents,
@@ -89,7 +92,18 @@ async function lockCompanyAndSweepLateActivity(tx: DeletionTx, companyId: string
   await sweepLateActivity(tx, companyId);
 }
 
+async function assertNoHeldAtlasM3Leases(db: Db | DeletionTx, companyId: string, lock = false) {
+  const leases = db.select({ canRelease: atlasM3LeaseCanRelease() }).from(environmentLeases)
+    .where(and(eq(environmentLeases.companyId, companyId),
+      inArray(environmentLeases.status, ["active", "pending_cleanup", "retained"]),
+      sql`${environmentLeases.metadata}->'atlasM3' = 'true'::jsonb`));
+  if ((await (lock ? leases.for("no key update") : leases)).some(lease => !lease.canRelease)) {
+    throw conflict("Cannot delete the company while Atlas M3 daemon termination remains unverified.");
+  }
+}
+
 export async function deleteCompany(db: Db, id: string) {
+  await assertNoHeldAtlasM3Leases(db, id);
   const tailscaleDeletion = createTailscaleCompanyDeletion();
   const lifecycle = createAgentLifecycle(db);
   const companyAgents = await db.select({ id: agents.id }).from(agents).where(eq(agents.companyId, id));
@@ -191,6 +205,9 @@ export async function deleteCompany(db: Db, id: string) {
         await agentLifecycleCompanyDeletion.deleteCompanyData(tx, id);
         await notifyToolConnectionHealth(tx, id);
         await lockCompanyAndSweepLateActivity(tx, id);
+        // The company lock excludes new leases, and the lease locks prevent
+        // an existing run arming its stop hold before the cascade.
+        await assertNoHeldAtlasM3Leases(tx, id, true);
         const rows = await tx
           .delete(companies)
           .where(eq(companies.id, id))

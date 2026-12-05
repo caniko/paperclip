@@ -1,4 +1,5 @@
 import type { AdapterSessionCodec } from "@paperclipai/adapter-utils";
+import { readT3Options } from "./options.js";
 
 function readNonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
@@ -12,10 +13,13 @@ function normalize(raw: unknown): Record<string, unknown> | null {
   const cwd = readNonEmptyString(record.cwd);
   const provider = readNonEmptyString(record.provider);
   const model = readNonEmptyString(record.model);
+  const options = readT3Options(record.options);
+  if (options === null || (options && (!provider || !model))) return null;
   return {
     threadId,
     ...(cwd ? { cwd } : {}),
     ...(provider && model ? { provider, model } : {}),
+    ...(options ? { options } : {}),
   };
 }
 
@@ -28,3 +32,5 @@ export const sessionCodec: AdapterSessionCodec = {
 export { execute } from "./execute.js";
 export { testEnvironment } from "./test.js";
 export { parseT3RunResult } from "./parse.js";
+export { canonicalT3Workspace } from "./workspace.js";
+export { confirmPinnedThreadIdle } from "./native-rpc.js";

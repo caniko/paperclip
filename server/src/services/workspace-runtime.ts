@@ -12,6 +12,7 @@ import { assertCurrentWorkspaceSourceHeld, workspaceSourceIdentities, withWorksp
 import { localWorkspaceSourcePaths } from "./execution-workspace-source-roots.js";
 export { sanitizeRuntimeServiceBaseEnv } from "./runtime-service-env.js";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import fs from "node:fs/promises";
 import net from "node:net";
@@ -881,6 +882,25 @@ function createProcessOutputCapture(maxBytes: number): ProcessOutputAccumulator 
   };
 }
 
+const sanitizedGitExecution = new AsyncLocalStorage<true>();
+
+export function sanitizedWorkspaceGit(args: string[], env: NodeJS.ProcessEnv = process.env) {
+  const cleanEnv = { ...env };
+  // Do not inherit caller-supplied repository, config, helper or transport overrides.
+  for (const key of Object.keys(cleanEnv)) if (key.startsWith("GIT_")) delete cleanEnv[key];
+  return {
+    args: [
+      "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
+      "-c", "core.sshCommand=false", "-c", "protocol.ext.allow=never",
+      "-c", "submodule.recurse=false",
+      "-c", "maintenance.auto=false", "-c", "gc.auto=0",
+      ...args,
+    ],
+    env: { ...cleanEnv, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null",
+      GIT_ALLOW_PROTOCOL: "", GIT_NO_LAZY_FETCH: "1", GIT_TERMINAL_PROMPT: "0" },
+  };
+}
+
 async function executeProcess(input: {
   command: string;
   args: string[];
@@ -899,6 +919,9 @@ async function executeProcess(input: {
   stdoutBytes: number;
   stderrBytes: number;
 }> {
+  const git = input.command === "git" && sanitizedGitExecution.getStore()
+    ? sanitizedWorkspaceGit(input.args, input.env)
+    : input;
   const proc = await new Promise<{
     stdout: ProcessOutputAccumulator;
     stderr: ProcessOutputAccumulator;
@@ -906,10 +929,10 @@ async function executeProcess(input: {
   }>((resolve, reject) => {
     // A deadline-bound command runs in its own process group, so its hooks and
     // helpers stop with it instead of holding the output pipes open.
-    const child = spawn(input.command, input.args, {
+    const child = spawn(input.command, git.args, {
       cwd: input.cwd,
       stdio: ["ignore", "pipe", "pipe"],
-      env: input.env ?? process.env,
+      env: git.env ?? process.env,
       detached: input.timeoutMs !== undefined && process.platform !== "win32",
     });
     const stdout = createProcessOutputCapture(input.maxStdoutBytes ?? DEFAULT_EXECUTE_PROCESS_OUTPUT_BYTES);
@@ -973,18 +996,52 @@ async function executeProcess(input: {
 async function runGit(args: string[], cwd: string, opts?: {
   env?: NodeJS.ProcessEnv;
   observe?: (result: Awaited<ReturnType<typeof executeProcess>>) => void;
+  preservePathWhitespace?: boolean;
 }): Promise<string> {
   const proc = await executeProcess({
     command: "git",
     args,
     cwd,
     env: opts?.env,
+    timeoutMs: sanitizedGitExecution.getStore() ? 30_000 : undefined,
   });
   opts?.observe?.(proc);
   if (proc.code !== 0) {
     throw new Error(proc.stderr.trim() || proc.stdout.trim() || `git ${args.join(" ")} failed`);
   }
-  return proc.stdout.trim();
+  return opts?.preservePathWhitespace ? proc.stdout.replace(/\n$/, "") : proc.stdout.trim();
+}
+
+async function assertNoWorkspaceGitFilters(cwd: string) {
+  const { code } = await executeProcess({ command: "git", cwd, timeoutMs: 30_000,
+    args: ["config", "--includes", "--name-only", "--get-regexp", "^(filter\\..*\\.(clean|smudge|process)|diff\\..*\\.textconv)$"] });
+  if (code !== 1) throw new Error("Atlas M3 cannot realize a worktree with external Git filters or unreadable Git configuration");
+}
+
+async function populateSanitizedWorktree(
+  repoRoot: string,
+  worktreePath: string,
+  rollback?: { branchCreatedByRuntime: boolean; branchName: string; expectedOid: string | null },
+) {
+  try {
+    // The destination Git directory can activate includes not visible from the source.
+    await assertNoWorkspaceGitFilters(worktreePath);
+    await runGit([`--work-tree=${worktreePath}`, "reset", "--hard", "HEAD"], worktreePath);
+  } catch (error) {
+    try {
+      await runGit(["worktree", "remove", "--force", "--", worktreePath], repoRoot);
+      if (rollback?.branchCreatedByRuntime && rollback.expectedOid) {
+        const worktrees = await runGit(["worktree", "list", "--porcelain"], repoRoot).catch(() => null);
+        const branchRef = `refs/heads/${rollback.branchName}`;
+        if (worktrees !== null && !worktrees.split(/\r?\n/).includes(`branch ${branchRef}`)) {
+          await runGit(["update-ref", "-d", branchRef, rollback.expectedOid], repoRoot);
+        }
+      }
+    } catch (cleanupError) {
+      throw new AggregateError([error, cleanupError], `${error}; could not remove unpopulated worktree: ${cleanupError}`);
+    }
+    throw error;
+  }
 }
 
 async function runExpensiveGitStatus(input: {
@@ -993,6 +1050,7 @@ async function runExpensiveGitStatus(input: {
   operation: string;
   fairnessKeys?: readonly string[];
 }): Promise<string> {
+  if (sanitizedGitExecution.getStore()) return runGit([...input.args], input.cwd);
   const result = await workspaceGitOperationScheduler.run({
     workspacePath: input.cwd,
     args: input.args,
@@ -1101,7 +1159,7 @@ async function refreshRemoteTrackingBaseRefWithDiagnostic(
 }
 
 async function resolveBaseRefSha(repoRoot: string, baseRef: string, diagnostic?: WorkspaceBaseRefDiagnostic): Promise<string | null> {
-  return await runGit(["rev-parse", "--verify", `${baseRef}^{commit}`], repoRoot, diagnostic ? {
+  return await runGit(["rev-parse", "--verify", "--end-of-options", `${baseRef}^{commit}`], repoRoot, diagnostic ? {
     observe: (proc) => {
       diagnostic.refResolution = proc.code === 0 ? "succeeded" : "failed";
       if (proc.code !== null) diagnostic.refExitCode = proc.code;
@@ -2765,14 +2823,18 @@ function parseGitWorktreeListPorcelain(raw: string): GitWorktreeListEntry[] {
   return entries;
 }
 
-async function resolveGitOwnerRepoRoot(cwd: string): Promise<string> {
-  const checkoutRoot = await fs.realpath(path.resolve(await runGit(["rev-parse", "--show-toplevel"], cwd)));
+export async function resolveGitOwnerRepoRoot(cwd: string, sanitizeGitExecution = false): Promise<string> {
+  if (sanitizeGitExecution && !sanitizedGitExecution.getStore()) {
+    return sanitizedGitExecution.run(true, () => resolveGitOwnerRepoRoot(cwd));
+  }
+  const gitPath = (flag: string, from: string) => runGit(["rev-parse", flag], from, { preservePathWhitespace: true });
+  const checkoutRoot = await fs.realpath(path.resolve(cwd, await gitPath("--show-toplevel", cwd)));
   try {
-    const commonDir = await fs.realpath(path.resolve(checkoutRoot, await runGit(["rev-parse", "--git-common-dir"], checkoutRoot)));
+    const commonDir = await fs.realpath(path.resolve(checkoutRoot, await gitPath("--git-common-dir", checkoutRoot)));
     const candidate = path.dirname(commonDir);
-    const candidateRoot = await fs.realpath(path.resolve(await runGit(["rev-parse", "--show-toplevel"], candidate)));
-    const candidateGitDir = await fs.realpath(path.resolve(candidate, await runGit(["rev-parse", "--absolute-git-dir"], candidate)));
-    const candidateCommonDir = await fs.realpath(path.resolve(candidate, await runGit(["rev-parse", "--git-common-dir"], candidate)));
+    const candidateRoot = await fs.realpath(path.resolve(candidate, await gitPath("--show-toplevel", candidate)));
+    const candidateGitDir = await fs.realpath(path.resolve(candidate, await gitPath("--absolute-git-dir", candidate)));
+    const candidateCommonDir = await fs.realpath(path.resolve(candidate, await gitPath("--git-common-dir", candidate)));
     if (candidateRoot === candidate && candidateGitDir === commonDir && candidateCommonDir === commonDir) return candidateRoot;
   } catch {
   }
@@ -2812,6 +2874,7 @@ async function isGitCheckout(cwd: string): Promise<boolean> {
 // A repair suggestion must come from the remote's advertised HEAD, never the
 // runtime's main/master fallback heuristic. Failure to inspect is not a guess.
 async function readAdvertisedDefaultBranch(repoRoot: string, resolveGitAuth?: GitRemoteAuthProvider | null): Promise<string | null> {
+  if (sanitizedGitExecution.getStore()) return null;
   try {
     const remoteUrl = await runGit(["remote", "get-url", "origin"], repoRoot);
     const auth = resolveGitAuth ? await resolveGitAuth(remoteUrl) : null;
@@ -2896,7 +2959,7 @@ async function listLinkedGitWorktreePaths(repoRoot: string): Promise<
   const paths = new Set<string>();
   for (const line of proc.stdout.split("\n")) {
     if (!line.startsWith("worktree ")) continue;
-    const worktree = line.slice("worktree ".length).trim();
+    const worktree = line.slice("worktree ".length);
     if (!worktree) continue;
     paths.add(await resolvePathForWorktreeComparison(worktree));
   }
@@ -2907,7 +2970,11 @@ export async function inspectManagedGitWorktreeBranch(input: {
   worktreePath: string;
   expectedBranchName: string | null | undefined;
   repoRoot?: string | null;
+  sanitizeGitExecution?: boolean;
 }): Promise<ManagedGitWorktreeBranchInspection> {
+  if (input.sanitizeGitExecution && !sanitizedGitExecution.getStore()) {
+    return sanitizedGitExecution.run(true, () => inspectManagedGitWorktreeBranch(input));
+  }
   const worktreePath = await resolvePathForWorktreeComparison(input.worktreePath);
   const expectedBranchName = asString(input.expectedBranchName, "").trim() || null;
   const base = {
@@ -2960,7 +3027,7 @@ export async function inspectManagedGitWorktreeBranch(input: {
     };
   }
 
-  const worktreeTopLevel = await runGit(["rev-parse", "--show-toplevel"], worktreePath).catch(() => null);
+  const worktreeTopLevel = await runGit(["rev-parse", "--show-toplevel"], worktreePath, { preservePathWhitespace: true }).catch(() => null);
   if (!worktreeTopLevel || path.resolve(worktreeTopLevel) !== worktreePath) {
     return {
       ...base,
@@ -3177,7 +3244,7 @@ export const worktreeCreateLimits = { timeoutMs: 10 * 60_000 };
 
 async function withRepositoryWorktreeLock<T>(cwd: string, work: () => Promise<T>): Promise<T> {
   const commonDir = await executeProcess({ command: "git", args: ["rev-parse", "--path-format=absolute", "--git-common-dir"], cwd })
-    .then(result => result.code === 0 && result.stdout.trim() ? result.stdout.trim() : path.resolve(cwd))
+    .then(({ code, stdout }) => code === 0 && stdout ? stdout.replace(/\r?\n$/, "") : path.resolve(cwd))
     .catch(() => path.resolve(cwd));
   const key = await fs.realpath(commonDir).catch(() => commonDir);
   const previous = repositoryWorktreeLocks.get(key) ?? Promise.resolve();
@@ -3469,9 +3536,14 @@ export async function realizeExecutionWorkspace(input: {
   recorder?: WorkspaceOperationRecorder | null;
   resolveGitAuth?: GitRemoteAuthProvider | null;
   skipHostProvision?: boolean;
+  sanitizeGitExecution?: boolean;
   beforeSourceCopy?: (sourceCwd: string, targetCwd: string) => Promise<void>;
+  beforeWorktreeReuse?: (sourceCwd: string, targetCwd: string) => Promise<void>;
   afterSourceCopy?: (sourceCwd: string, targetCwd: string) => Promise<void>;
 }): Promise<RealizedExecutionWorkspace> {
+  if (input.sanitizeGitExecution && !sanitizedGitExecution.getStore()) {
+    return sanitizedGitExecution.run(true, () => realizeExecutionWorkspace(input));
+  }
   const rawStrategy = parseObject(input.config.workspaceStrategy);
   const strategyType = asString(rawStrategy.type, "project_primary");
   const requestedExistingBranch = asString(rawStrategy.existingBranch, "").trim();
@@ -3553,11 +3625,15 @@ export async function realizeExecutionWorkspace(input: {
     );
   }
   await input.beforeSourceCopy?.(repoRoot, worktreePath);
+  if (input.sanitizeGitExecution) await assertNoWorkspaceGitFilters(repoRoot);
   let pendingForwardBranchReconcile: PendingForwardBranchReconcile | null = null;
   const configuredBaseRef = typeof rawStrategy.baseRef === "string" && rawStrategy.baseRef.length > 0
     ? rawStrategy.baseRef
     : input.base.repoRef ?? null;
-  const baseRefResolution = await resolveAuthoritativeBaseRef(repoRoot, configuredBaseRef, input.resolveGitAuth);
+  // Pinned local realization uses only objects already present on this host.
+  const baseRefResolution = input.sanitizeGitExecution
+    ? { resolved: true as const, baseRef: configuredBaseRef?.trim() || "HEAD", warnings: [], refreshed: true }
+    : await resolveAuthoritativeBaseRef(repoRoot, configuredBaseRef, input.resolveGitAuth);
   // Keep a usable base ref for the reuse and drift paths even when the ref is
   // unresolved: those paths tolerate a null base-ref SHA and never run
   // `git worktree add -b <branch> <baseRef>`. Only the fresh-create path below
@@ -3575,7 +3651,8 @@ export async function realizeExecutionWorkspace(input: {
   await fs.mkdir(worktreeParentDir, { recursive: true });
 
   async function reuseExistingWorktree(reusablePath: string, effectiveBranchName = branchName, extraWarnings: string[] = []) {
-    if (reusablePath !== worktreePath) await input.beforeSourceCopy?.(repoRoot, reusablePath);
+    await input.beforeWorktreeReuse?.(repoRoot, reusablePath);
+    if (input.sanitizeGitExecution) await assertNoWorkspaceGitFilters(reusablePath);
     // An exact-branch attach must never move the requested branch, so skip
     // the unstarted-worktree fast-forward that template-derived reuse gets.
     const refresh = currentBaseRefSha && !requestedExistingBranch
@@ -3660,9 +3737,7 @@ export async function realizeExecutionWorkspace(input: {
       expectedBranchName: branchName,
     }).catch(() => null);
     if (validation && !validation.valid && validation.reasonCode === "branch_mismatch") {
-      if (requestedExistingBranch) {
-        // Exact-branch mode never reconciles a mismatched checkout onto
-        // another branch; the caller fails closed with the mismatch reason.
+      if (requestedExistingBranch || input.sanitizeGitExecution) {
         return { validation, branchName, warnings: [] };
       }
       const coherence = await ensureGitWorktreeBranchCoherent({
@@ -3724,6 +3799,7 @@ export async function realizeExecutionWorkspace(input: {
 
   const registeredBranchWorktree = await findRegisteredGitWorktreeByBranch(repoRoot, branchName);
   if (registeredBranchWorktree) {
+    if (registeredBranchWorktree !== worktreePath) await input.beforeSourceCopy?.(repoRoot, registeredBranchWorktree);
     const reusable = await validateReusableWorktree(registeredBranchWorktree);
     if (reusable.validation?.valid) {
       return await reuseExistingWorktree(registeredBranchWorktree, reusable.branchName, reusable.warnings);
@@ -3746,11 +3822,12 @@ export async function realizeExecutionWorkspace(input: {
     throw new Error(`Registered worktree for branch "${branchName}" at "${registeredBranchWorktree}" is not reusable${reason}.`);
   }
 
+  const worktreeAdd = input.sanitizeGitExecution ? ["worktree", "add", "--no-checkout"] : ["worktree", "add"];
   if (requestedExistingBranch) {
     try {
       await recordGitOperation(input.recorder, {
         phase: "worktree_prepare",
-        args: ["worktree", "add", worktreePath, branchName],
+        args: [...worktreeAdd, worktreePath, branchName],
         cwd: repoRoot,
         metadata: {
           repoRoot,
@@ -3777,6 +3854,7 @@ export async function realizeExecutionWorkspace(input: {
         },
       );
     }
+    if (input.sanitizeGitExecution) await populateSanitizedWorktree(repoRoot, worktreePath);
     await input.afterSourceCopy?.(repoRoot, worktreePath);
     await provisionExecutionWorktree({
       skipHostProvision: input.skipHostProvision,
@@ -3821,12 +3899,15 @@ export async function realizeExecutionWorkspace(input: {
     unresolvedBaseRefDiagnostics.set(error, readWorkspaceBaseRefDiagnostic(baseRefResolution.diagnostic)!);
     throw error;
   }
+  if (input.sanitizeGitExecution && !currentBaseRefSha) {
+    throw new Error(`Atlas M3 workspace base ref "${baseRef}" does not name a local commit`);
+  }
 
   let branchCreatedByRuntime = true;
   try {
     await recordGitOperation(input.recorder, {
       phase: "worktree_prepare",
-      args: ["worktree", "add", "-b", branchName, worktreePath, baseRef],
+      args: [...worktreeAdd, "-b", branchName, worktreePath, currentBaseRefSha && input.sanitizeGitExecution ? currentBaseRefSha : baseRef],
       cwd: repoRoot,
       metadata: {
         repoRoot,
@@ -3846,7 +3927,7 @@ export async function realizeExecutionWorkspace(input: {
     try {
       await recordGitOperation(input.recorder, {
         phase: "worktree_prepare",
-        args: ["worktree", "add", worktreePath, branchName],
+        args: [...worktreeAdd, worktreePath, branchName],
         cwd: repoRoot,
         metadata: {
           repoRoot,
@@ -3871,8 +3952,16 @@ export async function realizeExecutionWorkspace(input: {
       if (!reusablePath || !await isGitCheckout(reusablePath)) {
         throw attachError;
       }
+      if (reusablePath !== worktreePath) await input.beforeSourceCopy?.(repoRoot, reusablePath);
       return await reuseExistingWorktree(reusablePath);
     }
+  }
+  if (input.sanitizeGitExecution) {
+    await populateSanitizedWorktree(repoRoot, worktreePath, {
+      branchCreatedByRuntime,
+      branchName,
+      expectedOid: currentBaseRefSha,
+    });
   }
   await input.afterSourceCopy?.(repoRoot, worktreePath);
   await provisionExecutionWorktree({

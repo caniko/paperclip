@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { runChildProcess } from "@paperclipai/adapter-utils/server-utils";
 import { WebSocket } from "ws";
+import { canonicalT3Workspace } from "./workspace.js";
 
 const HELPER_TIMEOUT_SEC = 30;
 const STOP_POLL_MS = 1000;
@@ -98,23 +99,37 @@ function expandHomePath(input: string, home: string): string {
   return input;
 }
 
-async function readNativeServerOrigin(env: Record<string, string>, cwd: string): Promise<string | null> {
-  // Match the t3 CLI's base-dir and state-dir rules so the issued session and
-  // the origin belong to the same server. A configured key overrides the
-  // inherited process value even when its value is empty.
-  const envValue = (key: string) => (env[key] !== undefined ? env[key]! : (process.env[key] ?? "")).trim();
-  const homeDirectory = envValue("HOME") || os.homedir();
-  const configuredHome = envValue("T3CODE_HOME") || null;
-  const devUrl = envValue("VITE_DEV_SERVER_URL") || null;
-  const baseDir = configuredHome
-    ? path.resolve(cwd, expandHomePath(configuredHome, homeDirectory))
-    : path.join(homeDirectory, ".t3");
-  const profile = configuredHome === null && devUrl ? "dev" : "userdata";
+function nativeBase(command: string, env: Record<string, string>, cwd: string) {
+  const envValue = (key: string) => env[key] ?? process.env[key] ?? "";
+  if (path.basename(command) === "m3") {
+    // bin/m3 strips empty and "." segments, but deliberately preserves "..".
+    const absolute = (value: string) => value.startsWith("/")
+      ? `/${value.split("/").filter(segment => segment && segment !== ".").join("/")}` : "";
+    const m3Home = absolute(envValue("M3CODE_HOME"));
+    const t3Home = absolute(envValue("T3CODE_HOME"));
+    const xdg = absolute(envValue("XDG_DATA_HOME")) || `${env.HOME ?? os.homedir()}/.local/share`;
+    return {
+      baseDir: absolute(envValue("M3CODE_BASE_DIR")) || (m3Home.endsWith("/m3") ? m3Home.slice(0, -3) || "/" : m3Home) ||
+        (path.basename(t3Home) === "m3code-native" ? t3Home : "") || `${xdg}/m3code-native`,
+      profile: "userdata",
+    };
+  }
+  const home = envValue("HOME").trim() || os.homedir();
+  const configuredHome = envValue("T3CODE_HOME").trim();
+  return {
+    baseDir: configuredHome ? path.resolve(cwd, expandHomePath(configuredHome, home)) : path.join(home, ".t3"),
+    profile: !configuredHome && envValue("VITE_DEV_SERVER_URL").trim() ? "dev" : "userdata",
+  };
+}
+
+export async function readNativeServerOrigin(ctx: NativeSessionContext): Promise<string | null> {
+  const { baseDir, profile } = nativeBase(ctx.command, ctx.env, ctx.cwd);
   try {
-    const state = asRecord(JSON.parse(await fs.readFile(path.join(baseDir, profile, "server-runtime.json"), "utf8")));
+    const state = asRecord(JSON.parse(await fs.readFile(`${baseDir}/${profile}/server-runtime.json`, "utf8")));
     if (!state || typeof state.origin !== "string") return null;
     if (typeof state.pid === "number" && !processIsAlive(state.pid)) return null;
-    return state.origin;
+    if (!/^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?\/?(?![\s\S])/i.test(state.origin)) return null;
+    return new URL(state.origin).origin;
   } catch {
     return null;
   }
@@ -137,13 +152,14 @@ function parseIssuedSession(stdout: string): IssuedSession | null {
 async function issueNativeSession(
   ctx: NativeSessionContext,
   timeoutSec = HELPER_TIMEOUT_SEC,
+  operate = true,
 ): Promise<IssuedSession> {
   const proc = await runChildProcess(`${ctx.runId}:native-auth-issue`, ctx.command, [
     "auth", "session", "issue",
     // RPC_REQUIRED_SCOPES in apps/server/src/auth/RpcAuthorization.ts: dispatchCommand
     // needs orchestration:operate and getThreadProjection needs orchestration:read.
     "--scope", "orchestration:read",
-    "--scope", "orchestration:operate",
+    ...(operate ? ["--scope", "orchestration:operate"] : []),
     "--ttl", "5m",
     "--label", "paperclip t3 adapter",
     "--json",
@@ -156,7 +172,7 @@ async function issueNativeSession(
   });
   const issued = proc.exitCode === 0 && !proc.timedOut ? parseIssuedSession(proc.stdout) : null;
   if (!issued) {
-    throw new Error("Could not issue a T3 Code auth session for the native stop.");
+    throw new Error(operate ? "Could not issue a T3 Code auth session for the native stop." : "Could not issue a T3 Code read session.");
   }
   return issued;
 }
@@ -294,6 +310,56 @@ async function openNativeRpc(
   };
 }
 
+async function openNativeRead(ctx: NativeSessionContext) {
+  const origin = await readNativeServerOrigin(ctx);
+  if (!origin) return null;
+  const session = await issueNativeSession(ctx, undefined, false).catch(() => null);
+  if (!session) return null;
+  let revocation: Promise<void> | undefined;
+  return {
+    origin, token: session.token,
+    revoke: () => revocation ??= revokeNativeSession(ctx, session.sessionId),
+  };
+}
+
+export interface PinnedProject {
+  id: string;
+  updatedAt: string;
+}
+
+async function readPinnedProject(ctx: NativeSessionContext, roots: readonly unknown[], origin: string, token: string): Promise<PinnedProject | null> {
+  const response = await fetch(new URL("/api/projects", origin), {
+    headers: { authorization: `Bearer ${token}` },
+    redirect: "error",
+    signal: AbortSignal.timeout(RPC_OPEN_TIMEOUT_MS),
+  });
+  if (!response.ok) return null;
+  const projects = asRecord(await response.json())?.projects;
+  if (!Array.isArray(projects)) return null;
+  // a330e6230a recognizes Scratch by workspaceRoot, including the registered
+  // realpath of a symlinked <baseDir>/scratch, not by title or a special ID.
+  const scratch = `${nativeBase(ctx.command, ctx.env, ctx.cwd).baseDir}/scratch`;
+  if (path.resolve(scratch) === ctx.cwd || await fs.realpath(scratch).catch(() => null) === ctx.cwd) return null;
+  const matches = projects.map(asRecord).filter(project =>
+    typeof project?.workspaceRoot === "string" && project.archivedAt == null && project.deletedAt == null
+    && canonicalT3Workspace(project.workspaceRoot, roots) === ctx.cwd);
+  if (matches.length !== 1) return null;
+  const project = matches[0]!;
+  if (typeof project.id !== "string" || !/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(project.id)
+    || typeof project.updatedAt !== "string") return null;
+  const folders = project.trackedFolders;
+  if (folders !== undefined && (!Array.isArray(folders) || folders.length > 0)) return null;
+  return { id: project.id, updatedAt: project.updatedAt };
+}
+
+/** ProjectSnapshot from GET /api/projects (environmentHttp.ts at a330e6230a). */
+export async function resolvePinnedProject(ctx: NativeSessionContext, roots: readonly unknown[]) {
+  const reader = await openNativeRead(ctx);
+  if (!reader) return null;
+  const project = await readPinnedProject(ctx, roots, reader.origin, reader.token).catch(() => null);
+  return { project, revoke: reader.revoke };
+}
+
 function itemsAreIdle(projection: JsonRecord, key: string, inactiveStatuses: Set<string>): boolean {
   const items = projection[key];
   if (!Array.isArray(items)) return false;
@@ -340,6 +406,46 @@ export function isNativeThreadStopped(projection: unknown): boolean {
     && backgroundWorkIsDrained(record);
 }
 
+function isPinnedThreadStopped(projection: unknown, threadId: string, daemonRunId?: string | null): boolean {
+  const record = asRecord(projection);
+  const thread = asRecord(record?.thread);
+  return thread?.id === threadId
+    && Array.isArray(record?.providerThreads) && Array.isArray(record?.turnItems) && Array.isArray(record.runs)
+    && !record.runs.some(run => asRecord(run)?.status === "queued")
+    && Boolean(daemonRunId && record.runs.some(run => asRecord(run)?.id === daemonRunId))
+    && isNativeThreadStopped(projection);
+}
+
+export async function inspectPinnedThread(
+  ctx: NativeSessionContext, threadId: string, daemonRunId?: string | null,
+  launch?: { project: PinnedProject; roots: readonly unknown[] },
+) {
+  const reader = await openNativeRead(ctx);
+  if (!reader) return null;
+  const { origin, token } = reader;
+  let rpc: NativeRpcConnection | undefined;
+  try {
+    rpc = await openNativeRpc(origin, token, RPC_OPEN_TIMEOUT_MS);
+    const projection = await rpc.request(GET_THREAD_PROJECTION, { threadId }, RPC_OPEN_TIMEOUT_MS);
+    const thread = asRecord(asRecord(projection)?.thread);
+    const project = launch && await readPinnedProject(ctx, launch.roots, origin, token).catch(() => null);
+    return {
+      stopped: isPinnedThreadStopped(projection, threadId, daemonRunId),
+      launchVerified: !launch || (thread?.id === threadId && thread.projectId === launch.project.id && thread.worktreePath === null
+        && project?.id === launch.project.id && project.updatedAt === launch.project.updatedAt),
+    };
+  } catch {
+    return null;
+  } finally {
+    rpc?.close();
+    await reader.revoke();
+  }
+}
+
+export async function confirmPinnedThreadIdle(ctx: NativeSessionContext, threadId: string, daemonRunId: string) {
+  return (await inspectPinnedThread(ctx, threadId, daemonRunId))?.stopped === true;
+}
+
 function remainingTimeoutMs(deadline: number): number {
   return Math.max(1, Math.min(10_000, deadline - Date.now()));
 }
@@ -354,9 +460,11 @@ function redactToken(text: string, token: string | null): string {
 
 export interface NativeStopInput extends NativeSessionContext {
   threadId: string;
+  daemonRunId?: string | null;
   deadline: number;
   budgetSec?: number;
   pollMs?: number;
+  pinned?: boolean;
 }
 
 /**
@@ -370,8 +478,11 @@ export async function stopNativeThread(input: NativeStopInput): Promise<string |
   const budgetSec = input.budgetSec ?? Math.max(1, Math.ceil((input.deadline - Date.now()) / 1000));
   const notConfirmed = () =>
     `T3 Code did not confirm within ${budgetSec}s that thread ${input.threadId} stopped.`;
+  if (input.pinned && !input.daemonRunId) {
+    return `Could not verify the stop of T3 Code thread ${input.threadId}: no exact daemon run ID was returned.`;
+  }
   if (Date.now() >= input.deadline) return notConfirmed();
-  const origin = await readNativeServerOrigin(input.env, input.cwd);
+  const origin = await readNativeServerOrigin(input);
   if (!origin) {
     return "Could not find the running T3 Code server for this user; the run may still be active in T3 Code.";
   }
@@ -411,7 +522,7 @@ export async function stopNativeThread(input: NativeStopInput): Promise<string |
           { threadId: input.threadId },
           remainingTimeoutMs(input.deadline),
         );
-        if (isNativeThreadStopped(projection)) return null;
+        if (input.pinned ? isPinnedThreadStopped(projection, input.threadId, input.daemonRunId) : isNativeThreadStopped(projection)) return null;
       } catch (err) {
         const reason = redactToken(err instanceof Error ? err.message : String(err), issued?.token ?? null);
         if (Date.now() >= input.deadline) {

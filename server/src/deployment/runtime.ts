@@ -1,12 +1,14 @@
-import { readFileSync } from "node:fs";
+import { readFileSync, realpathSync, statSync } from "node:fs";
 import { isAbsolute, normalize } from "node:path";
 import { z } from "zod";
+import { readT3Options, T3_OPTIONS_INVALID } from "@paperclipai/adapter-t3code-local/options";
 import { paperclipConfigSchema, deploymentManifestSchema } from "@paperclipai/shared";
 import { readDeploymentCredential as readCredential } from "./credentials.js";
 export { readDeploymentCredential as readCredential } from "./credentials.js";
 
 export const runtimeFile = z.string().refine((p) => isAbsolute(p) && normalize(p) === p
-  && p !== "/" && !p.startsWith("/nix/store/"), "Expected an absolute runtime file outside the Nix store");
+  && p !== "/" && p !== "/nix/store" && !p.startsWith("/nix/store/") && !p.includes("\0"),
+  "Expected an absolute runtime file outside the Nix store");
 const credentialName = z.string().regex(/^[a-z][a-z0-9_-]{0,62}$/);
 const executablePath = z.string().regex(/^\/(?:[a-zA-Z0-9_+.-]+\/)*[a-zA-Z0-9_+.-]+$/)
   .refine((p) => normalize(p) === p && !p.split("/").some((part) => part === "." || part === ".."));
@@ -33,6 +35,12 @@ export const atlasOpenCodePins = {
   model: z.string().regex(/^(?!-)(?:[^/\s\p{C}#]+\/)+[^/\s\p{C}#]+$/u),
   variant: z.string().regex(/^(?!-)[^\s\p{C}#]+$/u),
 };
+export const t3OptionsSchema = z.unknown().transform((raw, ctx) => {
+  const options = readT3Options(raw);
+  if (options !== null) return options;
+  ctx.addIssue({ code: "custom", message: T3_OPTIONS_INVALID });
+  return z.NEVER;
+});
 const atlasAdmissionSchema = z.discriminatedUnion("adapterType", [
   z.object({ ...atlasAdmissionFields, adapterType: z.literal("claude_local") }).strict(),
   z.object({ ...atlasAdmissionFields, ...atlasOpenCodePins, adapterType: z.literal("opencode_local") }).strict(),
@@ -43,8 +51,27 @@ const atlasAdmissionSchema = z.discriminatedUnion("adapterType", [
     model: z.string().max(128).regex(/^gemini-[A-Za-z0-9._-]+$/),
     dangerouslySkipPermissions: z.boolean().optional(),
   }).strict(),
+  z.object({
+    adapterType: z.literal("t3code_local"),
+    companyId: atlasAdmissionFields.companyId,
+    agentId: atlasAdmissionFields.agentId,
+    environmentId: atlasAdmissionFields.environmentId,
+    command: executablePath,
+    baseDir: runtimeFile,
+    provider: z.string().min(1).max(128).regex(/^[A-Za-z0-9._-]+$/),
+    model: z.string().min(1).max(256).regex(/^(?!-)(?:[^/\s\p{C}#]+\/)*[^/\s\p{C}#]+$/u),
+    options: t3OptionsSchema.optional(),
+    allowedWorkspaceRoots: z.array(runtimeFile).min(1).readonly(),
+    instructionsFilePath: nixStoreFile.optional(),
+  }).strict(),
 ]);
 export type AtlasAdmission = Readonly<z.infer<typeof atlasAdmissionSchema>>;
+export type AtlasT3CodeAdmission = Extract<AtlasAdmission, { adapterType: "t3code_local" }>;
+export type AtlasSshAdmission = Exclude<AtlasAdmission, AtlasT3CodeAdmission>;
+
+export function isAtlasT3CodeAdmission(binding: AtlasAdmission): binding is AtlasT3CodeAdmission {
+  return binding.adapterType === "t3code_local";
+}
 const atlasExecutionPolicySchema = z.object({ admissions: z.array(atlasAdmissionSchema) }).strict()
   .refine(({ admissions }) => new Set(admissions.map(({ agentId }) => agentId)).size === admissions.length);
 
@@ -73,7 +100,7 @@ export const deploymentDescriptorSchema = z.object({
   bootstrap: z.object({ email: z.string().email(), name: z.string().min(1), passwordFile: runtimeFile }).strict().optional(),
 }).strict().refine((d) => d.executionProfile === "atlas-ssh"
   ? d.atlasExecutionPolicy !== undefined && d.atlasExecutionPolicy.admissions.every(
-    ({ privateKeyCredential }) => Object.hasOwn(d.credentialFiles, privateKeyCredential))
+    (binding) => isAtlasT3CodeAdmission(binding) || Object.hasOwn(d.credentialFiles, binding.privateKeyCredential))
   : d.atlasExecutionPolicy === undefined);
 export type DeploymentDescriptor = z.infer<typeof deploymentDescriptorSchema>;
 
@@ -177,7 +204,17 @@ export function deploymentEnvironment(d: DeploymentDescriptor, inherited: NodeJS
   }
   atlasDeployment = d.executionProfile === "atlas-ssh" ? Object.freeze({
     home: d.home,
-    admissions: Object.freeze(d.atlasExecutionPolicy!.admissions.map((binding) => Object.freeze({ ...binding }))),
+    admissions: Object.freeze(d.atlasExecutionPolicy!.admissions.map((binding) => isAtlasT3CodeAdmission(binding)
+      ? Object.freeze({
+        ...binding,
+        allowedWorkspaceRoots: Object.freeze(binding.allowedWorkspaceRoots.map((root) => {
+          const canonical = runtimeFile.parse(realpathSync(root));
+          if (!statSync(canonical).isDirectory()) throw new Error(`Atlas M3 workspace root is not a directory: ${root}`);
+          return canonical;
+        })),
+        ...(binding.options ? { options: Object.freeze({ ...binding.options }) } : {}),
+      })
+      : Object.freeze({ ...binding }))),
     credentialFiles: Object.freeze({ ...d.credentialFiles }),
   }) : null;
   return env;

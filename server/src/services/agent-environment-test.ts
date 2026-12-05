@@ -13,8 +13,8 @@ import { readAtlasInstructionsFile } from "@paperclipai/adapter-utils/ssh";
 import { aiRoutingHarness, ADAPTER_AUTH_MISSING_CHECK_CODE, AI_CONNECTION_CAPABILITIES, type AiConnectionBinding } from "@paperclipai/shared";
 import { requireServerAdapter } from "../adapters/index.js";
 import { forbidden, HttpError, unprocessable } from "../errors.js";
-import { atlasExecutionPolicy } from "../deployment/runtime.js";
-import { acquireAtlasExecution, atlasAdmissionForAgent, prepareAtlasScratch } from "./heartbeat/atlas-execution.js";
+import { atlasExecutionPolicy, isAtlasT3CodeAdmission } from "../deployment/runtime.js";
+import { acquireAtlasExecution, assertAtlasEnvironment, atlasAdmissionForAgent, pinnedAtlasT3Config, prepareAtlasScratch, prepareAtlasT3Target } from "./heartbeat/atlas-execution.js";
 import { isCloudManagedInstance } from "./cloud-instance.js";
 import { instanceSettingsService } from "./instance-settings.js";
 import { environmentService } from "./environments.js";
@@ -678,6 +678,16 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
         }
         if (!currentAgent || atlasAdmissionForAgent(currentAgent, binding.companyId) !== binding) {
           throw forbidden("No qualified Atlas agent execution binding");
+        }
+        if (isAtlasT3CodeAdmission(binding)) {
+          const config = pinnedAtlasT3Config(binding, currentAgent.adapterConfig);
+          const executionTarget = prepareAtlasT3Target(binding, config.cwd, lease.id);
+          config.cwd = executionTarget.workspaceRealization.authoritativeRoot;
+          assertAtlasEnvironment(binding, await environmentsSvc.getById(binding.environmentId));
+          return await requireServerAdapter(binding.adapterType).testEnvironment({
+            companyId: binding.companyId, adapterType: binding.adapterType, config,
+            executionTarget, environmentName: environment.name,
+          });
         }
         const target = await prepareAtlasScratch(binding);
         scratchDir = target.spec.atlas.scratchDir;

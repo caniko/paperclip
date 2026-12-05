@@ -1030,7 +1030,7 @@ const t3codeLocalAdapter: ServerAdapterModule = {
   sessionCodec: t3codeSessionCodec,
   sessionManagement: getAdapterSessionManagement("t3code_local") ?? undefined,
   models: t3codeModels,
-  supportsLocalAgentJwt: false,
+  supportsLocalAgentJwt: true,
   supportsInstructionsBundle: true,
   instructionsPathKey: "instructionsFilePath",
   requiresMaterializedRuntimeSkills: false,

@@ -29,7 +29,7 @@ const JWT_ALGORITHM = "HS256";
 function parseNumber(value: string | undefined, fallback: number) {
   const parsed = Number(value);
   if (!Number.isFinite(parsed) || parsed <= 0) return fallback;
-  return Math.floor(parsed);
+  return Math.max(1, Math.floor(parsed));
 }
 
 function parseBooleanEnv(value: string | undefined): boolean {
@@ -61,6 +61,13 @@ function jwtConfig() {
     instanceId: resolvePaperclipInstanceId(),
     disableLegacyFallback: parseBooleanEnv(process.env.PAPERCLIP_AGENT_JWT_DISABLE_LEGACY_FALLBACK),
   };
+}
+
+const T3_AGENT_JWT_MAX_TTL_SECONDS = 60 * 60;
+
+export function t3AgentJwtRefreshIntervalMs(): number {
+  const ttlSeconds = jwtConfig()?.ttlSeconds ?? T3_AGENT_JWT_MAX_TTL_SECONDS;
+  return Math.min(ttlSeconds, T3_AGENT_JWT_MAX_TTL_SECONDS) * 500;
 }
 
 /**
@@ -143,7 +150,8 @@ export function createLocalAgentJwt(
     ...(authorizingUserId?.trim() ? { authorizing_user_id: authorizingUserId.trim() } : {}),
     ...(keyScope.kind === "standard" ? {} : { key_scope: keyScope }),
     iat: now,
-    exp: now + config.ttlSeconds,
+    // The middleware also checks that the signed T3 Code run is still active on every request.
+    exp: now + (adapterType === "t3code_local" ? Math.min(config.ttlSeconds, T3_AGENT_JWT_MAX_TTL_SECONDS) : config.ttlSeconds),
     iss: config.issuer,
     aud: config.audience,
     instance_id: config.instanceId,

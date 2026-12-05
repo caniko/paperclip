@@ -461,6 +461,10 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
         companyId: claims.company_id,
         agentId: claims.sub,
       });
+      if (claims.adapter_type === "t3code_local" && identityRun?.status !== "queued" && identityRun?.status !== "running") {
+        next(unauthorized("T3 Code agent credentials require an active run"));
+        return;
+      }
       if (agentRunWritesRevoked(identityRun)
         && !["GET", "HEAD", "OPTIONS"].includes(req.method)) {
         const conversation = identityRun?.contextSnapshot?.conversationMode === true;

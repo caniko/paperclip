@@ -112,6 +112,16 @@ const support = await getEmbeddedPostgresTestSupport();
     }
   });
 
+  it.each(["failed", "timed_out"] as const)("rejects an M3 JWT immediately after the run is %s", async (status) => {
+    const f = await seed();
+    await db.update(agents).set({ adapterType: "t3code_local" }).where(eq(agents.id, f.agentId));
+    const token = createLocalAgentJwt(f.agentId, f.companyId, "t3code_local", f.runId)!;
+    expect((await get(f, token)).status).toBe(200);
+    await db.update(heartbeatRuns).set({ status }).where(eq(heartbeatRuns.id, f.runId));
+    expect((await get(f, token)).status).toBe(401);
+    expect((await patch(f, token)).status).toBe(401);
+  });
+
   it("uses the new responsible user on the request after steering is accepted", async () => {
     const f = await seed();
     expect((await get(f)).body).toMatchObject({ identityContextId: f.identity.id, onBehalfOfUserId: f.owner });

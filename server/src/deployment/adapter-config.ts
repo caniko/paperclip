@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { SECRET_PAYLOAD_KEY_RE } from "../redaction.js";
-import { atlasOpenCodePins } from "./runtime.js";
+import { atlasOpenCodePins, t3OptionsSchema } from "./runtime.js";
 
 const text = z.string().min(1);
 const duration = z.number().finite().nonnegative();
@@ -85,10 +85,15 @@ const schemas: Record<string, z.ZodType> = {
   // T3 Code server's provider, so the env configures only the `t3` client.
   t3code_local: z.object({
     command: text.optional(), provider: text.optional(), model: text.optional(), cwd: text.optional(),
+    options: t3OptionsSchema.optional(),
     env: env.optional(), timeoutSec: duration.optional(), graceSec: duration.optional(),
     instructionsFilePath: text.optional(), promptTemplate: z.string().optional(),
     bootstrapPromptTemplate: z.string().optional(),
-  }).strict().refine(config => (config.provider === undefined) === (config.model === undefined)),
+  }).strict().refine(config => {
+    const provider = Boolean(config.provider?.trim());
+    const model = Boolean(config.model?.trim());
+    return provider === model && (!config.options || provider);
+  }),
   hermes_gateway: z.object({
     apiBaseUrl: url, paperclipApiUrl: url.optional(),
     waitForJobs: z.boolean().optional(),

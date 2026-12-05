@@ -141,7 +141,7 @@ describePostgres("saved harness account preflight", () => {
     expect(failed!.harnessVerifiedDigest).toBeNull();
   });
 
-  async function insertAtlasEnvironment(admission: deploymentRuntime.AtlasAdmission) {
+  async function insertAtlasEnvironment(admission: deploymentRuntime.AtlasSshAdmission) {
     const { host, port, username, remoteWorkspacePath, privateKeyCredential, hostKey } = admission;
     await db.insert(environments).values({
       id: admission.environmentId, name: `Atlas worker ${admission.environmentId}`, driver: "ssh", status: "active",

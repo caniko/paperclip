@@ -314,7 +314,16 @@ for (const status of [403, 404]) test(`a genuine ${status} replaces cached task 
     await page.goto(data.route);
     await expect(page.getByTestId("task-chat-history-content")).toBeVisible({ timeout: 30_000 });
     await expectCachedTask(page, data.issue);
-    await page.route("**/api/issues/*?view=core", route => route.fulfill({ status, json: { error: status === 403 ? "forbidden" : "not_found" } }));
+    // Restored tasks can revalidate through either bootstrap endpoint before
+    // falling back to the direct task read. None should return the old task.
+    await page.route(`**/api/companies/${data.company.id}/issues/chat-bootstrap?*`, route =>
+      route.fulfill({ json: { items: [] } }));
+    const taskPaths = new Set([data.issue.id, data.issue.identifier].flatMap(ref => [
+      `/api/issues/${ref}`,
+      `/api/issues/${ref}/chat-bootstrap`,
+    ]).map(path => path.toLowerCase()));
+    await page.route(url => taskPaths.has(url.pathname.toLowerCase()), route =>
+      route.fulfill({ status, json: { error: status === 403 ? "forbidden" : "not_found" } }));
     await page.reload();
     await expect(page.getByText(status === 403 ? "You don’t have permission to do that." : "This item doesn’t exist or was moved.", { exact: true })).toBeVisible();
     await expect(page.getByTestId("issue-detail-header")).toHaveCount(0);

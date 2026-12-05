@@ -511,6 +511,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             );
     const recordedResponsibleUserDenialCode =
       normalizeResponsibleUserDenialCode(latestRun?.errorCode);
+    // Completion classifies the outcome only; the M3 stop hold lives on the environment lease.
     const runErrorCode =
       outcome === "timed_out"
         ? "timeout"

@@ -27,8 +27,10 @@ describe("t3 CLI output parsing", () => {
 
   it("classifies the CLI's error messages", () => {
     expect(isT3ServerUnavailable("No running T3 Code server uses /home/u/.t3. Start T3 Code, then retry.")).toBe(true);
-    expect(isT3ServerUnavailable("Could not reach the T3 Code server at http://127.0.0.1:3773.")).toBe(true);
+    expect(isT3ServerUnavailable("No running M3 Code server uses /home/u/.local/share/m3code-native.")).toBe(true);
+    expect(isT3ServerUnavailable("Could not reach the T3 Code server at http://127.0.0.1:3773.")).toBe(false);
     expect(isT3ProjectNotFound("No T3 Code project matches '/w'. Pass a project id or a path inside a project.")).toBe(true);
+    expect(isT3ProjectNotFound("No M3 Code project matches '/w'. Pass a project id or a path inside a project.")).toBe(true);
     expect(isT3ThreadNotFound("Thread abc was not found.")).toBe(true);
     expect(isT3ThreadNotFound("'x y' is not a thread id.")).toBe(true);
     expect(isT3ThreadNotFound("Thread abc stopped with status failed")).toBe(false);

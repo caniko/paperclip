@@ -35,7 +35,9 @@ import {
   attachPaperclipSessionMetadataToSessionParams,
 } from "./workspaces.js";
 import { recordLegacyWorkspaceRestoreFailure } from "../legacy-execution-recovery.js";
-import { atlasExecutionPolicy } from "../../deployment/runtime.js";
+import { isAtlasT3CodeAdmission } from "../../deployment/runtime.js";
+import { assertAtlasDispatch, assertAtlasEnvironment, atlasAdmissionForAgent, pinnedAtlasT3Config, resolveAtlasT3Workspace, type AtlasT3WorkspaceSelection } from "./atlas-execution.js";
+import { isDeepStrictEqual } from "node:util";
 import { configuredEnvironmentProjection } from "../../vendor/paperclip-runner/index.js";
 import { observabilitySecretValues } from "@paperclipai/adapter-utils/agent-observability";
 import { buildAgentIdentityEnv } from "@paperclipai/adapter-utils/server-utils";
@@ -60,7 +62,7 @@ import { loadExecutionAffinity } from "../adapter-session-affinity.js";
 import { bindRuntimeMcpServersToRun } from "../runtime-mcp-admission.js";
 import { resolveManagedOpenAiBilling } from "@paperclipai/adapter-utils";
 import { and, eq, isNull, sql } from "drizzle-orm";
-import { heartbeatRuns, nativeRunFinalizations, workspaceOperations } from "@paperclipai/db";
+import { agents, environmentLeases, heartbeatRuns, nativeRunFinalizations, workspaceOperations } from "@paperclipai/db";
 import { conflict } from "../../errors.js";
 import { getStartupTraceContext } from "../../instrumentation.js";
 import { logger } from "../../middleware/logger.js";
@@ -81,7 +83,9 @@ import {
 } from "../native-runtime/native-run-trace.js";
 import { PROVIDER_TRACE_MAX_BYTES } from "../provider-trace-store.js";
 import type { AdapterExecutionResult } from "../../adapters/index.js";
-import { createLocalAgentJwt } from "../../agent-auth-jwt.js";
+import { createLocalAgentJwt, t3AgentJwtRefreshIntervalMs } from "../../agent-auth-jwt.js";
+import { agentRunWritesRevoked } from "../../agent-run-cancellation.js";
+import { loadAgentRunAuthentication } from "../../middleware/agent-run-authentication.js";
 import { parseObject, asNumber } from "../../adapters/utils.js";
 import { NativeRunnerOwnershipUnverifiedError } from "../native-runtime/native-runner-ownership.js";
 import {
@@ -95,7 +99,7 @@ import {
   isRunnerGoalActionCompleted,
   settleLiveRunnerGoalBeforeInterrupt,
 } from "../runner-goals.js";
-import type { Db, agents, executionWorkspaces } from "@paperclipai/db";
+import type { Db, executionWorkspaces } from "@paperclipai/db";
 import type { AdapterExecutionContext, ServerAdapterModule } from "../../adapters/index.js";
 import type { HeartbeatRuntimeSelectionInput, HeartbeatRuntimeSelectionResult } from "./runtime-selection.js";
 import type { createHeartbeatRunState } from "./run-state.js";
@@ -144,6 +148,7 @@ export interface HeartbeatRuntimeExecutionInput {
     runOptions: Selection["recovery"];
   };
   workspace: {
+    atlasWorkspace?: AtlasT3WorkspaceSelection | null;
     workspaceOwnership?: AdapterExecutionContext["workspaceOwnership"];
     environmentLeaseId: string | null;
     persistedExecutionWorkspace: typeof executionWorkspaces.$inferSelect | null;
@@ -257,6 +262,10 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
   const { issueRef, issueContext, context, issueId, taskKey, executionContinuation } = input.task;
   const { nativeRuntimeResolution, nativeExecution, nativeRunnerInstanceId, adapter, runtimeForAdapter, getNativeFreshSessionHandoff, getFreshSessionHandoff, runOptions } = input.runtime;
   const { persistedExecutionWorkspace, executionWorkspace, executionTarget, workspaceOperationRecorder, nativeWorkspaceSync, workspaceRestoreSource, remoteExecution, workspaceOwnership, environmentLeaseId } = input.workspace;
+  const atlas = atlasAdmissionForAgent(agent, run.companyId);
+  if (atlas && nativeRuntimeResolution.kind === "native") {
+    throw new Error("Atlas dispatch requires a direct adapter");
+  }
   const remoteWorkspaceAuthority = readRemoteWorkspaceAuthority(persistedExecutionWorkspace?.metadata);
   const { runtimeConfig, resolvedConfig, resolvedInstanceSettings, configuredTaskEnvironment, secretKeys, adapterEnv, agentIdentity, observability, managedAiRuntime, runtimeEnv, useHostGitHub, githubSelection } = input.config;
   const affinityScope = adapter.executionAffinityScope?.(runtimeConfig, context);
@@ -296,6 +305,29 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
           localAgentJwtScope,
         )
       : null;
+  if (agent.adapterType === "t3code_local" && authToken) identityRedactor.addSecretValues([authToken]);
+  const authTokenRefresh = agent.adapterType === "t3code_local" && authToken ? {
+    intervalMs: t3AgentJwtRefreshIntervalMs(),
+    refresh: async () => {
+      const [[currentRun], [currentAgent]] = await Promise.all([
+        loadAgentRunAuthentication(db, { runId: run.id, companyId: agent.companyId, agentId: agent.id }),
+        db.select().from(agents).where(and(eq(agents.id, agent.id), eq(agents.companyId, agent.companyId))),
+      ]);
+      if (currentRun?.status !== "running" || agentRunWritesRevoked(currentRun) ||
+          !currentAgent || currentAgent.adapterType !== "t3code_local" ||
+          currentAgent.status === "terminated" || currentAgent.status === "pending_approval" ||
+          currentAgent.lifecycleHolds?.includes("setup")) return null;
+      try {
+        if (atlasAdmissionForAgent(currentAgent, run.companyId) !== atlas) return null;
+      } catch {
+        return null;
+      }
+      const token = createLocalAgentJwt(agent.id, agent.companyId, agent.adapterType, run.id,
+        currentRun.responsibleUserId, localAgentJwtScope);
+      if (token) identityRedactor.addSecretValues([token]);
+      return token;
+    },
+  } : undefined;
   if (
     nativeRuntimeResolution.kind === "legacy" &&
     adapter.supportsLocalAgentJwt &&
@@ -340,6 +372,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
     const inspection = await inspectManagedGitWorktreeBranch({
       worktreePath,
       expectedBranchName,
+      sanitizeGitExecution: atlas?.adapterType === "t3code_local",
     });
     return { workspaceRecord, inspection };
   };
@@ -379,6 +412,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
             const initialManagedGitWorktreeBranch =
               formatManagedGitWorktreeBranchInspection(inspection);
             if (
+              atlas?.adapterType !== "t3code_local" &&
               !inspection.valid &&
               inspection.reasonCode === "branch_mismatch" &&
               inspection.repoRoot
@@ -852,10 +886,6 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
             }
           : {}),
       };
-      const atlas = atlasExecutionPolicy();
-      if (atlas && (executionTarget?.kind !== "remote" || executionTarget.transport !== "ssh" || !executionTarget.spec.atlas)) {
-        throw new Error("Atlas dispatch requires the qualified SSH target");
-      }
       const runtimeTools = atlas ? undefined : createAdapterRuntimeToolAccess({
         agentId: agent.id,
         companyId: agent.companyId,
@@ -909,9 +939,57 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
       if (managedMcpConfig) {
         adapterContext.paperclipManagedMcp = managedMcpConfig;
       }
+      let dispatchConfig = runtimeConfig;
+      if (agent.adapterType === "t3code_local") {
+        if (Object.hasOwn(runtimeConfig, "allowedWorkspaceRoots") || Object.hasOwn(runtimeConfig, "enforcePinnedSession")) {
+          const { allowedWorkspaceRoots: _roots, enforcePinnedSession: _pinned, ...saved } = runtimeConfig;
+          dispatchConfig = saved;
+        }
+        adapterContext.paperclipApiBaseUrl = configuredPaperclipApiBaseUrl();
+        delete adapterContext.paperclipApiUrl;
+      }
+      const assertAtlasDispatchBinding = async () => {
+        if (!atlas) return;
+        const [currentAgent] = await db.select().from(agents)
+          .where(and(eq(agents.id, atlas.agentId), eq(agents.companyId, atlas.companyId)));
+        if (!currentAgent || atlasAdmissionForAgent(currentAgent, run.companyId) !== atlas) {
+          throw new Error("Atlas agent binding changed before dispatch");
+        }
+        assertAtlasEnvironment(atlas, await environmentService(db).getById(atlas.environmentId));
+        if (isAtlasT3CodeAdmission(atlas)) {
+          if (remoteExecution || executionTarget?.leaseId !== environmentLeaseId) {
+            throw new Error("Atlas M3 workspace or lease changed before dispatch");
+          }
+          const expected = input.workspace.atlasWorkspace;
+          const current = expected && await resolveAtlasT3Workspace(
+            db, atlas, issueId, executionWorkspacesSvc,
+          );
+          if (!current || !isDeepStrictEqual(current.identity, expected) || current.identity.cwd !== executionWorkspace.cwd ||
+              (current.worktree?.id ?? null) !== (persistedExecutionWorkspace?.id ?? null)) {
+            throw new Error("Atlas M3 workspace binding changed before dispatch");
+          }
+          dispatchConfig = pinnedAtlasT3Config(atlas, currentAgent.adapterConfig, executionWorkspace.cwd);
+          adapterContext.paperclipWorkspace = { ...parseObject(context.paperclipWorkspace), cwd: executionWorkspace.cwd };
+        }
+        assertAtlasDispatch(atlas, executionTarget, dispatchConfig, executionWorkspace.cwd);
+      };
+      const pinnedM3 = atlas?.adapterType === "t3code_local";
+      let stopHoldArmed = false;
+      const persistM3StopState = async (verified: boolean) => {
+        if (!environmentLeaseId) throw new Error("Atlas M3 stop verification requires an active lease");
+        const [updated] = await db.update(environmentLeases).set({
+          metadata: sql`${environmentLeases.metadata} || ${JSON.stringify({
+            stopVerificationRequired: true, stopVerified: verified,
+          })}::jsonb`,
+        }).where(and(eq(environmentLeases.id, environmentLeaseId), eq(environmentLeases.heartbeatRunId, run.id),
+          eq(environmentLeases.status, "active"), sql`${environmentLeases.metadata}->'atlasM3' = 'true'::jsonb`))
+          .returning({ id: environmentLeases.id });
+        if (!updated) throw new Error("Atlas M3 lease changed during stop verification");
+      };
       const guardedDispatch =
         await dispatchWithTiming(
-          (markDispatchStarted) => {
+          async (markDispatchStarted) => {
+            if (atlas) await assertAtlasDispatchBinding();
             input.effects.onLegacyAdapterEntered();
             return withAdapterExecutionPhase(executionPhaseContext, "adapter_execution", () => adapter.execute({
               getFreshSessionHandoff,
@@ -921,7 +999,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               agent,
               runtime: runtimeForAdapter,
               executionAffinity,
-              config: runtimeConfig,
+              config: dispatchConfig,
               context: adapterContext,
               executionContinuation: executionContinuation ?? null,
               runtimeCommandSpec:
@@ -939,7 +1017,11 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               runtimeMcp,
               runtimeTools,
               onLog,
-              onMeta: onAdapterMeta,
+              onMeta: pinnedM3 ? async (meta) => {
+                await onAdapterMeta?.(meta);
+                await persistM3StopState(false);
+                stopHoldArmed = true;
+              } : onAdapterMeta,
               onEvent: onAdapterEvent,
               onUsage: usageRecorder ? async receipt => { await usageRecorder.capture(receipt); } : undefined,
               onExecutionPhase: executionControl.phases.enter,
@@ -961,6 +1043,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
                   leaseId: environmentLeaseId, progress });
               },
               onProviderStopped: async () => {
+                if (stopHoldArmed) await persistM3StopState(true);
                 await settleAdapterExecution(db, { companyId: run.companyId, runId: run.id, leaseId: environmentLeaseId });
                 await collectStoppedInstructions?.();
               },
@@ -1008,11 +1091,28 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
                 });
               },
               authToken: authToken ?? undefined,
+              authTokenRefresh,
             }));
           },
         );
       if (!guardedDispatch.dispatched) return { dispatched: false };
       adapterResult = await guardedDispatch.resultPromise;
+      if (stopHoldArmed && adapterResult.executionRecovery?.kind === "bootstrap"
+          && adapterResult.executionRecovery.providerWorkStarted === false) {
+        // The adapter explicitly proved no provider work was launched.
+        await persistM3StopState(true);
+      }
+      if (stopHoldArmed && atlas && isAtlasT3CodeAdmission(atlas) &&
+          (adapterResult.errorCode === "t3code_stop_unverified" || adapterResult.errorCode === "t3code_needs_input")) {
+        const { threadId, runId: daemonRunId } = adapterResult.resultJson ?? {};
+        await db.update(environmentLeases).set({
+          metadata: sql`${environmentLeases.metadata} || ${JSON.stringify({ atlasM3StopReceipt: {
+            threadId: readNonEmptyString(threadId), runId: readNonEmptyString(daemonRunId),
+            command: atlas.command, baseDir: atlas.baseDir,
+          } })}::jsonb`,
+        }).where(and(eq(environmentLeases.id, environmentLeaseId!), eq(environmentLeases.heartbeatRunId, run.id),
+          eq(environmentLeases.status, "active"), sql`${environmentLeases.metadata}->'stopVerified' = 'false'::jsonb`));
+      }
     }
     adapterResult = identityRedactor.redact(adapterResult);
     if (run.runtimeMode === "legacy" && hasWorkspaceRestoreFailure(adapterResult.resultJson)
