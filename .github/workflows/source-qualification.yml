@@ -16,7 +16,7 @@ jobs:
   harness_identity:
     name: Exact head / trusted harness identity
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
         with:
@@ -26,6 +26,24 @@ jobs:
         with:
           node-version: 24
           package-manager-cache: false
+      - name: Pull pinned candidate sandbox images
+        # Keep registry downloads out of the fixture execution deadlines.
+        run: |
+          set -euo pipefail
+          images=$(node --input-type=module <<'JS'
+          import { composerCandidateDockerArgs } from "./scripts/composer-candidate-sandbox.mjs";
+          for (const phase of ["install", "build"]) {
+            const args = composerCandidateDockerArgs({
+              candidate: process.env.RUNNER_TEMP, phase, command: ["true"],
+              uid: process.getuid(), gid: process.getgid(),
+            });
+            console.log(args.at(-2)); // Image immediately precedes the one-argument command.
+          }
+          JS
+          )
+          while IFS= read -r image; do
+            timeout --kill-after=10s 240s docker pull --platform linux/amd64 "$image"
+          done <<< "$images"
       - name: Prove trusted Stop source and receipt binding
         # The hostile lifecycle fixture exercises the same namespace boundary.
         # Package setup happens only on the disposable hosted runner.
