@@ -76,6 +76,8 @@ import { transientRetryWithinTaskCap } from "../recovery/task-automatic-attempts
 import { withRecoveryContext } from "../recovery/status-only-context.js";
 import {
   MAX_TURN_CONTINUATION_RETRY_REASON,
+  readAtlasM3WorkspaceBusyWait,
+  type AtlasM3WorkspaceBusyWait,
   WORKSPACE_BUSY_RETRY_REASON,
   AI_CONNECTION_BUSY_RETRY_REASON,
   AI_CONNECTION_POOL_WAIT_RETRY_REASON,
@@ -268,13 +270,15 @@ export class WorkspaceBusyDeferral extends Error {
   code = WORKSPACE_BUSY_ERROR_CODE;
   holder: SharedWorkspaceHolder | null;
   capacityEnvironmentId: string | null;
+  atlasWait: AtlasM3WorkspaceBusyWait | null;
   projectWorkspaceId: string | null;
   executionWorkspaceId: string | null;
   deferralAttempt: number;
   wasIssueAssignee: boolean;
 
-  constructor(input: ({ holder: SharedWorkspaceHolder; capacityEnvironmentId?: null } |
-    { holder: null; capacityEnvironmentId: string }) & {
+  constructor(input: ({ holder: SharedWorkspaceHolder; capacityEnvironmentId?: null; atlasWait?: never } |
+    { holder: null; capacityEnvironmentId: string; atlasWait?: never } |
+    { holder: null; capacityEnvironmentId?: never; atlasWait: AtlasM3WorkspaceBusyWait }) & {
     projectWorkspaceId?: string | null;
     executionWorkspaceId?: string | null;
     deferralAttempt: number;
@@ -285,11 +289,12 @@ export class WorkspaceBusyDeferral extends Error {
       ? `Shared ${input.executionWorkspaceId ? "execution" : "project"} workspace is busy: run ${input.holder.runId} (issue ${
         input.holder.issueIdentifier ?? input.holder.issueId
       }) ${input.holderEnded ? "ended, but its workspace save has not settled" : "is still running"}`
-      : `Environment ${input.capacityEnvironmentId} has no free run slot`,
+      : input.atlasWait ? "Atlas M3 checkout is busy" : `Environment ${input.capacityEnvironmentId} has no free run slot`,
     );
     this.name = "WorkspaceBusyDeferral";
     this.holder = input.holder;
     this.capacityEnvironmentId = input.capacityEnvironmentId ?? null;
+    this.atlasWait = input.atlasWait ?? null;
     this.projectWorkspaceId = input.projectWorkspaceId ?? null;
     this.executionWorkspaceId = input.executionWorkspaceId ?? null;
     this.deferralAttempt = input.deferralAttempt;
@@ -1806,7 +1811,8 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     runContext: Record<string, unknown>,
     deferral: WorkspaceBusyDeferral,
     now: Date,
-  ): Promise<WorkspaceBusyWait | null> {
+  ): Promise<WorkspaceBusyWait | AtlasM3WorkspaceBusyWait | null> {
+    if (deferral.atlasWait) return deferral.atlasWait;
     const key = workspaceBusyWaitKey(deferral);
     const issueId = readNonEmptyString(runContext.issueId);
     if (!key || !issueId || !deferral.holder) return null;
@@ -1848,6 +1854,15 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
   ) {
     const now = new Date();
     const runContext = parseObject(run.contextSnapshot);
+    // Recorded on the run and inherited by the retry to distinguish a
+    // non-assignee wake from a reassignment that happened during dispatch.
+    const cancelledContext: Record<string, unknown> = {
+      ...runContext,
+      workspaceBusyDeferredWhileAssignee: deferral.wasIssueAssignee,
+    };
+    if (readAtlasM3WorkspaceBusyWait(run.scheduledRetryReason, runContext)) {
+      delete cancelledContext[WORKSPACE_BUSY_WAIT_KEY];
+    }
     const cancelWrite = await setRunStatusIfRunning(run.id, "cancelled", {
       error: deferral.message,
       errorCode: WORKSPACE_BUSY_ERROR_CODE,
@@ -1863,7 +1878,9 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
           initiator: { type: "system" },
           reason: deferral.capacityEnvironmentId
             ? "Waiting for a free environment run slot"
-            : `Waiting for the shared ${deferral.executionWorkspaceId ? "execution" : "project"} workspace`,
+            : deferral.atlasWait
+              ? "Waiting for the Atlas M3 checkout"
+              : `Waiting for the shared ${deferral.executionWorkspaceId ? "execution" : "project"} workspace`,
           recordedAt: now.toISOString(),
         },
         workspaceBusy: {
@@ -1875,13 +1892,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
           deferralAttempt: deferral.deferralAttempt,
         },
       },
-      // Recorded on the run (and inherited by the scheduled retry's context)
-      // so the retry promotion gate can tell a non-assignee wake — where an
-      // assignee mismatch is the expected state — from a reassignment race.
-      contextSnapshot: {
-        ...runContext,
-        workspaceBusyDeferredWhileAssignee: deferral.wasIssueAssignee,
-      },
+      contextSnapshot: cancelledContext,
     });
     if (!cancelWrite.updated) {
       logger.info(

@@ -60,7 +60,7 @@ import { readRecoverableRunLog } from "./native-runtime/native-run-log-recovery.
 import { observabilitySecretValues } from "@paperclipai/adapter-utils/agent-observability";
 import { prepareHeartbeatSession, resolveHeartbeatAdapterSession } from "./heartbeat/session-preparation.js";
 import { prepareHeartbeatTaskContext } from "./heartbeat/task-context.js";
-import { acquireAtlasExecution, atlasAdmissionForAgent } from "./heartbeat/atlas-execution.js";
+import { acquireAtlasExecution, atlasAdmissionForAgent, atlasM3WorkspaceWaitBinding } from "./heartbeat/atlas-execution.js";
 import { selectHeartbeatEnvironment, selectHeartbeatOverflowEnvironmentId, resolveSshAuthenticationBeforeRouting } from "./heartbeat/environment-selection.js";
 import { reconcileMuseNativeTerminalRun } from "./native-runtime/muse-terminal-reconciliation.js";
 import { prepareHeartbeatWorkspace, RetryWorkspaceRefused } from "./heartbeat/workspace-preparation.js";
@@ -130,6 +130,7 @@ import {
   failedRunRetryBudgetSpent,
   isWorkspaceBusyDeferral,
   environmentCapacityDeferral,
+  WorkspaceBusyDeferral,
   createHeartbeatRetries,
 } from "./heartbeat/retries.js";
 export {
@@ -564,7 +565,7 @@ import {
 import { createRunSecretRedactionRegistry } from "./run-secret-redaction.js";
 
 
-import { EnvironmentCapacityExhaustedError, environmentService } from "./environments.js";
+import { AtlasM3CheckoutBusyError, EnvironmentCapacityExhaustedError, environmentService } from "./environments.js";
 
 import {
   environmentRuntimeService,
@@ -2961,17 +2962,30 @@ export function heartbeatService(
         return { ...selection, sourceWorkspaceConfig };
       };
       let workspaceSelection = await selectWorkspace();
-      const deferEnvironmentCapacity = (error: unknown): never => {
+      const deferWorkspaceContention = async (error: unknown): Promise<never> => {
+        const wasIssueAssignee = issueContext?.assigneeAgentId === agent.id;
+        if (error instanceof AtlasM3CheckoutBusyError && atlasBinding?.adapterType === "t3code_local" && workspaceSelection.atlasWorkspace) {
+          throw new WorkspaceBusyDeferral({
+            holder: null,
+            atlasWait: {
+              incumbentClaim: error.incumbentClaim,
+              workspaceBinding: await atlasM3WorkspaceWaitBinding(atlasBinding, issueId, workspaceSelection.atlasWorkspace, issueRef, agent, error.freshWorktree),
+            },
+            deferralAttempt: run.scheduledRetryReason === WORKSPACE_BUSY_RETRY_REASON ? (run.scheduledRetryAttempt ?? 0) : 0,
+            wasIssueAssignee,
+          });
+        }
         if (!(error instanceof EnvironmentCapacityExhaustedError)) throw error;
         throw environmentCapacityDeferral({
-          run, environmentId: error.environmentId, wasIssueAssignee: issueContext?.assigneeAgentId === agent.id,
+          run, environmentId: error.environmentId, wasIssueAssignee,
         });
       };
       const atlasLease = atlasBinding ? await acquireAtlasExecution({
         environments: environmentsSvc, binding: atlasBinding, runId: run.id, issueId,
         workspace: workspaceSelection.atlasWorkspace,
+        worktreeContext: { issue: issueRef, agent },
         assertOwned: controllerLease.assertOwned,
-      }).catch(deferEnvironmentCapacity) : null;
+      }).catch(deferWorkspaceContention) : null;
       if (atlasBinding) {
         const currentAgent = await getAgent(agent.id);
         if (!currentAgent || atlasAdmissionForAgent(currentAgent, run.companyId) !== atlasBinding) throw new Error("Atlas agent binding changed after lease acquisition");
@@ -3065,7 +3079,7 @@ export function heartbeatService(
           resolveReusedGitWorkspaceAnchor,
           appendRunEvent,
         },
-      }).catch(deferEnvironmentCapacity));
+      }).catch(deferWorkspaceContention));
       let preparedWorkspace;
       try {
         preparedWorkspace = await prepareWorkspace();

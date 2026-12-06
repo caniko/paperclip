@@ -1,3 +1,4 @@
+import { generateKeyPairSync, verify } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -17,6 +18,13 @@ const dir = process.env.T3_FAKE_DIR;
 const args = process.argv.slice(2);
 const stdin = args.includes("-") ? fs.readFileSync(0, "utf8") : null;
 fs.appendFileSync(path.join(dir, "calls.jsonl"), JSON.stringify({ args, stdin }) + "\\n");
+const admissionIndex = args.indexOf("--admission");
+if (admissionIndex !== -1) {
+  const file = args[admissionIndex + 1];
+  fs.appendFileSync(path.join(dir, "admissions.jsonl"), JSON.stringify({
+    file, token: fs.readFileSync(file, "utf8"), mode: fs.statSync(file).mode & 0o777,
+  }) + "\\n");
+}
 if (process.env.T3_FAKE_CHECK_AUTH && stdin) {
   const tokenPath = stdin.match(/^PAPERCLIP_API_KEY_FILE=(.+)$/m)?.[1];
   if (!tokenPath) process.exit(71);
@@ -49,11 +57,15 @@ if (step.waitForSpawn) {
 
 type Step = { stdout?: string; stderr?: string; exit?: number; sleep?: number; waitForSpawn?: boolean };
 const readSession = { stdout: `${JSON.stringify({ sessionId: "sess-1", token: "tok-secret" })}\n` };
+const admissionKeys = generateKeyPairSync("ed25519", {
+  privateKeyEncoding: { type: "pkcs8", format: "pem" },
+  publicKeyEncoding: { type: "spki", format: "pem" },
+});
 
 const tempRoots: string[] = [];
 const servers: Array<{ ws: WebSocketServer; http: ReturnType<typeof createServer> }> = [];
 
-async function setup(plan: Record<string, Step[]>) {
+async function setup(plan: Record<string, Step[]> | ((home: string) => Record<string, Step[]>)) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-t3code-local-"));
   tempRoots.push(root);
   const fakeDir = path.join(root, "fake");
@@ -62,9 +74,11 @@ async function setup(plan: Record<string, Step[]>) {
   await fs.mkdir(fakeDir);
   await fs.mkdir(workspace);
   await fs.mkdir(home, { recursive: true });
+  const admissionPrivateKeyFile = path.join(home, "admission.pem");
+  await fs.writeFile(admissionPrivateKeyFile, admissionKeys.privateKey, { mode: 0o600 });
   const command = path.join(fakeDir, "t3");
   await fs.writeFile(command, FAKE_T3, { mode: 0o755 });
-  const { "auth session revoke": revokes = [{}], ...steps } = plan;
+  const { "auth session revoke": revokes = [{}], ...steps } = typeof plan === "function" ? plan(home) : plan;
   await fs.writeFile(path.join(fakeDir, "plan.json"), JSON.stringify({
     "auth session issue": [readSession, readSession, readSession, readSession],
     ...steps,
@@ -120,7 +134,7 @@ async function setup(plan: Record<string, Step[]>) {
       .split("\n")
       .filter(Boolean)
       .map((line) => JSON.parse(line) as { args: string[]; stdin: string | null });
-  return { command, fakeDir, workspace, home, calls, projections, frames, authorizations, lookup, lookupAuth, project };
+  return { command, fakeDir, workspace, home, calls, projections, frames, authorizations, lookup, lookupAuth, project, admissionPrivateKeyFile };
 }
 
 function makeContext(
@@ -133,7 +147,7 @@ function makeContext(
     agent: { id: "agent-1", companyId: "company-1", name: "T3 Agent", adapterType: "t3code_local", adapterConfig: {} },
     runtime: { sessionId: null, sessionParams: null, sessionDisplayId: null, taskKey: null },
     config: {
-      command: env.command, cwd: env.workspace,
+      command: env.command, cwd: env.workspace, admissionPrivateKeyFile: env.admissionPrivateKeyFile,
       env: { T3_FAKE_DIR: env.fakeDir, T3CODE_HOME: env.home, M3CODE_BASE_DIR: "", M3CODE_HOME: "" },
       ...config,
     },
@@ -145,6 +159,57 @@ function makeContext(
 
 const result = (fields: Record<string, unknown>) =>
   `T3 log line\n${JSON.stringify({ threadId: "thr-1", runId: "r-1", reply: null, error: null, ...fields })}\n`;
+
+const admittedSelection = { provider: "omp", model: "openai-codex/gpt-6.2-sol", options: { thinking: "medium" } };
+const tupleRejection = "Paperclip requires its admitted primary tuple and pinned project checkout.";
+const daemonRejection = "The M3 daemon rejected the Paperclip launch admission.";
+const missingAdmissionSupport = "The running M3 daemon does not enforce Paperclip launch admission.";
+const missingThread = { exit: 1, stderr: "Thread thr-1 was not found." };
+const unavailableThread = { exit: 1, stderr: "Thread thr-1 is no longer available. Thread ids belong to one environment: for a thread on a linked one, find it with `t3_environment_links` and pass its `environmentId` to a tool that takes one.\n" };
+const httpFailure = { exit: 1, stderr: "M3 Code MCP endpoint responded with HTTP 500." };
+
+async function assertAdmission(
+  env: Awaited<ReturnType<typeof setup>>,
+  { action, requestId, startedAt, options = [{ id: "thinking", value: "medium" }], launchCount = 1 }: {
+    action: "start" | "send";
+    requestId?: string;
+    startedAt: number;
+    options?: Array<{ id: string; value: string | boolean }>;
+    launchCount?: number;
+  },
+) {
+  const launches = (await env.calls()).filter(({ args }) => args.includes("--admission"));
+  expect(launches).toHaveLength(launchCount);
+  const launch = launches.find(({ args }) => args[1] === action)!;
+  expect(launch.args.slice(0, 3)).toEqual(["thread", action, action === "send" ? "thr-1" : env.project.id]);
+  expect(launch.args).not.toContain("--tag");
+  const { file, token, mode } = (await fs.readFile(path.join(env.fakeDir, "admissions.jsonl"), "utf8"))
+    .trimEnd().split("\n").map(line => JSON.parse(line))
+    .find(entry => entry.file === launch.args[launch.args.indexOf("--admission") + 1]);
+  expect(launch.args[launch.args.indexOf("--admission") + 1]).toBe(file);
+  expect(mode).toBe(0o600);
+  await expect(fs.stat(path.dirname(file))).rejects.toMatchObject({ code: "ENOENT" });
+  expect(token).toMatch(/^[A-Za-z0-9_-]{1,4096}\.[A-Za-z0-9_-]{86}$/);
+  const [payload, signature] = token.split(".");
+  expect(verify(null, Buffer.from(`m3-paperclip-launch-v1.${payload}`), admissionKeys.publicKey,
+    Buffer.from(signature, "base64url"))).toBe(true);
+  const claim = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
+  expect(claim).toEqual({
+    action,
+    ...(action === "send" ? { threadId: "thr-1" } : {}),
+    projectId: env.project.id,
+    projectUpdatedAt: env.project.updatedAt,
+    workspaceRoot: env.project.workspaceRoot,
+    primary: { providerInstanceId: admittedSelection.provider, model: admittedSelection.model, options },
+    requestId: requestId ?? expect.stringMatching(/^[A-Za-z0-9_-]{1,128}$/),
+    expiresAt: expect.any(Number),
+  });
+  const now = Math.floor(Date.now() / 1000);
+  expect(claim.expiresAt).toBeGreaterThan(now);
+  expect(Number.isInteger(claim.expiresAt)).toBe(true);
+  expect(claim.expiresAt).toBeGreaterThanOrEqual(startedAt + 180);
+  expect(claim.expiresAt).toBeLessThanOrEqual(now + 180);
+}
 
 afterEach(async () => {
   vi.unstubAllEnvs();
@@ -205,7 +270,8 @@ describe("t3code_local execute", () => {
         "thread start": [{ stdout: result({ status: "completed" }) }],
       }));
     }
-    const selection = { provider: "codex", model: "model", options: { fast: false } };
+    const selection = admittedSelection;
+    const startedAt = Math.floor(Date.now() / 1000);
     const res = await execute(makeContext(env, {
       config: { ...selection, cwd, enforcePinnedSession: true, allowedWorkspaceRoots: [cwd] },
       runtime: { sessionId: "old", sessionParams: { threadId: "old", cwd, ...selection }, sessionDisplayId: null, taskKey: null },
@@ -213,13 +279,268 @@ describe("t3code_local execute", () => {
     const calls = await env.calls();
     expect(calls.filter(({ args }) => args[0] !== "auth").map(({ args }) => args)).toEqual([
       ["project", "add", cwd],
-      ["thread", "start", env.project.id, "-", "--provider", "codex", "--model", "model", "--option", "fast=false",
-        "--tag", "paperclip", "--title", "Paperclip: T3 Agent (run-1)", "--wait", "--json"],
+      ["thread", "start", env.project.id, "-", "--provider", "omp", "--model", "openai-codex/gpt-6.2-sol",
+        "--option", "thinking=medium", "--title", "Paperclip: T3 Agent (run-1)", "--wait", "--json", "--admission", expect.any(String)],
     ]);
     expect(env.lookupAuth).toEqual(Array(3).fill("Bearer tok-secret"));
     expect(calls.find(({ args }) => args[2] === "issue")?.args).not.toContain("orchestration:operate");
     expect(res.errorMessage).toBeNull();
     expect(res.sessionId).toBe("thr-1");
+    expect(sessionCodec.deserialize(sessionCodec.serialize(res.sessionParams ?? null))).toMatchObject({
+      threadId: "thr-1", projectId: env.project.id, projectUpdatedAt: env.project.updatedAt,
+    });
+    await assertAdmission(env, { action: "start", requestId: "run-1", startedAt });
+  });
+
+  it("signs a pinned continuation, cleans up after a failed send and stops via the ordinary RPC helpers", async () => {
+    const env = await setup({ "thread send": [{ stdout: result({ status: "running" }), exit: 1 }] });
+    const cwd = env.project.workspaceRoot;
+    const selection = admittedSelection;
+    const startedAt = Math.floor(Date.now() / 1000);
+    const res = await execute(makeContext(env, {
+      runId: "wake / invalid",
+      config: { ...selection, cwd, enforcePinnedSession: true, allowedWorkspaceRoots: [cwd] },
+      runtime: { sessionId: "thr-1", sessionParams: sessionCodec.deserialize({
+        ...selection, threadId: "thr-1", cwd, projectId: env.project.id, projectUpdatedAt: env.project.updatedAt,
+      }), sessionDisplayId: null, taskKey: null },
+    }));
+    expect(res).toMatchObject({ exitCode: 1, sessionId: "thr-1" });
+    expect(env.frames.map(({ tag }) => tag)).toEqual([
+      "orchestration.dispatchCommand", "orchestration.getThreadProjection", "orchestration.getThreadProjection",
+    ]);
+    expect(env.frames[0].payload).toMatchObject({ type: "thread.stop", threadId: "thr-1" });
+    const [preflight, launch] = (await env.calls()).filter(({ args }) => args[0] === "thread");
+    expect(preflight.args).toEqual(["thread", "show", "thr-1", "--messages", "0", "--json"]);
+    expect(launch.args.slice(0, 6)).toEqual(["thread", "send", "thr-1", "-", "--wait", "--json"]);
+    await assertAdmission(env, { action: "send", startedAt });
+  });
+
+  it.each([
+    ["replaces a deleted thread after read-only preflight", unavailableThread, null, { stdout: result({ threadId: "thr-new", status: "completed" }) }, {
+      sessionId: "thr-new", errorCode: null, clearSession: false,
+    }],
+    ["clears the stale session if preflight replacement is rejected", unavailableThread, null, { exit: 1, stderr: daemonRejection }, {
+      errorCode: "t3code_config_invalid", clearSession: true, executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+    }],
+    ["retains the hold if preflight replacement is ambiguous", unavailableThread, null, httpFailure, {
+      errorCode: "t3code_stop_unverified", clearSession: true,
+    }],
+    ["does not replace a thread when preflight names a different ID", {
+      ...unavailableThread, stderr: unavailableThread.stderr.replace("thr-1", "thr-other"),
+    }, httpFailure, null, { errorCode: "t3code_stop_unverified", clearSession: false }],
+    ["does not replace a thread when preflight produced stdout", {
+      ...unavailableThread, stdout: "{}",
+    }, httpFailure, null, { errorCode: "t3code_stop_unverified", clearSession: false }],
+    ["does not replace a thread when preflight produced whitespace-only stdout", {
+      ...unavailableThread, stdout: " \n",
+    }, httpFailure, null, { errorCode: "t3code_stop_unverified", clearSession: false }],
+    ["does not replace a thread when preflight includes extra stderr text", {
+      ...unavailableThread, stderr: `${unavailableThread.stderr}unexpected trailing line\n`,
+    }, httpFailure, null, { errorCode: "t3code_stop_unverified", clearSession: false }],
+    ["does not replace a thread when preflight exited successfully", {
+      ...unavailableThread, exit: 0,
+    }, httpFailure, null, { errorCode: "t3code_stop_unverified", clearSession: false }],
+    ["retains the hold when send --wait exits with missing-thread and empty stdout", { stdout: "{}" }, missingThread, null, {
+      errorCode: "t3code_stop_unverified", clearSession: false,
+    }],
+    ["does not treat a send exit as read-only preflight even with the unavailable diagnostic", { stdout: "{}" }, unavailableThread, null, {
+      errorCode: "t3code_stop_unverified", clearSession: false,
+    }],
+    ["retains the hold when a missing-thread send exit includes a launch identity", { stdout: "{}" }, {
+      ...missingThread, stdout: JSON.stringify({ threadId: "thr-1", runId: "r-1" }),
+    }, null, { errorCode: "t3code_stop_unverified", clearSession: false }],
+    ["retains the hold when the send outcome is unknown", { stdout: "{}" }, httpFailure, null, {
+      errorCode: "t3code_stop_unverified", clearSession: false,
+    }],
+  ] as const)("pinned continuation %s", async (_label, preflight, send, replacement, expected) => {
+    const env = await setup({
+      "thread show": [preflight],
+      ...(send ? { "thread send": [send] } : {}),
+      ...(replacement ? { "thread start": [replacement] } : {}),
+    });
+    const cwd = env.project.workspaceRoot;
+    env.projections[0] = {
+      thread: { id: "thr-new", projectId: env.project.id, worktreePath: null },
+      runs: [{ id: "r-1", status: "completed" }], providerTurns: [], subagents: [], providerThreads: [], turnItems: [],
+    };
+    const startedAt = Math.floor(Date.now() / 1000);
+    const onMeta = vi.fn(async () => {});
+    const onProviderStopped = vi.fn(async () => {});
+    const res = await execute(makeContext(env, {
+      config: { ...admittedSelection, cwd, enforcePinnedSession: true, allowedWorkspaceRoots: [cwd] },
+      runtime: { sessionId: "thr-1", sessionParams: {
+        ...admittedSelection, threadId: "thr-1", cwd, projectId: env.project.id, projectUpdatedAt: env.project.updatedAt,
+      }, sessionDisplayId: null, taskKey: null },
+      onMeta,
+      onProviderStopped,
+    }));
+    expect(res).toMatchObject(expected);
+    if (expected.errorCode === "t3code_stop_unverified") expect(res.executionRecovery).toBeUndefined();
+    const expectedAction = replacement ? "start" : "send";
+    expect((await env.calls()).filter(({ args }) => args[0] === "thread").map(({ args }) => args[1]))
+      .toEqual(["show", expectedAction]);
+    await assertAdmission(env, { action: expectedAction, startedAt, launchCount: 1 });
+    expect(onMeta).toHaveBeenCalledTimes(1);
+    if (res.sessionId === "thr-new") {
+      expect(res.sessionParams).toMatchObject({ threadId: "thr-new", projectId: env.project.id, projectUpdatedAt: env.project.updatedAt });
+      expect(onProviderStopped).toHaveBeenCalledOnce();
+    } else {
+      expect(env.frames).toEqual([]);
+      expect(onProviderStopped).not.toHaveBeenCalled();
+    }
+  });
+
+  it.each(["mkdtemp", "writeFile"] as const)("fails before arming the hold when admission staging fails at %s", async (operation) => {
+    const env = await setup({});
+    const cwd = env.project.workspaceRoot;
+    const stagedDir = path.join(env.home, "admission-staging");
+    const onMeta = vi.fn(async () => {});
+    await fs.mkdir(stagedDir);
+    const dir = vi.spyOn(fs, "mkdtemp");
+    if (operation === "mkdtemp") dir.mockRejectedValueOnce(new Error("no temporary directory"));
+    else dir.mockResolvedValueOnce(stagedDir);
+    const write = vi.spyOn(fs, "writeFile");
+    if (operation === "writeFile") write.mockRejectedValueOnce(new Error("no space left"));
+    try {
+      expect(await execute(makeContext(env, {
+        config: { ...admittedSelection, cwd, enforcePinnedSession: true, allowedWorkspaceRoots: [cwd] },
+        onMeta,
+      }))).toMatchObject({
+        errorCode: "t3code_config_invalid",
+        errorMessage: "Pinned M3 could not stage the signed admission file.",
+        executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+      });
+      expect(onMeta).not.toHaveBeenCalled();
+      expect((await env.calls()).some(({ args }) => args[0] === "thread")).toBe(false);
+      if (operation === "writeFile") await expect(fs.stat(stagedDir)).rejects.toMatchObject({ code: "ENOENT" });
+    } finally {
+      dir.mockRestore();
+      write.mockRestore();
+    }
+  });
+
+  it("preserves boolean CLI options in the signed claim and releases the hold on definitive rejection", async () => {
+    // Phase 1A's wire schema supports booleans, but its primary allowlist does
+    // not admit this extra option. Exercise the wire type on the rejection path.
+    const env = await setup({ "thread start": [{ exit: 1, stderr: tupleRejection }] });
+    const cwd = env.project.workspaceRoot;
+    const startedAt = Math.floor(Date.now() / 1000);
+    const onMeta = vi.fn(async () => {});
+    const onProviderStopped = vi.fn(async () => {});
+    expect(await execute(makeContext(env, {
+      config: { ...admittedSelection, options: { thinking: "medium", fast: false }, cwd,
+        enforcePinnedSession: true, allowedWorkspaceRoots: [cwd] },
+      onMeta,
+      onProviderStopped,
+    }))).toMatchObject({
+      exitCode: 1,
+      errorCode: "t3code_config_invalid",
+      errorMessage: tupleRejection,
+      executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+    });
+    expect(onMeta).toHaveBeenCalledOnce();
+    expect(onProviderStopped).not.toHaveBeenCalled();
+    expect(env.frames).toEqual([]);
+    expect((await env.calls()).find(({ args }) => args[0] === "thread")?.args).toContain("fast=false");
+    await assertAdmission(env, {
+      action: "start", requestId: "run-1", startedAt,
+      options: [{ id: "fast", value: false }, { id: "thinking", value: "medium" }],
+    });
+  });
+
+  it.each([daemonRejection, missingAdmissionSupport])("returns bootstrap proof for %s", async (stderr) => {
+    const env = await setup({ "thread start": [{ exit: 1, stderr }] });
+    const cwd = env.project.workspaceRoot;
+    const onMeta = vi.fn(async () => {});
+    const onProviderStopped = vi.fn(async () => {});
+    expect(await execute(makeContext(env, {
+      config: { ...admittedSelection, cwd, enforcePinnedSession: true, allowedWorkspaceRoots: [cwd] },
+      onMeta,
+      onProviderStopped,
+    }))).toMatchObject({
+      exitCode: 1, errorCode: "t3code_config_invalid", errorMessage: stderr,
+      executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+    });
+    expect(onMeta).toHaveBeenCalledOnce();
+    expect(onProviderStopped).not.toHaveBeenCalled();
+    expect(env.frames).toEqual([]);
+  });
+
+  it.each(["configured path", "resolved path", "different path", "with stdout", "multiline"] as const)(
+    "requires an exact pinned no-daemon rejection (%s)", async (kind) => {
+      let stderr = "";
+      const env = await setup(home => {
+        const baseDir = kind === "configured path" ? `${home}/.` : kind === "different path" ? `${home}-other` : home;
+        stderr = `No running M3 Code server uses ${baseDir}. Start M3 Code, then retry.`;
+        return { "thread start": [{
+          exit: 1,
+          stderr: `${stderr}\n${kind === "multiline" ? "Connection lost.\n" : ""}`,
+          stdout: kind === "with stdout" ? stderr : undefined,
+        }] };
+      });
+      const cwd = env.project.workspaceRoot;
+      const baseDir = `${env.home}/.`;
+      const onMeta = vi.fn(async () => {});
+      const onProviderStopped = vi.fn(async () => {});
+      const res = await execute(makeContext(env, {
+        config: { ...admittedSelection, cwd, enforcePinnedSession: true, allowedWorkspaceRoots: [cwd],
+          env: { T3_FAKE_DIR: env.fakeDir, M3CODE_BASE_DIR: baseDir, T3CODE_HOME: baseDir } },
+        onMeta,
+        onProviderStopped,
+      }));
+      if (kind === "configured path" || kind === "resolved path") {
+        expect(res).toMatchObject({ errorCode: "t3code_config_invalid", errorMessage: stderr,
+          executionRecovery: { kind: "bootstrap", providerWorkStarted: false } });
+      } else {
+        expect(res.errorCode).toBe("t3code_stop_unverified");
+        expect(res.executionRecovery).toBeUndefined();
+      }
+      expect(onMeta).toHaveBeenCalledOnce();
+      expect(onProviderStopped).not.toHaveBeenCalled();
+      expect(env.frames).toEqual([]);
+    },
+  );
+
+  it.each([
+    ["unexpected exit", { exit: 1, stderr: "Lost the connection while waiting for the run." }],
+    ["HTTP error", httpFailure],
+    ["replay conflict", { exit: 1, stderr: "A Paperclip launch retry must match the admitted thread." }],
+    ["partial identity", { exit: 1, stderr: daemonRejection, stdout: JSON.stringify({ threadId: "thr-1", runId: "r-1" }) }],
+    ["timeout", { exit: 1, stderr: missingAdmissionSupport, sleep: 10 }],
+  ] as const)("keeps the pinned stop hold on an ambiguous %s", async (kind, step) => {
+    const env = await setup({ "thread start": [step] });
+    const cwd = env.project.workspaceRoot;
+    const onMeta = vi.fn(async () => {});
+    const onProviderStopped = vi.fn(async () => {});
+    const res = await execute(makeContext(env, {
+      config: { ...admittedSelection, cwd, enforcePinnedSession: true, allowedWorkspaceRoots: [cwd],
+        timeoutSec: kind === "timeout" ? 1 : 0 },
+      onMeta,
+      onProviderStopped,
+    }));
+    expect(res).toMatchObject({ errorCode: "t3code_stop_unverified", timedOut: kind === "timeout" });
+    expect(res.executionRecovery).toBeUndefined();
+    expect(onMeta).toHaveBeenCalledOnce();
+    expect(onProviderStopped).not.toHaveBeenCalled();
+    expect(env.frames).toEqual([]);
+  });
+
+  it.each(["unset", "missing", "public", "invalid"])("fails closed before any CLI call with a %s signing key", async (kind) => {
+    const env = await setup({});
+    const cwd = env.project.workspaceRoot;
+    const keyFile = env.admissionPrivateKeyFile;
+    if (kind === "public") await fs.chmod(keyFile, 0o644);
+    if (kind === "invalid") await fs.writeFile(keyFile, "not a private key");
+    if (kind === "missing") await fs.unlink(keyFile);
+    expect(await execute(makeContext(env, {
+      config: { cwd, provider: "codex", model: "model", enforcePinnedSession: true, allowedWorkspaceRoots: [cwd],
+        admissionPrivateKeyFile: kind === "unset" ? undefined : keyFile },
+    }))).toMatchObject({
+      errorCode: "t3code_config_invalid",
+      errorMessage: expect.stringContaining("admission private key file"),
+      executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+    });
+    expect(await env.calls()).toEqual([]);
   });
 
   it("spawns before waiting on final project auth revocation, then awaits its cleanup", async () => {

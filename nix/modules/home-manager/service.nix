@@ -95,7 +95,11 @@
       inherit (cfg.operator) email name;
       passwordFile = cfg.operator.passwordFile;
     };
-  } // lib.optionalAttrs (cfg.atlasExecutionPolicy != null) {inherit (cfg) atlasExecutionPolicy;});
+  } // lib.optionalAttrs (cfg.atlasExecutionPolicy != null) {
+    atlasExecutionPolicy = cfg.atlasExecutionPolicy // lib.optionalAttrs (cfg.m3AdmissionPrivateKeyFile != null) {
+      inherit (cfg) m3AdmissionPrivateKeyFile;
+    };
+  });
 in {
   options.services.paperclip = {
     enable = lib.mkEnableOption "an authenticated, persistent Paperclip user service with embedded PostgreSQL";
@@ -149,6 +153,11 @@ in {
       default = null;
       example = {admissions = [];};
       description = "Controller-owned Atlas admission policy for qualified SSH workers and pinned local t3code_local agents. Use credential references, never credential contents. Empty admissions permit Board access but no agent runs.";
+    };
+    m3AdmissionPrivateKeyFile = lib.mkOption {
+      type = lib.types.nullOr runtimePath;
+      default = null;
+      description = "Protected runtime file holding the Ed25519 PKCS#8 private key for signing pinned M3 launches. The matching public key is configured on the M3 server.";
     };
     manifest = lib.mkOption {
       inherit (json) type;
@@ -276,8 +285,12 @@ in {
         message = "Paperclip persistent state must be outside the Nix store.";
       }
       {
-        assertion = lib.all (file: !lib.hasPrefix "/nix/store/" file) ([cfg.authSecretFile cfg.encryptionKeyFile cfg.databasePasswordFile cfg.operator.passwordFile] ++ lib.attrValues cfg.credentialFiles ++ lib.attrValues cfg.operatorKeys ++ lib.optional (cfg.oidc != null) cfg.oidc.secretFile);
+        assertion = lib.all (file: !lib.hasPrefix "/nix/store/" file) ([cfg.authSecretFile cfg.encryptionKeyFile cfg.databasePasswordFile cfg.operator.passwordFile] ++ lib.attrValues cfg.credentialFiles ++ lib.attrValues cfg.operatorKeys ++ lib.optional (cfg.oidc != null) cfg.oidc.secretFile ++ lib.optional (cfg.m3AdmissionPrivateKeyFile != null) cfg.m3AdmissionPrivateKeyFile);
         message = "Paperclip credentials must be runtime files outside the Nix store.";
+      }
+      {
+        assertion = cfg.m3AdmissionPrivateKeyFile == null || (cfg.executionProfile == "atlas-ssh" && cfg.atlasExecutionPolicy != null);
+        message = "Paperclip's M3 admission private key requires an Atlas execution policy.";
       }
       {
         assertion = lib.all (key: builtins.match "[a-z][a-z0-9_-]{0,53}" key != null && !(cfg.credentialFiles ? "operator-${key}")) (lib.attrNames cfg.operatorKeys);

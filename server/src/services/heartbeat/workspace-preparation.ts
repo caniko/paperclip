@@ -118,7 +118,7 @@ export class RetryWorkspaceRefused extends Error {}
 /** Prepares the workspace and environment; dispatch and terminal lease release stay with the caller. */
 import { buildEnvironmentLeaseContext } from "../environment-runtime.js";
 import { isAtlasT3CodeAdmission } from "../../deployment/runtime.js";
-import { environmentService } from "../environments.js";
+import { AtlasM3CheckoutBusyError, environmentService } from "../environments.js";
 import { atlasAdmissionForAgent, assertAtlasEnvironment, assertAtlasLinkedWorktree, assertAtlasWorktreePaths, atlasM3CheckoutKey, prepareAtlasScratch, prepareAtlasT3Target, resolveAtlasT3Workspace, type acquireAtlasExecution, type AtlasT3WorkspaceSelection } from "./atlas-execution.js";
 import { isDeepStrictEqual } from "node:util";
 
@@ -229,6 +229,7 @@ export async function prepareHeartbeatWorkspace(db: Db, input: HeartbeatWorkspac
     let atlasWorkspace = identity ?? null;
     let persistedAtlasWorkspace = worktree ?? null;
     let claimedCheckoutKey: string | undefined;
+    let freshWorktreePath: string | undefined;
     const realized = local && reload && workspace && identity?.strategy === "git_worktree" && !worktree
       ? await realizeExecutionWorkspace({
         base: {
@@ -244,7 +245,20 @@ export async function prepareHeartbeatWorkspace(db: Db, input: HeartbeatWorkspac
           if (source !== identity.gitOwnerRoot) throw new Error("Atlas M3 source repository changed before worktree realization");
           const targetPath = await assertAtlasWorktreePaths(binding, source, target);
           const checkoutKey = await atlasM3CheckoutKey(targetPath, true);
-          await environmentService(db).claimAtlasM3Worktree(acquired.lease, checkoutKey);
+          // The first target is the configured destination even when Git
+          // subsequently tries to reuse a worktree registered elsewhere.
+          freshWorktreePath ??= targetPath;
+          try {
+            await environmentService(db).claimAtlasM3Worktree(acquired.lease, checkoutKey);
+          } catch (error) {
+            if (error instanceof AtlasM3CheckoutBusyError) {
+              throw new AtlasM3CheckoutBusyError(error.incumbentClaim, {
+                configuredDestination: freshWorktreePath,
+                registeredDestination: targetPath !== freshWorktreePath ? targetPath : undefined,
+              });
+            }
+            throw error;
+          }
           claimedCheckoutKey = checkoutKey;
         },
         beforeWorktreeReuse: async (source, target) => {

@@ -15,11 +15,14 @@ function normalize(raw: unknown): Record<string, unknown> | null {
   const model = readNonEmptyString(record.model);
   const options = readT3Options(record.options);
   if (options === null || (options && (!provider || !model))) return null;
+  const { projectId, projectUpdatedAt } = record;
   return {
     threadId,
     ...(cwd ? { cwd } : {}),
     ...(provider && model ? { provider, model } : {}),
     ...(options ? { options } : {}),
+    ...(typeof projectId === "string" && projectId && typeof projectUpdatedAt === "string" && projectUpdatedAt
+      ? { projectId, projectUpdatedAt } : {}),
   };
 }
 
@@ -33,4 +36,4 @@ export { execute } from "./execute.js";
 export { testEnvironment } from "./test.js";
 export { parseT3RunResult } from "./parse.js";
 export { canonicalT3Workspace } from "./workspace.js";
-export { confirmPinnedThreadIdle } from "./native-rpc.js";
+export { inspectPinnedThread } from "./native-rpc.js";

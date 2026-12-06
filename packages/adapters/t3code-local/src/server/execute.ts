@@ -1,4 +1,5 @@
-import { randomUUID } from "node:crypto";
+import { createHash, createPrivateKey, randomUUID, sign, type KeyObject } from "node:crypto";
+import { constants } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -48,6 +49,29 @@ import {
 
 const HELPER_TIMEOUT_SEC = 30;
 const STOP_POLL_MS = 1000;
+const ADMISSION_DOMAIN = "m3-paperclip-launch-v1";
+const ADMISSION_LIFETIME_SEC = 180;
+
+async function readAdmissionKey(file: string): Promise<KeyObject> {
+  const resolved = await fs.realpath(file);
+  if (resolved === "/nix/store" || resolved.startsWith("/nix/store/")) throw new Error();
+  const handle = await fs.open(resolved, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const stat = await handle.stat();
+    if (!stat.isFile() || (stat.mode & 0o077) !== 0 || stat.size > 4096) throw new Error();
+    const key = createPrivateKey(await handle.readFile());
+    if (key.asymmetricKeyType !== "ed25519") throw new Error();
+    return key;
+  } finally {
+    await handle.close();
+  }
+}
+
+function admissionRequestId(runId: string): string {
+  return /^[A-Za-z0-9_-]{1,128}$/.test(runId)
+    ? runId
+    : createHash("sha256").update(runId).digest("hex");
+}
 
 interface Attempt {
   proc: RunProcessResult;
@@ -71,10 +95,52 @@ function exitedCleanly(proc: RunProcessResult): boolean {
   return !proc.timedOut && proc.signal === null && proc.exitCode !== null;
 }
 
+const T3_THREAD_READ_LINKS_HINT =
+  " Thread ids belong to one environment: for a thread on a linked one, find it with `t3_environment_links` and pass its `environmentId` to a tool that takes one.";
+
+function pinnedThreadShowUnavailable(preflight: RunProcessResult, threadId: string): boolean {
+  if (!exitedCleanly(preflight) || preflight.exitCode === 0 || preflight.stdout.length !== 0) return false;
+  const diagnostic = preflight.stderr.replace(/\r?\n$/, "");
+  const unavailable = `Thread ${threadId} is no longer available.`;
+  return diagnostic === unavailable || diagnostic === `${unavailable}${T3_THREAD_READ_LINKS_HINT}`;
+}
+
 function failedBeforeLaunch(proc: RunProcessResult): boolean {
   return exitedCleanly(proc) && (
     isT3ServerUnavailable(proc.stderr) || isT3ProjectNotFound(proc.stderr) || isT3ThreadNotFound(proc.stderr)
   );
+}
+
+function pinnedAdmissionRejection(
+  proc: RunProcessResult, provider: string, model: string, { env, cwd }: { env: Record<string, string>; cwd: string },
+): string | null {
+  if (!exitedCleanly(proc) || proc.exitCode === 0) return null;
+  const stdout = proc.stdout.trim();
+  const diagnostic = proc.stderr.trim() || stdout;
+  // Phase 1A emits these before the launch/send is accepted. Any other stdout
+  // may include a launch identity, even if it is not a full --wait result.
+  if (stdout && stdout !== diagnostic) return null;
+  const baseDir = env.M3CODE_BASE_DIR || env.T3CODE_HOME;
+  if (proc.stdout.length === 0 && baseDir && !/[\r\n]/.test(diagnostic) && (
+    diagnostic === `No running M3 Code server uses ${baseDir}. Start M3 Code, then retry.` ||
+    diagnostic === `No running M3 Code server uses ${path.resolve(cwd, baseDir.trim())}. Start M3 Code, then retry.`
+  )) return diagnostic;
+  switch (diagnostic) {
+    case "Could not read the Paperclip admission file.":
+    case "Paperclip admission must be used outside a provider's scoped MCP session.":
+    case "Paperclip requires its admitted primary tuple and pinned project checkout.":
+    case "The Paperclip project or checkout no longer matches the admission.":
+    case "Sending to a Paperclip thread requires its signed continuation admission.":
+    case "The M3 daemon rejected the Paperclip launch admission.":
+    case "The running M3 daemon does not enforce Paperclip launch admission.":
+      return diagnostic;
+    default:
+      return !diagnostic.includes("\n") && (
+        diagnostic.startsWith(`Model ${model} is not advertised by provider ${provider}. `) ||
+        diagnostic.startsWith(`Model ${model} needs provider ${provider} at `) ||
+        diagnostic.startsWith(`Model ${model} on provider ${provider} rejected options: `)
+      ) ? diagnostic : null;
+  }
 }
 
 function cancellationAcknowledged() {
@@ -210,6 +276,20 @@ async function executeTurn(ctx: AdapterExecutionContext, runContext: string): Pr
     createIfMissing: !pinned && executionTarget?.workspaceRealization?.mode !== "in_place",
   });
 
+  let admissionKey: KeyObject | undefined;
+  if (pinned) {
+    const keyFile = asString(config.admissionPrivateKeyFile, "");
+    if (!path.isAbsolute(keyFile)) {
+      return configError("Pinned M3 requires a configured admission private key file.");
+    }
+    try {
+      admissionKey = await readAdmissionKey(keyFile);
+    } catch {
+      return configError("Pinned M3 could not read a protected Ed25519 admission private key file.");
+    }
+    if (signal?.aborted) return stoppedBeforeTurn();
+  }
+
   const env = Object.fromEntries(
     Object.entries(parseObject(config.env)).filter(
       (entry): entry is [string, string] => typeof entry[1] === "string" && !isForbiddenConfigEnvKey(entry[0]),
@@ -232,6 +312,7 @@ async function executeTurn(ctx: AdapterExecutionContext, runContext: string): Pr
   const selectionMatches = asString(sessionParams.provider, "") === provider && asString(sessionParams.model, "") === model;
   const optionsMatch = JSON.stringify(readT3Options(sessionParams.options)) === JSON.stringify(options);
   const canResume = !pinned && storedThreadId.length > 0 && cwdMatches && selectionMatches && optionsMatch;
+  const optionIds = options ? Object.keys(options).sort() : [];
   if (storedThreadId && !cwdMatches) {
     await onLog(
       "stdout",
@@ -325,35 +406,64 @@ async function executeTurn(ctx: AdapterExecutionContext, runContext: string): Pr
       : [
         "thread", "start", projectRef, "-",
         ...(provider ? ["--provider", provider, "--model", model] : []),
-        ...(options ? Object.keys(options).sort().flatMap((key) => ["--option", `${key}=${options[key]}`]) : []),
-        ...(pinned ? ["--tag", "paperclip"] : []),
+        ...optionIds.flatMap((id) => ["--option", `${id}=${options![id]}`]),
         "--title", title, "--wait", "--json",
       ];
-    await onMeta?.({
-      adapterType: "t3code_local",
-      command: resolvedCommand,
-      cwd,
-      commandArgs: args,
-      commandNotes: [
-        threadId
-          ? `Queued the message on T3 Code thread ${threadId}.`
-          : pinned ? "Started a new M3 Code thread in the verified project." : "Started a new T3 Code thread in the project containing the cwd.",
-        "The message is passed on stdin.",
-      ],
-      env: buildInvocationEnvForLogs(env, { resolvedCommand }),
-      prompt,
-      promptMetrics: { promptChars: prompt.length, instructionsChars: instructionsPrefix.length },
-      context,
-    });
-    if (signal?.aborted) return null;
     let revoke: (() => Promise<void>) | undefined;
+    let admissionDir: string | undefined;
     try {
+      let launchArgs = args;
+      if (project && admissionKey) {
+        const claim = {
+          ...(threadId ? { action: "send", threadId } : { action: "start" }),
+          projectId: project.id,
+          projectUpdatedAt: project.updatedAt,
+          workspaceRoot: cwd,
+          primary: {
+            providerInstanceId: provider,
+            model,
+            options: optionIds.map((id) => ({ id, value: options![id] })),
+          },
+          requestId: admissionRequestId(runId),
+          expiresAt: Math.floor(Date.now() / 1000) + ADMISSION_LIFETIME_SEC,
+        };
+        const payload = Buffer.from(JSON.stringify(claim)).toString("base64url");
+        const signature = sign(null, Buffer.from(`${ADMISSION_DOMAIN}.${payload}`), admissionKey).toString("base64url");
+        try {
+          admissionDir = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-m3-admission-"));
+          const admissionFile = path.join(admissionDir, "launch");
+          await fs.writeFile(admissionFile, `${payload}.${signature}`, { mode: 0o600, flag: "wx" });
+          launchArgs = [...args, "--admission", admissionFile];
+        } catch {
+          bootstrapError = "Pinned M3 could not stage the signed admission file.";
+          return null;
+        }
+      }
+      if (signal?.aborted) return null;
+      // The controller arms the stop hold in onMeta, after staging succeeds.
+      await onMeta?.({
+        adapterType: "t3code_local",
+        command: resolvedCommand,
+        cwd,
+        commandArgs: args,
+        commandNotes: [
+          threadId
+            ? `Queued the message on T3 Code thread ${threadId}.`
+            : pinned ? "Started a new M3 Code thread in the verified project." : "Started a new T3 Code thread in the project containing the cwd.",
+          "The message is passed on stdin.",
+        ],
+        env: buildInvocationEnvForLogs(env, { resolvedCommand }),
+        prompt,
+        promptMetrics: { promptChars: prompt.length, instructionsChars: instructionsPrefix.length },
+        context,
+      });
+      if (signal?.aborted) return null;
       if (project) {
         if (canonicalT3Workspace(cwd, allowedRoots) !== cwd) {
           bootstrapError = "Pinned M3 workspace changed before thread start";
           return null;
         }
-        // a330e6230a has no launch-time project revision precondition.
+        // Recheck the checkout after arming the stop hold. M3 also verifies the signed revision at launch.
         const snapshot = await resolvePinnedProject(nativeSession, allowedRoots);
         revoke = snapshot?.revoke;
         if (signal?.aborted) return null;
@@ -368,13 +478,18 @@ async function executeTurn(ctx: AdapterExecutionContext, runContext: string): Pr
         }
       }
       const markStopped = providerStop.beginInvocation();
-      const proc = await runT3(args, { stdin: prompt, onSpawn: revoke ? async (meta) => {
+      const proc = await runT3(launchArgs, { stdin: prompt, onSpawn: revoke ? async (meta) => {
         void revoke?.();
         await onSpawn?.(meta);
       } : undefined });
-      return { proc, result: parseT3RunResult(proc.stdout), threadId, markStopped };
+      const result = parseT3RunResult(proc.stdout);
+      return { proc, result: pinned && threadId && result?.threadId !== threadId ? null : result, threadId, markStopped };
     } finally {
-      await revoke?.();
+      try {
+        await revoke?.();
+      } finally {
+        if (admissionDir) await fs.rm(admissionDir, { recursive: true, force: true });
+      }
     }
   };
 
@@ -464,8 +579,37 @@ async function executeTurn(ctx: AdapterExecutionContext, runContext: string): Pr
     projectRef = project.id;
   }
 
-  let attempt = canResume ? await runTurn(storedThreadId) : await startThread();
+  // Only resume a session previously verified by a pinned launch, not one from
+  // an unpinned adapter or a different checkout/project revision.
+  const canResumePinned = project && storedThreadId && storedCwd === cwd && selectionMatches && optionsMatch
+    && sessionParams.projectId === project.id && sessionParams.projectUpdatedAt === project.updatedAt;
   let staleThreadReplaced = false;
+  let attempt: Attempt | null;
+  if (canResumePinned) {
+    const preflightKey = `${runId}:thread-show`;
+    const stopPreflight = () => {
+      const running = runningProcesses.get(preflightKey);
+      if (running) signalRunningProcess(running, "SIGTERM");
+    };
+    signal?.addEventListener("abort", stopPreflight, { once: true });
+    const preflight = await runT3(["thread", "show", storedThreadId, "--messages", "0", "--json"], {
+      helper: "thread-show",
+      timeoutSec: HELPER_TIMEOUT_SEC,
+    }).finally(() => signal?.removeEventListener("abort", stopPreflight));
+    if (signal?.aborted) return stoppedBeforeTurn();
+    if (pinnedThreadShowUnavailable(preflight, storedThreadId)) {
+      await onLog(
+        "stdout",
+        `[paperclip] T3 Code thread "${storedThreadId}" is unavailable; starting a new thread.\n`,
+      );
+      staleThreadReplaced = true;
+      attempt = await startThread();
+    } else {
+      attempt = await runTurn(storedThreadId);
+    }
+  } else {
+    attempt = canResume ? await runTurn(storedThreadId) : await startThread();
+  }
   if (
     attempt && canResume && !attempt.result && exitedCleanly(attempt.proc) && isT3ThreadNotFound(attempt.proc.stderr)
     && !signal?.aborted
@@ -478,7 +622,14 @@ async function executeTurn(ctx: AdapterExecutionContext, runContext: string): Pr
     attempt = (await startThread()) ?? attempt;
   }
   if (!attempt) {
-    return bootstrapError ? configError(bootstrapError) : stoppedBeforeTurn();
+    const result = bootstrapError ? configError(bootstrapError) : stoppedBeforeTurn();
+    return staleThreadReplaced ? { ...result, clearSession: true } : result;
+  }
+  if (pinned && !attempt.result) {
+    const rejection = pinnedAdmissionRejection(attempt.proc, provider, model, nativeSession);
+    if (rejection) return {
+      ...configError(rejection), exitCode: attempt.proc.exitCode, ...(staleThreadReplaced ? { clearSession: true } : {}),
+    };
   }
 
   let threadId = attempt.result?.threadId ?? attempt.threadId;
@@ -550,7 +701,12 @@ async function executeTurn(ctx: AdapterExecutionContext, runContext: string): Pr
     provider: provider || null,
     model: model || null,
     sessionId: threadId,
-    sessionParams: threadId ? { threadId, cwd, ...(provider ? { provider, model } : {}), ...(options ? { options } : {}) } : null,
+    sessionParams: threadId ? {
+      threadId, cwd,
+      ...(provider ? { provider, model } : {}),
+      ...(options ? { options } : {}),
+      ...(project && !launchUnverified && !stopError ? { projectId: project.id, projectUpdatedAt: project.updatedAt } : {}),
+    } : null,
     sessionDisplayId: threadId,
     clearSession: staleThreadReplaced && !threadId,
     summary: result?.reply ?? null,

@@ -29,6 +29,7 @@ export {
   isNonAssigneeWorkspaceBusyRetry,
   WORKSPACE_BUSY_HOLDER_STALE_AFTER_MS,
   WORKSPACE_BUSY_WAIT_KEY,
+  readAtlasM3WorkspaceBusyWait,
   readWorkspaceBusyWait,
   workspaceBusyWaitKey,
   extractWakeCommentIds,
@@ -58,7 +59,7 @@ export type {
 } from "./application/types.js";
 export { RunDispatchApplicationError } from "./application/types.js";
 
-export type { WorkspaceBusyWait } from "./domain/wake-context.js";
+export type { AtlasM3WorkspaceBusyWait, WorkspaceBusyWait } from "./domain/wake-context.js";
 export { wakeWorkspaceBusyWaitersInTx } from "./adapters/workspace-busy-wait.js";
 
 export type RunDispatchDeps = {

@@ -6,8 +6,10 @@ import { ENVIRONMENT_CLEANUP_RETRY_MS, pendingCleanupDeadlineSql } from "./envir
 // Missing proof on a legacy Atlas M3 run is unverified, not permission to release.
 export function atlasM3LeaseCanRelease() {
   return sql`(${environmentLeases.metadata}->'atlasM3' is distinct from 'true'::jsonb
-    or ${environmentLeases.metadata}->'stopVerificationRequired' = 'false'::jsonb
-    or ${environmentLeases.metadata}->'stopVerified' = 'true'::jsonb) is true`;
+    or (jsonb_typeof(${environmentLeases.metadata}->'stopVerificationRequired') = 'boolean'
+      and jsonb_typeof(${environmentLeases.metadata}->'stopVerified') = 'boolean'
+      and (${environmentLeases.metadata}->'stopVerificationRequired' = 'false'::jsonb
+        or ${environmentLeases.metadata}->'stopVerified' = 'true'::jsonb))) is true`;
 }
 
 export function pendingRunLeaseReleaseCondition(destroy: boolean) {

@@ -839,6 +839,10 @@ function resolveConfiguredPath(value: string, baseDir: string): string {
   return path.resolve(baseDir, value);
 }
 
+export function resolveGitWorktreeParent(repoRoot: string, configuredParent: string | null): string {
+  return configuredParent ? resolveConfiguredPath(configuredParent, repoRoot) : path.join(repoRoot, ".paperclip", "worktrees");
+}
+
 function trimToLastBytes(value: string, limit: number) {
   const byteLength = Buffer.byteLength(value, "utf8");
   if (byteLength <= limit) return value;
@@ -2795,7 +2799,7 @@ function parseGitWorktreeListPorcelain(raw: string): GitWorktreeListEntry[] {
   const entries: GitWorktreeListEntry[] = [];
   let current: Partial<GitWorktreeListEntry> = {};
 
-  for (const line of raw.split(/\r?\n/)) {
+  for (const line of raw.split("\0")) {
     if (line.startsWith("worktree ")) {
       current = { worktree: line.slice("worktree ".length) };
       continue;
@@ -2841,8 +2845,13 @@ export async function resolveGitOwnerRepoRoot(cwd: string, sanitizeGitExecution 
   return checkoutRoot;
 }
 
-async function findRegisteredGitWorktreeByBranch(repoRoot: string, branchName: string): Promise<string | null> {
-  const raw = await runGit(["worktree", "list", "--porcelain"], repoRoot).catch(() => null);
+export async function findRegisteredGitWorktreeByBranch(
+  repoRoot: string, branchName: string, sanitizeGitExecution = false,
+): Promise<string | null> {
+  if (sanitizeGitExecution && !sanitizedGitExecution.getStore()) {
+    return sanitizedGitExecution.run(true, () => findRegisteredGitWorktreeByBranch(repoRoot, branchName));
+  }
+  const raw = await runGit(["worktree", "list", "--porcelain", "-z"], repoRoot).catch(() => null);
   if (!raw) return null;
 
   const expectedBranchRef = `refs/heads/${branchName}`;
@@ -2855,7 +2864,7 @@ async function findRegisteredGitWorktreeByBranch(repoRoot: string, branchName: s
 }
 
 async function findRegisteredGitWorktreeByPath(repoRoot: string, worktreePath: string): Promise<GitWorktreeListEntry | null> {
-  const raw = await runGit(["worktree", "list", "--porcelain"], repoRoot).catch(() => null);
+  const raw = await runGit(["worktree", "list", "--porcelain", "-z"], repoRoot).catch(() => null);
   if (!raw) return null;
 
   const expectedPath = await resolvePathForWorktreeComparison(worktreePath);
@@ -3607,10 +3616,7 @@ export async function realizeExecutionWorkspace(input: {
     });
     branchName = sanitizeBranchName(renderedBranch);
   }
-  const configuredParentDir = asString(rawStrategy.worktreeParentDir, "");
-  const worktreeParentDir = configuredParentDir
-    ? resolveConfiguredPath(configuredParentDir, repoRoot)
-    : path.join(repoRoot, ".paperclip", "worktrees");
+  const worktreeParentDir = resolveGitWorktreeParent(repoRoot, asString(rawStrategy.worktreeParentDir, ""));
   const worktreePath = path.join(worktreeParentDir, branchName);
   if (path.relative(worktreeParentDir, worktreePath).startsWith("..")) {
     throw new WorkspaceRuntimeValidationFailure(
