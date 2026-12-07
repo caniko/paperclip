@@ -91,19 +91,15 @@ function rewriteSecretRefSchema(
   resourceRoot: Record<string, unknown>,
   resourceUri: string,
   pointer: string,
+  resolveUri: (base: string, relative: string) => string,
 ): unknown {
   if (!isSchemaObject(node)) return node;
 
   const hasId = isSchemaResourceId(node.$id);
   const activeRoot = hasId ? node : resourceRoot;
-  let activeUri = resourceUri;
-  if (hasId) {
-    try {
-      activeUri = new URL((node.$id as string).trim(), resourceUri).href.split("#")[0]!;
-    } catch {
-      activeUri = (node.$id as string).trim().split("#")[0]!;
-    }
-  }
+  const activeUri = hasId
+    ? resolveUri(resourceUri, (node.$id as string).trim()).split("#")[0]!
+    : resourceUri;
   const activePointer = hasId ? "#" : pointer;
   const childPointer = (segment: string) =>
     activePointer === "#" ? `#/${encodePointerSegment(segment)}` : `${activePointer}/${encodePointerSegment(segment)}`;
@@ -119,6 +115,7 @@ function rewriteSecretRefSchema(
           activeRoot,
           activeUri,
           `${mapPrefix}/${encodePointerSegment(entryKey)}`,
+          resolveUri,
         );
       }
       rewritten[key] = mapCopy;
@@ -132,6 +129,7 @@ function rewriteSecretRefSchema(
               activeRoot,
               activeUri,
               `${mapPrefix}/${encodePointerSegment(entryKey)}`,
+              resolveUri,
             )
           : entryValue;
       }
@@ -139,15 +137,15 @@ function rewriteSecretRefSchema(
     } else if (SCHEMA_ARRAY_KEYS.has(key) && Array.isArray(value)) {
       const arrayPrefix = childPointer(key);
       rewritten[key] = value.map((item, index) =>
-        rewriteSecretRefSchema(item, activeRoot, activeUri, `${arrayPrefix}/${index}`),
+        rewriteSecretRefSchema(item, activeRoot, activeUri, `${arrayPrefix}/${index}`, resolveUri),
       );
     } else if (key === "items" && Array.isArray(value)) {
       const arrayPrefix = childPointer(key);
       rewritten[key] = value.map((item, index) =>
-        rewriteSecretRefSchema(item, activeRoot, activeUri, `${arrayPrefix}/${index}`),
+        rewriteSecretRefSchema(item, activeRoot, activeUri, `${arrayPrefix}/${index}`, resolveUri),
       );
     } else if (SCHEMA_VALUE_KEYS.has(key) && isSchemaObject(value)) {
-      rewritten[key] = rewriteSecretRefSchema(value, activeRoot, activeUri, childPointer(key));
+      rewritten[key] = rewriteSecretRefSchema(value, activeRoot, activeUri, childPointer(key), resolveUri);
     } else {
       rewritten[key] = value;
     }
@@ -183,10 +181,11 @@ export function validateInstanceConfig(
   schema: JsonSchema,
 ): ConfigValidationResult {
   const originalAjv = createConfiguredAjv();
-  const rootUri = isSchemaResourceId(schema.$id)
-    ? schema.$id.trim()
-    : "https://paperclip.invalid/instance-config-root.json";
-  originalAjv.addSchema(schema, rootUri);
+  const resolveUri = (base: string, relative: string): string => originalAjv.opts.uriResolver.resolve(base, relative);
+  const rootId = isSchemaResourceId(schema.$id) ? schema.$id.trim().split("#")[0]! : null;
+  const rootUri = rootId ?? "https://paperclip.invalid/instance-config-root.json";
+  if (rootId !== null) originalAjv.addSchema(schema);
+  else originalAjv.addSchema(schema, rootUri);
 
   const ajv = createConfiguredAjv();
   ajv.addKeyword({
@@ -218,7 +217,9 @@ export function validateInstanceConfig(
       return validateSecretRef;
     },
   });
-  const validate = ajv.compile(rewriteSecretRefSchema(schema, schema, rootUri, "#") as JsonSchema);
+  const validate = ajv.compile(
+    rewriteSecretRefSchema(schema, schema, rootId !== null ? "" : rootUri, "#", resolveUri) as JsonSchema,
+  );
   const valid = validate(configJson);
 
   if (valid) {

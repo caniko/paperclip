@@ -256,5 +256,38 @@ describe("declarative plugin config references and dynamic properties", () => {
       selector: { kind: "plain", tags: ["b"] },
       value: "ordinary-text",
     }, schema, undefined)).not.toThrow();
+    // Signed zeros are equal under JSON Schema (Ajv).
+    const zeroSchema = {
+      type: "object",
+      oneOf: [
+        { type: "object", properties: { zero: { const: { n: 0 } }, value: reference }, required: ["zero", "value"], additionalProperties: false },
+        { type: "object", properties: { zero: { const: { n: 1 } }, value: { type: "string" } }, required: ["zero", "value"], additionalProperties: false },
+      ],
+    };
+    expect(() => validateDeclaredPluginConfig({ zero: { n: -0 }, value: "literal-secret" }, zeroSchema, undefined))
+      .toThrow("must not contain credentials");
+  });
+
+  it("enforces Draft-07 schema dependencies when triggered while keeping unrelated updates allowed", () => {
+    const schema = {
+      type: "object",
+      properties: { useAuth: { type: "boolean" }, label },
+      dependencies: {
+        useAuth: {
+          properties: {
+            depSecret: reference,
+            nested: { type: "object", properties: { depSecret: reference, note: label } },
+          },
+        },
+      },
+    };
+    expect(() => validateDeclaredPluginConfig({ useAuth: true, depSecret: "literal" }, schema, undefined))
+      .toThrow("must not contain credentials");
+    expect(() => validateDeclaredPluginConfig({ depSecret: "literal" }, schema, { useAuth: true }))
+      .toThrow("must not contain credentials");
+    expect(() => validateDeclaredPluginConfig({ nested: { note: "clean" } }, schema, { useAuth: true, nested: { depSecret: secretId } }))
+      .toThrow("cannot replace a value containing a runtime secret binding");
+    expect(() => validateDeclaredPluginConfig({ label: "updated" }, schema, { useAuth: true, depSecret: { type: "secret_ref", secretId } }))
+      .not.toThrow();
   });
 });

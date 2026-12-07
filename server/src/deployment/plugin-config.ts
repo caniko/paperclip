@@ -1,4 +1,3 @@
-import { isDeepStrictEqual } from "node:util";
 import { looksLikeCredentialToken, type JsonSchema } from "@paperclipai/shared";
 import { SECRET_PAYLOAD_KEY_RE } from "../redaction.js";
 import { isSchemaObject, isSchemaResourceId, parseSecretRefBindingObject, resolveLocalSchemaRef } from "../services/json-schema-secret-refs.js";
@@ -34,6 +33,21 @@ function containsRuntimeSecretBinding(value: unknown): boolean {
   return Object.values(value).some(containsRuntimeSecretBinding);
 }
 
+/** JSON Schema equality (matches Ajv: -0 equals +0, structural arrays/objects). */
+function jsonSchemaEqual(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (typeof a !== typeof b || a === null || b === null || typeof a !== "object") return false;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    return Array.isArray(a) && Array.isArray(b) && a.length === b.length
+      && a.every((item, index) => jsonSchemaEqual(item, b[index]));
+  }
+  const left = a as Record<string, unknown>;
+  const right = b as Record<string, unknown>;
+  const keys = Object.keys(left);
+  if (keys.length !== Object.keys(right).length) return false;
+  return keys.every((key) => Object.hasOwn(right, key) && jsonSchemaEqual(left[key], right[key]));
+}
+
 function branchExcludedByDiscriminant(
   root: JsonSchema, schema: unknown, value: unknown, seen = new Set<JsonSchema>(),
 ): boolean {
@@ -53,8 +67,8 @@ function branchExcludedByDiscriminant(
     if (isSchemaObject(schema.properties)) {
       for (const [key, propSchema] of Object.entries(schema.properties)) {
         if (!Object.hasOwn(value, key) || !isSchemaObject(propSchema)) continue;
-        if (Object.hasOwn(propSchema, "const") && !isDeepStrictEqual(propSchema.const, value[key])) return true;
-        if (Array.isArray(propSchema.enum) && !propSchema.enum.some((candidate) => isDeepStrictEqual(candidate, value[key]))) return true;
+        if (Object.hasOwn(propSchema, "const") && !jsonSchemaEqual(propSchema.const, value[key])) return true;
+        if (Array.isArray(propSchema.enum) && !propSchema.enum.some((candidate) => jsonSchemaEqual(candidate, value[key]))) return true;
       }
     }
     return false;
@@ -65,7 +79,7 @@ function branchExcludedByDiscriminant(
 
 function containsSchemaSecretField(
   root: JsonSchema, schema: unknown, value: unknown, existing = false,
-  replaced?: Record<string, unknown>, refs?: Set<JsonSchema>,
+  replaced?: Record<string, unknown>, refs?: Set<JsonSchema>, triggerContext?: Record<string, unknown>,
 ): boolean {
   if (value === undefined || (existing && value === null) || !isSchemaObject(schema)) return false;
   const resourceRoot = isSchemaResourceId(schema.$id) ? schema : root;
@@ -80,7 +94,7 @@ function containsSchemaSecretField(
       if (active.has(resolved.target)) throw new Error("Declared plugin configuration has a cyclic schema reference without value descent");
       active.add(resolved.target);
       try {
-        if (containsSchemaSecretField(resolved.resourceRoot, resolved.target, value, existing, replaced, active)) return true;
+        if (containsSchemaSecretField(resolved.resourceRoot, resolved.target, value, existing, replaced, active, triggerContext)) return true;
       } finally {
         active.delete(resolved.target);
       }
@@ -90,7 +104,7 @@ function containsSchemaSecretField(
     const branches = schema[keyword];
     if (Array.isArray(branches) && branches.some(branch => {
       if (keyword !== "allOf" && branchExcludedByDiscriminant(resourceRoot, branch, value)) return false;
-      return containsSchemaSecretField(resourceRoot, branch, value, existing, replaced, refs);
+      return containsSchemaSecretField(resourceRoot, branch, value, existing, replaced, refs, triggerContext);
     })) return true;
   }
   if (Array.isArray(value)) {
@@ -101,6 +115,15 @@ function containsSchemaSecretField(
     ));
   }
   if (!value || typeof value !== "object") return false;
+  if (isSchemaObject(schema.dependencies)) {
+    const triggerSource = triggerContext ?? (value as Record<string, unknown>);
+    for (const [triggerKey, depSchema] of Object.entries(schema.dependencies)) {
+      if (!isSchemaObject(depSchema)) continue;
+      if (Object.hasOwn(value, triggerKey) || Object.hasOwn(triggerSource, triggerKey)) {
+        if (containsSchemaSecretField(resourceRoot, depSchema, value, existing, replaced, refs, triggerContext)) return true;
+      }
+    }
+  }
   const properties = schema.properties;
   const patterns = isSchemaObject(schema.patternProperties)
     ? Object.entries(schema.patternProperties).map(([pattern, child]) => [new RegExp(pattern, "u"), child] as const)
@@ -131,13 +154,14 @@ export function validateDeclaredPluginConfig(
       throw new Error("Declared plugin configuration cannot replace a value containing a runtime secret binding");
     }
   }
-  if (schema && containsSchemaSecretField(schema, schema, config)) {
+  const merged = { ...existing, ...config };
+  if (schema && containsSchemaSecretField(schema, schema, config, false, undefined, undefined, merged)) {
     throw new Error("Declared plugin configuration must not contain credentials");
   }
   if (schema && containsSchemaSecretField(schema, schema, existing, true, config)) {
     throw new Error("Declared plugin configuration cannot replace a value containing a runtime secret binding");
   }
-  if (schema && !validateInstanceConfig({ ...existing, ...config }, schema).valid) {
+  if (schema && !validateInstanceConfig(merged, schema).valid) {
     throw new Error("Declared plugin configuration does not match the installed plugin's instanceConfigSchema");
   }
 }

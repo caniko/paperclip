@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   ensureAgentJwtSecret,
   ensureToolActionSigningSecret,
+  loadPaperclipEnvFile,
   mergePaperclipEnvEntries,
   readAgentJwtSecretFromEnv,
   readAgentJwtSecretFromEnvFile,
@@ -154,6 +155,16 @@ describe("agent jwt env helpers", () => {
     expect(ensuredEmpty.secret).not.toBe(populatedKey);
     expect(readAgentJwtSecretFromEnvFile(resolveAgentJwtEnvFile(empty))).toBe(ensuredEmpty.secret);
     expect(process.env.PAPERCLIP_AGENT_JWT_SECRET).toBe(ensuredEmpty.secret);
+
+    // Switching through the shared loader clears A for a missing file and
+    // reactivates a previously cached file without losing operator overrides.
+    const missing = tempConfigPath();
+    loadPaperclipEnvFile(missing);
+    expect(process.env.PAPERCLIP_AGENT_JWT_SECRET).toBeUndefined();
+    loadPaperclipEnvFile(populated);
+    expect(process.env.PAPERCLIP_AGENT_JWT_SECRET).toBe(populatedKey);
+    expect(readAgentJwtSecretFromEnv(missing)).toBeNull();
+    expect(process.env.PAPERCLIP_AGENT_JWT_SECRET).toBeUndefined();
   });
 
   it("quotes hash-prefixed env values so dotenv round-trips them", () => {

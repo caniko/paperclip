@@ -325,6 +325,7 @@ assert lib.assertMsg (lib.all (plugins: rejectsManifest ((pluginManifest pluginC
   {apiKey = {pluginKey = "fixture.deployment-plugin";};}
   {example = {pluginKey = "fixture.deployment-plugin"; config = "not-an-attrset";};}
 ]) "A Paperclip Home Manager manifest serialized malformed plugins";
+assert lib.assertMsg (!(rejectsManifest ((pluginManifest pluginConfig) // {plugins.example.pluginKey = " fixture.deployment-plugin ";}))) "Paperclip rejected surrounding whitespace on manifest pluginKey";
 assert lib.assertMsg (lib.all rejectsManagedEnvironments [
   [{name = "sbx"; provider = "sandbox-provider"; config.apiKey = "not-for-store";}]
   [{name = "sbx"; provider = "sandbox-provider"; config.authorization = "opaque-value";}]
@@ -334,6 +335,7 @@ assert lib.assertMsg (lib.all rejectsManagedEnvironments [
   [{name = "sbx";}]
   [{provider = "sandbox-provider";}]
   [{name = " sbx "; provider = "sandbox-provider";}]
+  [{name = builtins.fromJSON ''"\u00a0sbx"''; provider = "sandbox-provider";}]
   [{name = "sbx"; provider = {secret = "not-for-store";};}]
   [{name = "sbx"; provider = "sandbox-provider"; apiKey = "not-for-store";}]
   [{name = "plug"; driver = "plugin"; pluginKey = "p"; driverKey = "d"; secret = "not-for-store";}]

@@ -56,34 +56,47 @@ export function loadPaperclipEnvFile(configPath?: string): void {
 }
 
 export function loadAgentJwtEnvFile(filePath = resolveEnvFilePath()): void {
-  if (loadedEnvFiles.has(filePath)) return;
+  const switchingTrackedFile =
+    fileLoadedJwt !== null
+    && process.env[JWT_SECRET_ENV_KEY] === fileLoadedJwt.secret
+    && fileLoadedJwt.filePath !== filePath;
+
+  if (switchingTrackedFile) {
+    delete process.env[JWT_SECRET_ENV_KEY];
+    fileLoadedJwt = null;
+  }
 
   if (!fs.existsSync(filePath)) return;
-  loadedEnvFiles.add(filePath);
-  const hadJwtBeforeLoad = process.env[JWT_SECRET_ENV_KEY] !== undefined;
-  loadDotenv({ path: filePath, override: false, quiet: true });
-  if (!hadJwtBeforeLoad && process.env[JWT_SECRET_ENV_KEY] !== undefined) {
-    fileLoadedJwt = { filePath, secret: process.env[JWT_SECRET_ENV_KEY]! };
+
+  if (!loadedEnvFiles.has(filePath)) {
+    loadedEnvFiles.add(filePath);
+    const hadJwtBeforeLoad = process.env[JWT_SECRET_ENV_KEY] !== undefined;
+    loadDotenv({ path: filePath, override: false, quiet: true });
+    if (!hadJwtBeforeLoad && process.env[JWT_SECRET_ENV_KEY] !== undefined) {
+      fileLoadedJwt = { filePath, secret: process.env[JWT_SECRET_ENV_KEY]! };
+    }
+    return;
+  }
+
+  if (process.env[JWT_SECRET_ENV_KEY] === undefined) {
+    const raw = fs.readFileSync(filePath, "utf-8");
+    const values = parseEnvFile(raw);
+    const fileValue = values[JWT_SECRET_ENV_KEY];
+    if (fileValue !== undefined) {
+      process.env[JWT_SECRET_ENV_KEY] = fileValue;
+      fileLoadedJwt = { filePath, secret: fileValue };
+    }
   }
 }
 
-export function readAgentJwtSecretFromEnv(configPath?: string): string | null {
-  const envFilePath = resolveEnvFilePath(configPath);
+export function readOperatorAgentJwtSecretFromEnv(): string | null {
   const current = process.env[JWT_SECRET_ENV_KEY];
-  if (
-    fileLoadedJwt
-    && current === fileLoadedJwt.secret
-    && fileLoadedJwt.filePath !== envFilePath
-  ) {
-    // Do not reuse a key loaded/repaired for another configPath as an operator override.
-    const fileSecret = readAgentJwtSecretFromEnvFile(envFilePath);
-    if (fileSecret) {
-      fileLoadedJwt = { filePath: envFilePath, secret: fileSecret };
-      process.env[JWT_SECRET_ENV_KEY] = fileSecret;
-    }
-    return fileSecret;
-  }
-  loadAgentJwtEnvFile(envFilePath);
+  if (fileLoadedJwt !== null && current === fileLoadedJwt.secret) return null;
+  return parseAgentJwtSigningSecret(current) ?? null;
+}
+
+export function readAgentJwtSecretFromEnv(configPath?: string): string | null {
+  loadAgentJwtEnvFile(resolveEnvFilePath(configPath));
   return parseAgentJwtSigningSecret(process.env[JWT_SECRET_ENV_KEY]) ?? null;
 }
 

@@ -67,6 +67,7 @@ import {
   sanitizeWorktreeInstanceId,
 } from "../commands/worktree-lib.js";
 import type { PaperclipConfig } from "../config/schema.js";
+import { loadPaperclipEnvFile } from "../config/env.js";
 import { configureFixtureGitIdentity } from "./helpers/git-fixture.js";
 import {
   EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
@@ -1513,6 +1514,24 @@ describe("worktree helpers", () => {
       const refreshedEnv = fs.readFileSync(envPath, "utf8");
       expect(refreshedEnv).toContain(`PAPERCLIP_AGENT_JWT_SECRET=${jwtSecret}`);
       expect(refreshedEnv).not.toContain("too-short-source-secret");
+
+      // A key previously loaded from another config file is not an operator override.
+      const otherDir = path.join(tempRoot, "other-instance");
+      fs.mkdirSync(otherDir, { recursive: true });
+      const otherKey = "other-config-loaded-secret-at-least-32-chars";
+      fs.writeFileSync(path.join(otherDir, ".env"), `PAPERCLIP_AGENT_JWT_SECRET=${otherKey}\n`, "utf8");
+      delete process.env.PAPERCLIP_AGENT_JWT_SECRET;
+      loadPaperclipEnvFile(path.join(otherDir, "config.json"));
+      expect(process.env.PAPERCLIP_AGENT_JWT_SECRET).toBe(otherKey);
+      await worktreeInitCommand({
+        seed: false,
+        force: true,
+        fromConfig: path.join(sourceDir, "config.json"),
+        home: path.join(tempRoot, ".paperclip-worktrees-isolated"),
+      });
+      const isolatedEnv = fs.readFileSync(envPath, "utf8");
+      expect(isolatedEnv).not.toContain(otherKey);
+      expect(isolatedEnv).toMatch(/PAPERCLIP_AGENT_JWT_SECRET=[0-9a-f]{64}/);
     } finally {
       process.chdir(originalCwd);
       if (originalJwtSecret === undefined) {

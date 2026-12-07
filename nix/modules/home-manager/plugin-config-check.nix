@@ -50,11 +50,20 @@ lib: let
     || builtins.match ".*(api[-_]?key|token|secret|password|credential).*" (lib.toLower key) != null;
   hasOnlyKeys = allowed: value:
     lib.all (key: builtins.elem key allowed) (builtins.attrNames value);
-  isRequiredSafeString = isSecretKey: attrs: field:
+  # Match ECMAScript String.prototype.trim() boundary characters (ASCII whitespace + Unicode White_Space/LineTerminator/BOM).
+  ecmascriptWhitespace = builtins.fromJSON ''[
+    " ", "\t", "\n", "\r", "\u000b", "\u000c", "\u00a0", "\ufeff",
+    "\u1680", "\u2000", "\u2001", "\u2002", "\u2003", "\u2004", "\u2005",
+    "\u2006", "\u2007", "\u2008", "\u2009", "\u200a", "\u2028", "\u2029",
+    "\u202f", "\u205f", "\u3000"
+  ]'';
+  hasBoundaryWhitespace = value:
+    lib.any (ws: lib.hasPrefix ws value || lib.hasSuffix ws value) ecmascriptWhitespace;
+  isRequiredTrimmedSafeString = isSecretKey: attrs: field:
     builtins.hasAttr field attrs
     && builtins.isString attrs.${field}
     && attrs.${field} != ""
-    && attrs.${field} == lib.trim attrs.${field}
+    && !hasBoundaryWhitespace attrs.${field}
     && isNonSecret isSecretKey attrs.${field};
   isOptionalSafeString = isSecretKey: attrs: field:
     !(builtins.hasAttr field attrs)
@@ -73,13 +82,13 @@ lib: let
         if driver == "sandbox"
         then
           hasOnlyKeys ["name" "description" "driver" "provider" "config"] env
-          && lib.all (isRequiredSafeString isManagedSecretKey env) ["name" "provider"]
+          && lib.all (isRequiredTrimmedSafeString isManagedSecretKey env) ["name" "provider"]
           && lib.all (isOptionalSafeString isManagedSecretKey env) ["description" "driver"]
           && checkEnvironmentConfig env "config"
         else if driver == "plugin"
         then
           hasOnlyKeys ["name" "description" "driver" "pluginKey" "driverKey" "driverConfig" "runnerLifecycleMode" "instanceDefault"] env
-          && lib.all (isRequiredSafeString isManagedSecretKey env) ["name" "pluginKey" "driverKey"]
+          && lib.all (isRequiredTrimmedSafeString isManagedSecretKey env) ["name" "pluginKey" "driverKey"]
           && lib.all (isOptionalSafeString isManagedSecretKey env) ["description" "driver" "runnerLifecycleMode"]
           && isOptionalBool env "instanceDefault"
           && checkEnvironmentConfig env "driverConfig"
@@ -95,7 +104,7 @@ in {
       && lib.all (plugin:
         builtins.isAttrs plugin
         && hasOnlyKeys ["pluginKey" "enabled" "config"] plugin
-        && isRequiredSafeString isCredentialKey plugin "pluginKey"
+        && (plugin ? pluginKey && builtins.isString plugin.pluginKey && isNonSecret isCredentialKey plugin.pluginKey)
         && isOptionalBool plugin "enabled"
         && (!(plugin ? config) || (builtins.isAttrs plugin.config && isNonSecret isCredentialKey plugin.config)))
       (builtins.attrValues manifest.plugins)

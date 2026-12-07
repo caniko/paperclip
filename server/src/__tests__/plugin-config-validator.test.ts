@@ -243,6 +243,21 @@ describe("validateInstanceConfig secret-ref array items", () => {
       depSecret: { type: "secret_ref", secretId: "bad" },
     }, relAndDeps).valid).toBe(false);
     expect(validateInstanceConfig({ depTrigger: "go" }, relAndDeps).valid).toBe(false);
+
+    const relativeRoot = {
+      $id: "dir/root.json",
+      type: "object",
+      properties: {
+        child: {
+          $id: "sub.json",
+          type: "object",
+          definitions: { secret: { type: "string", format: "secret-ref" } },
+          properties: { signing: { $ref: "#/definitions/secret" } },
+        },
+      },
+    } as unknown as JsonSchema;
+    expect(validateInstanceConfig({ child: { signing: binding } }, relativeRoot)).toEqual({ valid: true });
+    expect(validateInstanceConfig({ child: { signing: { type: "secret_ref", secretId: "bad" } } }, relativeRoot).valid).toBe(false);
   });
 });
 
