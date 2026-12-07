@@ -3,6 +3,7 @@ import { isAbsolute, normalize } from "node:path";
 import { z } from "zod";
 import { readT3Options, T3_OPTIONS_INVALID } from "@paperclipai/adapter-t3code-local/options";
 import { paperclipConfigSchema, deploymentManifestSchema } from "@paperclipai/shared";
+import { SECRET_PAYLOAD_KEY_RE } from "../redaction.js";
 import { readDeploymentCredential as readCredential } from "./credentials.js";
 export { readDeploymentCredential as readCredential } from "./credentials.js";
 
@@ -75,6 +76,21 @@ export function isAtlasT3CodeAdmission(binding: AtlasAdmission): binding is Atla
 const atlasExecutionPolicySchema = z.object({ admissions: z.array(atlasAdmissionSchema) }).strict()
   .refine(({ admissions }) => new Set(admissions.map(({ agentId }) => agentId)).size === admissions.length);
 
+const inheritedEnvironment = [
+  "PATH", "HOME", "LOGNAME", "LANG", "LC_ALL", "TZ", "TMPDIR", "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME",
+  "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "LD_LIBRARY_PATH", "SSL_CERT_FILE",
+  "NIX_SSL_CERT_FILE", "TRUST_PROXY", "GNUPGHOME", "PAPERCLIP_SERVER_METRICS",
+  "PAPERCLIP_GIT_RESTORE_POINTS_ENABLED", "PAPERCLIP_AUTH_RATE_LIMIT_ENABLED",
+  "PAPERCLIP_ENABLE_COMPANY_DELETION", "PAPERCLIP_CHAT_WEBHOOK_PUBLIC_URL",
+  "PAPERCLIP_HIDDEN_SETTINGS", "PAPERCLIP_SETTING_DEFAULTS",
+];
+const operationalEnvironment = /^(?:PAPERCLIP_(?:GIT_RESTORE_POINT|WORKSPACE|GIT_CACHE_EXPIRATION|GIT_BASE_EXPIRATION|SKILL_VERSION_RETENTION|NATIVE_HARNESS_BACKUP_EXPIRATION|TASK_DIRECTORY)|HEARTBEAT_SCHEDULER|GIT_CONFIG)_[A-Z0-9_]+$/;
+const secretEnvironment = (name: string) => SECRET_PAYLOAD_KEY_RE.test(name.replace(/[_-](?:FILE|PATH)$/i, ""));
+const explicitEnvironmentName = z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/).refine(name =>
+  !secretEnvironment(name) && (inheritedEnvironment.includes(name) || operationalEnvironment.test(name)
+    || !/^(?:PAPERCLIP_|DATABASE_|BETTER_AUTH_|NODE_|LD_|DYLD_|BASH_ENV$|ENV$|BASH_FUNC_)/i.test(name)),
+  "Extra environment must not declare credentials or reserved runtime variables");
+
 export const deploymentDescriptorSchema = z.object({
   version: z.literal(1),
   home: runtimeFile,
@@ -83,7 +99,9 @@ export const deploymentDescriptorSchema = z.object({
   atlasExecutionPolicy: atlasExecutionPolicySchema.optional(),
   configFile: z.string(),
   apiUrl: z.string().url().optional(),
+  managedConfigFile: z.string().min(1).optional(),
   manifestFile: z.string().optional(),
+  extraEnv: z.array(explicitEnvironmentName).optional(),
   credentialFiles: z.record(credentialName, runtimeFile).default({}),
   serverCredentials: z.object({
     auth: runtimeFile.optional(),
@@ -91,6 +109,9 @@ export const deploymentDescriptorSchema = z.object({
     database: runtimeFile.optional(),
     migration: runtimeFile.optional(),
     encryption: runtimeFile.optional(),
+    decisionSigning: runtimeFile.optional(),
+    toolActionSigning: runtimeFile.optional(),
+    agentJwt: runtimeFile.optional(),
   }).strict().default({}),
   embedded: z.object({
     user: z.string().regex(/^[a-z_][a-z0-9_-]{0,62}$/),
@@ -183,8 +204,10 @@ export function embeddedDeploymentIdentity() {
 
 export function deploymentEnvironment(d: DeploymentDescriptor, inherited: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
-  for (const key of ["PATH", "HOME", "LANG", "LC_ALL", "TZ", "TMPDIR", "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "LD_LIBRARY_PATH", "SSL_CERT_FILE", "NIX_SSL_CERT_FILE"]) {
-    if (inherited[key] !== undefined) env[key] = inherited[key];
+  const extra = new Set(d.extraEnv);
+  for (const [key, value] of Object.entries(inherited)) {
+    if (value !== undefined && (inheritedEnvironment.includes(key)
+      || (!secretEnvironment(key) && (operationalEnvironment.test(key) || extra.has(key))))) env[key] = value;
   }
   Object.assign(env, {
     NODE_ENV: "production", PAPERCLIP_HOME: d.home, PAPERCLIP_INSTANCE_ID: d.instance,
@@ -192,12 +215,31 @@ export function deploymentEnvironment(d: DeploymentDescriptor, inherited: NodeJS
     PAPERCLIP_MIGRATION_PROMPT: "never", PAPERCLIP_MIGRATION_AUTO_APPLY: "true",
   });
   if (d.apiUrl) env.PAPERCLIP_API_URL = d.apiUrl;
+  if (d.managedConfigFile) {
+    try {
+      const managedConfig = readFileSync(d.managedConfigFile, "utf8");
+      JSON.parse(managedConfig);
+      env.PAPERCLIP_MANAGED_CONFIG = managedConfig;
+    } catch {
+      throw new Error("Cannot read deployment managed config JSON");
+    }
+  }
   serverCredentials = {};
   for (const name of ["auth", "oidc", "database", "migration"] as const) {
     const file = d.serverCredentials[name];
     if (file) serverCredentials[name] = readCredential(file).trimEnd();
   }
   if (serverCredentials.auth && serverCredentials.auth.length < 32) throw new Error("Authentication signing secret must contain at least 32 characters");
+  if (serverCredentials.database) env.DATABASE_URL = serverCredentials.database;
+  if (serverCredentials.migration) env.DATABASE_MIGRATION_URL = serverCredentials.migration;
+  for (const [name, variable] of [
+    ["decisionSigning", "PAPERCLIP_DECISION_SIGNING_SECRET"],
+    ["toolActionSigning", "PAPERCLIP_TOOL_ACTION_SIGNING_SECRET"],
+    ["agentJwt", "PAPERCLIP_AGENT_JWT_SECRET"],
+  ] as const) {
+    const file = d.serverCredentials[name];
+    if (file) env[variable] = readCredential(file).trimEnd();
+  }
   if (d.serverCredentials.encryption) {
     readCredential(d.serverCredentials.encryption);
     env.PAPERCLIP_SECRETS_MASTER_KEY_FILE = d.serverCredentials.encryption;

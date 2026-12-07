@@ -7,6 +7,72 @@
   cfg = config.services.paperclip;
   json = pkgs.formats.json {};
   runtimePath = lib.types.strMatching "^/[^[:space:]]+$";
+  inherit (lib) types;
+  option = type: default: description: lib.mkOption {inherit type default description;};
+  optional = type: option (types.nullOr type) null;
+  group = options: option (types.submodule {inherit options;}) {};
+  nonNull = lib.filterAttrs (_: value: value != null);
+  orDefault = fallback: value:
+    if value == null then fallback else value;
+  embedded = cfg.database.mode == "embedded-postgres";
+  databaseCredentials =
+    lib.optionalAttrs (!embedded && cfg.database.connectionStringFile != null) {
+      database = cfg.database.connectionStringFile;
+    }
+    // nonNull {migration = cfg.database.migrationUrlFile;};
+  signingCredentials = nonNull {
+    decisionSigning = cfg.signingSecrets.decisionSigningSecretFile;
+    toolActionSigning = cfg.signingSecrets.toolActionSigningSecretFile;
+    agentJwt = cfg.signingSecrets.agentJwtSecretFile;
+  };
+  healthBaseUrl =
+    if cfg.bind == "tailnet"
+    then cfg.localApiUrl
+    else let
+      host =
+        if cfg.bind != "custom"
+        then "127.0.0.1"
+        else if lib.hasInfix ":" cfg.host
+        then "[${cfg.host}]"
+        else cfg.host;
+    in "http://${host}:${toString cfg.port}";
+  moduleEnv = nonNull {
+    PAPERCLIP_SERVER_METRICS = cfg.serverMetrics;
+    PAPERCLIP_GIT_RESTORE_POINTS_ENABLED = cfg.gitRestorePoints.enabled;
+    PAPERCLIP_GIT_RESTORE_POINT_RETENTION_DAYS = cfg.gitRestorePoints.retentionDays;
+    PAPERCLIP_GIT_RESTORE_POINT_TERMINAL_DELAY_DAYS = cfg.gitRestorePoints.terminalDelayDays;
+    PAPERCLIP_GIT_RESTORE_POINT_IDLE_DAYS = cfg.gitRestorePoints.idleDays;
+    PAPERCLIP_WORKSPACE_REAPER_COOLDOWN_DAYS = cfg.workspaceMaintenance.reaperCooldownDays;
+    PAPERCLIP_WORKSPACE_COMPACTION_ENABLED = cfg.workspaceMaintenance.compactionEnabled;
+    PAPERCLIP_WORKSPACE_COMPACTION_DELAY_HOURS = cfg.workspaceMaintenance.compactionDelayHours;
+    PAPERCLIP_GIT_CACHE_EXPIRATION_ENABLED = cfg.workspaceMaintenance.gitCacheExpirationEnabled;
+    PAPERCLIP_GIT_BASE_EXPIRATION_ENABLED = cfg.workspaceMaintenance.gitBaseExpirationEnabled;
+    PAPERCLIP_SKILL_VERSION_RETENTION_ENABLED = cfg.retention.skillVersionEnabled;
+    PAPERCLIP_SKILL_VERSION_RETENTION_KEEP = cfg.retention.skillVersionKeep;
+    PAPERCLIP_SKILL_VERSION_RETENTION_GRACE_MINUTES = cfg.retention.skillVersionGraceMinutes;
+    PAPERCLIP_NATIVE_HARNESS_BACKUP_EXPIRATION_ENABLED = cfg.retention.nativeHarnessBackupEnabled;
+    PAPERCLIP_NATIVE_HARNESS_BACKUP_EXPIRATION_DAYS = cfg.retention.nativeHarnessBackupDays;
+    PAPERCLIP_TASK_DIRECTORY_RETENTION_ENABLED = cfg.retention.taskDirectoryEnabled;
+    PAPERCLIP_TASK_DIRECTORY_ORPHAN_GRACE_DAYS = cfg.retention.taskDirectoryOrphanGraceDays;
+    HEARTBEAT_SCHEDULER_ENABLED = cfg.heartbeatScheduler.enabled;
+    HEARTBEAT_SCHEDULER_INTERVAL_MS = cfg.heartbeatScheduler.intervalMs;
+    PAPERCLIP_AUTH_RATE_LIMIT_ENABLED = cfg.authRateLimitEnabled;
+    PAPERCLIP_ENABLE_COMPANY_DELETION = cfg.enableCompanyDeletion;
+    PAPERCLIP_CHAT_WEBHOOK_PUBLIC_URL = cfg.chatWebhookPublicUrl;
+    PAPERCLIP_HIDDEN_SETTINGS =
+      if cfg.hiddenSettings == null then null else lib.concatStringsSep "," cfg.hiddenSettings;
+    PAPERCLIP_SETTING_DEFAULTS =
+      if cfg.settingDefaults == null then null else builtins.toJSON cfg.settingDefaults;
+  };
+  envValue = value: lib.replaceStrings ["%"] ["%%"] (
+    if builtins.isBool value then lib.boolToString value else toString value
+  );
+  envAssignment = name: value: let
+    assignment = "${name}=${value}";
+  in
+    if builtins.match "[^[:space:]\"'\\\\]*" value != null
+    then assignment
+    else builtins.toJSON assignment;
   state = "${cfg.dataDir}/instances/${cfg.instance}";
   credentials = "${cfg.dataDir}/credentials";
   publicHost = let
@@ -15,41 +81,38 @@
     if match == null
     then ""
     else builtins.head match;
-  application = json.generate "paperclip-${cfg.instance}-config.json" {
+  application = json.generate "paperclip-${cfg.instance}-config.json" ({
     "$meta" = {
       version = 1;
       updatedAt = "1970-01-01T00:00:00.000Z";
       source = "configure";
     };
-    database = {
-      mode = "embedded-postgres";
-      embeddedPostgresDataDir = "${state}/db";
-      embeddedPostgresPort = cfg.databasePort;
-      backup = {
-        enabled = true;
-        intervalMinutes = 60;
-        retentionDays = 30;
-        dir = "${state}/data/backups";
+    database =
+      {
+        inherit (cfg.database) mode;
+        backup = cfg.database.backup // {
+          dir = orDefault "${state}/data/backups" cfg.database.backup.dir;
+        };
+      }
+      // lib.optionalAttrs embedded {
+        embeddedPostgresDataDir = "${state}/db";
+        inherit (cfg.database) embeddedPostgresPort;
       };
-    };
     logging = {
-      mode = "file";
-      logDir = "${state}/logs";
+      inherit (cfg.logging) mode;
+      logDir = orDefault "${state}/logs" cfg.logging.logDir;
     };
     server = {
       deploymentMode = "authenticated";
       exposure = "private";
-      bind = "loopback";
-      host = "127.0.0.1";
-      inherit (cfg) port;
+      inherit (cfg) bind host port serveUi;
       allowedHostnames = lib.unique (["127.0.0.1" "localhost"] ++ lib.optional (publicHost != "") publicHost ++ cfg.allowedHostnames);
-      serveUi = true;
     };
     auth =
       {
         baseUrlMode = "explicit";
         inherit (cfg) publicBaseUrl;
-        disableSignUp = true;
+        inherit (cfg) disableSignUp;
       }
       // lib.optionalAttrs (cfg.oidc != null) {
         oidc = {
@@ -59,15 +122,19 @@
           inherit (cfg.oidc) authorizationUrl tokenUrl userInfoUrl;
         };
       };
-    storage = {
-      provider = "local_disk";
-      localDisk.baseDir = "${state}/data/storage";
-    };
+    storage =
+      {
+        inherit (cfg.storage) provider;
+        localDisk.baseDir = orDefault "${state}/data/storage" cfg.storage.localDisk.baseDir;
+      }
+      // lib.optionalAttrs (cfg.storage.provider == "s3") {s3 = nonNull cfg.storage.s3;};
     secrets = {
-      provider = "local_encrypted";
+      inherit (cfg.secrets) provider;
       localEncrypted.keyFilePath = cfg.encryptionKeyFile;
-    };
-  };
+    } // nonNull {inherit (cfg.secrets) strictMode;};
+  }
+  // lib.optionalAttrs (cfg.telemetry.enabled != null) {inherit (cfg) telemetry;}
+  // lib.optionalAttrs (cfg.updates.checkEnabled != null) {inherit (cfg) updates;});
   descriptor = json.generate "paperclip-${cfg.instance}-deployment.json" ({
     version = 1;
     home = cfg.dataDir;
@@ -85,20 +152,31 @@
         auth = cfg.authSecretFile;
         encryption = cfg.encryptionKeyFile;
       }
-      // lib.optionalAttrs (cfg.oidc != null) {oidc = cfg.oidc.secretFile;};
+      // lib.optionalAttrs (cfg.oidc != null) {oidc = cfg.oidc.secretFile;}
+      // databaseCredentials
+      // signingCredentials;
+    bootstrap = {
+      inherit (cfg.operator) email name;
+      passwordFile = cfg.operator.passwordFile;
+    };
+  }
+  // lib.optionalAttrs embedded {
     embedded = {
       user = "paperclip";
       database = "paperclip";
       passwordFile = cfg.databasePasswordFile;
     };
-    bootstrap = {
-      inherit (cfg.operator) email name;
-      passwordFile = cfg.operator.passwordFile;
-    };
-  } // lib.optionalAttrs (cfg.atlasExecutionPolicy != null) {inherit (cfg) atlasExecutionPolicy;});
+  }
+  // lib.optionalAttrs (cfg.managedConfig != null) {
+    managedConfigFile = json.generate "paperclip-${cfg.instance}-managed-config.json" cfg.managedConfig;
+  }
+  // lib.optionalAttrs (cfg.extraEnv != {}) {
+    extraEnv = lib.attrNames cfg.extraEnv;
+  }
+  // lib.optionalAttrs (cfg.atlasExecutionPolicy != null) {inherit (cfg) atlasExecutionPolicy;});
 in {
   options.services.paperclip = {
-    enable = lib.mkEnableOption "an authenticated, persistent Paperclip user service with embedded PostgreSQL";
+    enable = lib.mkEnableOption "an authenticated, persistent Paperclip user service";
     package = lib.mkOption {
       type = lib.types.package;
       default = config.programs.paperclip.package;
@@ -124,6 +202,88 @@ in {
       default = 54329;
       description = "Dedicated embedded PostgreSQL loopback port.";
     };
+    database = group {
+      mode = option (types.enum ["embedded-postgres" "postgres"]) "embedded-postgres" "PostgreSQL deployment mode.";
+      embeddedPostgresPort = lib.mkOption {
+        type = types.port;
+        default = cfg.databasePort;
+        defaultText = lib.literalExpression "services.paperclip.databasePort";
+        description = "Embedded PostgreSQL loopback port.";
+      };
+      connectionStringFile = optional runtimePath "Protected runtime file holding the external PostgreSQL connection URL.";
+      migrationUrlFile = optional runtimePath "Protected runtime file holding a separate PostgreSQL migration URL.";
+      backup = group {
+        enabled = option types.bool true "Enable PostgreSQL backups.";
+        intervalMinutes = option (types.ints.between 1 10080) 60 "Minutes between PostgreSQL backups.";
+        retentionDays = option (types.ints.between 1 3650) 30 "Days to retain PostgreSQL backups.";
+        dir = optional types.str "Backup directory. Null uses the instance's data/backups directory.";
+      } "PostgreSQL backup settings.";
+    } "PostgreSQL and backup settings.";
+    storage = group {
+      provider = option (types.enum ["local_disk" "s3"]) "local_disk" "Storage backend for attachments and artifacts.";
+      localDisk.baseDir = optional types.str "Local storage directory. Null uses the instance's data/storage directory.";
+      s3 = group {
+        bucket = optional types.str "S3 bucket name, required with the S3 provider.";
+        region = option types.str "us-east-1" "S3 region.";
+        endpoint = optional types.str "Custom S3-compatible endpoint.";
+        prefix = option types.str "" "Prefix for S3 object keys.";
+        forcePathStyle = option types.bool false "Use path-style S3 addressing.";
+      } "S3 storage settings.";
+    } "Attachment and artifact storage settings.";
+    secrets = group {
+      provider = option (types.enum ["local_encrypted" "aws_secrets_manager" "gcp_secret_manager" "vault"]) "local_encrypted" "Secret storage provider.";
+      strictMode = optional types.bool "Override the server's default secret validation mode.";
+    } "Secret storage settings.";
+    logging = group {
+      mode = option (types.enum ["file" "cloud"]) "file" "Server logging mode.";
+      logDir = optional types.str "Log directory. Null uses the instance's logs directory.";
+    } "Server logging settings.";
+    telemetry.enabled = optional types.bool "Override whether the instance sends telemetry.";
+    updates.checkEnabled = optional types.bool "Override whether the instance checks for updates.";
+    serveUi = option types.bool true "Serve the Paperclip web UI.";
+    disableSignUp = option types.bool true "Disable public account registration.";
+    bind = option (types.enum ["loopback" "lan" "tailnet" "custom"]) "loopback" "Server bind mode. For tailnet, set localApiUrl to the reachable API URL for the readiness probe.";
+    host = option types.str "127.0.0.1" "Server hostname or address, used as the listener address in custom bind mode.";
+    managedConfig = optional json.type "Nonsecret managed configuration document, written to the Nix store.";
+    signingSecrets = group {
+      decisionSigningSecretFile = optional runtimePath "Protected runtime file holding the decision signing secret.";
+      toolActionSigningSecretFile = optional runtimePath "Protected runtime file holding the tool-action signing secret.";
+      agentJwtSecretFile = optional runtimePath "Protected runtime file holding the agent JWT signing secret.";
+    } "Runtime signing credentials.";
+    extraEnv = option (types.attrsOf types.str) {} "Extra nonsecret systemd environment variables. These take precedence over generated variables with the same name.";
+    serviceConfig = option (types.attrsOf types.anything) {} "Overrides for the systemd Service section. Use extraEnv for Environment.";
+    serverMetrics = optional types.bool "Override whether the server collects metrics.";
+    gitRestorePoints = group {
+      enabled = optional types.bool "Override whether Git restore points are created.";
+      retentionDays = optional types.int "Days to retain Git restore points.";
+      terminalDelayDays = optional types.int "Days to wait after a task reaches a terminal state before creating a restore point.";
+      idleDays = optional types.int "Idle days before creating a restore point.";
+    } "Git restore point settings.";
+    workspaceMaintenance = group {
+      reaperCooldownDays = optional types.int "Cooldown in days before reaping a workspace.";
+      compactionEnabled = optional types.bool "Override whether workspace compaction is enabled.";
+      compactionDelayHours = optional types.int "Delay in hours before workspace compaction.";
+      gitCacheExpirationEnabled = optional types.bool "Override whether workspace Git caches expire.";
+      gitBaseExpirationEnabled = optional types.bool "Override whether workspace Git bases expire.";
+    } "Workspace maintenance overrides.";
+    retention = group {
+      skillVersionEnabled = optional types.bool "Override whether old skill versions expire.";
+      skillVersionKeep = optional types.int "Number of newest skill versions to keep.";
+      skillVersionGraceMinutes = optional types.int "Grace period in minutes before old skill versions can expire.";
+      nativeHarnessBackupEnabled = optional types.bool "Override whether native harness backups expire.";
+      nativeHarnessBackupDays = optional types.int "Days to retain native harness backups.";
+      taskDirectoryEnabled = optional types.bool "Override whether orphaned task directories expire.";
+      taskDirectoryOrphanGraceDays = optional types.int "Days to retain orphaned task directories.";
+    } "Retention policy overrides.";
+    heartbeatScheduler = group {
+      enabled = optional types.bool "Override whether the heartbeat scheduler runs.";
+      intervalMs = optional types.int "Heartbeat scheduler interval in milliseconds.";
+    } "Heartbeat scheduler overrides.";
+    authRateLimitEnabled = optional types.bool "Override whether authentication endpoints are rate limited.";
+    enableCompanyDeletion = optional types.bool "Override whether operators can delete companies.";
+    chatWebhookPublicUrl = optional types.str "Public base URL for chat webhooks.";
+    hiddenSettings = optional (types.listOf types.str) "Setting keys to hide from operators.";
+    settingDefaults = optional json.type "Nonsecret instance setting defaults, encoded as JSON.";
     publicBaseUrl = lib.mkOption {
       type = lib.types.str;
       default = "http://127.0.0.1:${toString cfg.port}";
@@ -276,7 +436,16 @@ in {
         message = "Paperclip persistent state must be outside the Nix store.";
       }
       {
-        assertion = lib.all (file: !lib.hasPrefix "/nix/store/" file) ([cfg.authSecretFile cfg.encryptionKeyFile cfg.databasePasswordFile cfg.operator.passwordFile] ++ lib.attrValues cfg.credentialFiles ++ lib.attrValues cfg.operatorKeys ++ lib.optional (cfg.oidc != null) cfg.oidc.secretFile);
+        assertion = lib.all (file: file != builtins.storeDir && !lib.hasPrefix "${builtins.storeDir}/" file) (
+          [cfg.authSecretFile cfg.encryptionKeyFile cfg.databasePasswordFile cfg.operator.passwordFile]
+          ++ lib.attrValues cfg.credentialFiles
+          ++ lib.attrValues cfg.operatorKeys
+          ++ lib.optional (cfg.oidc != null) cfg.oidc.secretFile
+          ++ lib.attrValues (nonNull {
+            inherit (cfg.database) connectionStringFile migrationUrlFile;
+          })
+          ++ lib.attrValues signingCredentials
+        );
         message = "Paperclip credentials must be runtime files outside the Nix store.";
       }
       {
@@ -284,8 +453,20 @@ in {
         message = "Paperclip operator key names must be 1-54 characters and must not collide with a credentialFiles alias named operator-<name>.";
       }
       {
-        assertion = cfg.port != cfg.databasePort;
+        assertion = !embedded || cfg.port != cfg.database.embeddedPostgresPort;
         message = "Paperclip controller and embedded database need different ports.";
+      }
+      {
+        assertion = embedded || cfg.database.connectionStringFile != null;
+        message = "Paperclip external PostgreSQL requires database.connectionStringFile.";
+      }
+      {
+        assertion = cfg.storage.provider != "s3" || (cfg.storage.s3.bucket != null && cfg.storage.s3.bucket != "");
+        message = "Paperclip S3 storage requires a nonempty storage.s3.bucket.";
+      }
+      {
+        assertion = lib.all (name: builtins.match "^[A-Za-z_][A-Za-z0-9_]*$" name != null) (lib.attrNames cfg.extraEnv);
+        message = "Paperclip extraEnv names must match ^[A-Za-z_][A-Za-z0-9_]*$.";
       }
     ];
     xdg.configFile."paperclip/${cfg.instance}/deployment.json".source = descriptor;
@@ -300,9 +481,9 @@ in {
         Type = "exec";
         ExecStartPre = "${pkgs.coreutils}/bin/install -d -m 0700 ${lib.escapeShellArg cfg.dataDir}";
         ExecStart = "${cfg.package}/bin/paperclip-deployment ${descriptor}";
-        ExecStartPost = "${pkgs.curl}/bin/curl --fail --silent --output /dev/null --retry 1000 --retry-delay 1 --retry-max-time 110 --retry-connrefused --max-time 2 http://127.0.0.1:${toString cfg.port}/api/health";
+        ExecStartPost = "${pkgs.curl}/bin/curl --fail --silent --output /dev/null --retry 1000 --retry-delay 1 --retry-max-time 110 --retry-connrefused --max-time 2 ${lib.escapeShellArg "${lib.removeSuffix "/" healthBaseUrl}/api/health"}";
         WorkingDirectory = config.home.homeDirectory;
-        Environment = lib.mapAttrsToList (name: value: "${name}=${value}") {
+        Environment = lib.mapAttrsToList envAssignment ({
           HOME = config.home.homeDirectory;
           USER = config.home.username;
           LOGNAME = config.home.username;
@@ -312,7 +493,7 @@ in {
           XDG_CACHE_HOME = config.xdg.cacheHome;
           XDG_RUNTIME_DIR = "%t";
           PATH = lib.makeBinPath ([cfg.package] ++ cfg.extraPackages) + ":${config.home.profileDirectory}/bin:/run/current-system/sw/bin";
-        };
+        } // lib.mapAttrs (_: envValue) (moduleEnv // cfg.extraEnv));
         UMask = "0077";
         Restart = "on-failure";
         RestartSec = 5;
@@ -323,7 +504,7 @@ in {
         MemoryAccounting = true;
         MemoryMax = "2G";
         TasksMax = 256;
-      };
+      } // builtins.removeAttrs cfg.serviceConfig ["Environment"];
       Install.WantedBy = ["default.target"];
     };
   };

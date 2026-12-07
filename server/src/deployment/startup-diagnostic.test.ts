@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { startupDiagnostic } from "./startup-diagnostic.js";
+import { MissingDeploymentPluginError } from "./plugin-config.js";
 
 describe("declarative startup diagnostics", () => {
   it("reports a nested SQLSTATE without printing credential, query or filesystem material", () => {
@@ -24,5 +25,11 @@ describe("declarative startup diagnostics", () => {
     expect(safe).not.toContain("secret");
     const unsafe = startupDiagnostic({ deploymentStage: "password-for-private-user" }, "serve");
     expect(unsafe).not.toContain("password-for-private-user");
+  });
+
+  it("prints the bundled installation remedy without logging the declared plugin key", () => {
+    const result = startupDiagnostic(new MissingDeploymentPluginError("fixture-private-value"), "serve");
+    expect(result).toContain("PAPERCLIP_MANAGED_CONFIG.plugins.autoInstall");
+    expect(result).not.toContain("fixture-private-value");
   });
 });

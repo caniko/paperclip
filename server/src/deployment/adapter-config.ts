@@ -75,11 +75,21 @@ const schemas: Record<string, z.ZodType> = {
   codex_local: z.object({
     engine: z.literal("cli"),
     dangerouslyBypassApprovalsAndSandbox: z.boolean(),
+    useHostAuth: z.boolean().optional(),
     command: text.optional(), model: text.optional(), modelReasoningEffort: text.optional(),
     cwd: text.optional(), extraArgs: z.array(z.string()).optional(),
     env: env.optional(), timeoutSec: duration.optional(), graceSec: duration.optional(),
     instructionsFilePath: text.optional(), promptTemplate: z.string().optional(),
     bootstrapPromptTemplate: z.string().optional(),
+  }).strict(),
+  gemini_local: z.object({
+    engine: z.literal("cli"),
+    cliFlavor: z.enum(["gemini", "agy"]).optional(),
+    command: text.optional(), model: text.optional(), cwd: text.optional(),
+    timeoutSec: duration.optional(), graceSec: duration.optional(),
+    instructionsFilePath: text.optional(), env: env.optional(),
+    extraArgs: z.array(z.string()).optional(),
+    dangerouslySkipPermissions: z.boolean().optional(),
   }).strict(),
   // T3 Code threads through the host-local `t3` CLI. The agent runs in the
   // T3 Code server's provider, so the env configures only the `t3` client.
@@ -114,7 +124,7 @@ export function validateDeclaredAdapterConfig(
   for (const field of Object.keys(credentials)) {
     if (type === "hermes_gateway" && field === "apiKey") continue;
     if ((type === "opencode_local" && config.standalone === true)
-      || !["process", "opencode_local", "claude_local"].includes(type) || !/^env\.[A-Z_][A-Z0-9_]*$/.test(field)
+      || !["process", "opencode_local", "claude_local", "gemini_local"].includes(type) || !/^env\.[A-Z_][A-Z0-9_]*$/.test(field)
       || /^(PAPERCLIP_|DATABASE_|BETTER_AUTH_|NODE_OPTIONS$|LD_)/.test(field.slice(4))) {
       throw new Error("Unsupported or reserved adapter credential binding");
     }

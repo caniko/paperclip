@@ -22,6 +22,7 @@ export async function deploymentCommand(command: "plan" | "apply" | "check", des
   try {
     let url = config.databaseUrl;
     if (!url) {
+      if (config.databaseMode === "postgres") throw new Error("External PostgreSQL requires a database credential file");
       const identity = embeddedDeploymentIdentity();
       if (apply) {
         const connection = await resolveMigrationConnection({ ...identity, strictPort: true });

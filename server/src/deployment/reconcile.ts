@@ -1,13 +1,18 @@
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
+import { constants, existsSync } from "node:fs";
+import { open } from "node:fs/promises";
+import { isAbsolute, normalize } from "node:path";
 import { and, eq, sql } from "drizzle-orm";
 import {
   type Db, deploymentResources, companies, projects, agents, routines,
   routineTriggers, agentApiKeys, boardApiKeys, companySecrets, companySecretVersions, companyMemberships,
   pluginManagedResources, builtInManagedResources,
   instanceSettings, projectWorkspaces, environments, budgetPolicies,
+  companySkills, pluginConfig, plugins,
 } from "@paperclipai/db";
 import { LOCAL_ENVIRONMENT_ADOPT, deploymentManifestSchema, type DeploymentManifest, type Environment } from "@paperclipai/shared";
+import { writePaperclipSkillSyncPreference, readPaperclipSkillSyncPreference } from "@paperclipai/adapter-utils/server-utils";
+import { assertNonSecretPluginConfig, MissingDeploymentPluginError, validateDeclaredPluginConfig } from "./plugin-config.js";
 import type { createAgentLifecycleInTransaction } from "../services/agent-lifecycle.js";
 import type { ActivityPublication } from "../types/activity-publication.js";
 import { stableJson } from "../services/managed-resource-drift.js";
@@ -19,7 +24,7 @@ import type { Config } from "../config.js";
 import { verifyLocalEncryptedMaterials } from "../secrets/local-encrypted-provider.js";
 import { mergeProjectWorkspaceRuntimeConfig } from "../services/project-workspace-runtime-config.js";
 
-const tables = { company: companies, project: projects, workspace: projectWorkspaces, environment: environments, agent: agents, routine: routines, schedule: routineTriggers, secret: companySecrets, taskBridge: agentApiKeys, operatorKey: boardApiKeys };
+const tables = { company: companies, project: projects, workspace: projectWorkspaces, environment: environments, skill: companySkills, agent: agents, routine: routines, schedule: routineTriggers, secret: companySecrets, taskBridge: agentApiKeys, operatorKey: boardApiKeys };
 type Kind = keyof typeof tables;
 type Binding = typeof deploymentResources.$inferSelect;
 type Fields = Record<string, unknown>;
@@ -61,6 +66,35 @@ async function validateAdapters(manifest: DeploymentManifest, credentials: Recor
   }
 }
 
+const maxSkillMarkdownBytes = 1024 * 1024;
+async function loadSkillMarkdown(fields: DeploymentManifest["skills"][string]["fields"]) {
+  try {
+    let markdown = fields.markdown;
+    if (markdown === undefined) {
+      const path = fields.sourcePath!;
+      if (!isAbsolute(path) || normalize(path) !== path || path.includes("\0")) throw new Error();
+      const file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+      try {
+        const stat = await file.stat();
+        if (!stat.isFile() || stat.size > maxSkillMarkdownBytes) throw new Error();
+        const bytes = Buffer.allocUnsafe(stat.size + 1);
+        let length = 0;
+        while (length < bytes.length) {
+          const { bytesRead } = await file.read(bytes, length, bytes.length - length, null);
+          if (!bytesRead) break;
+          length += bytesRead;
+        }
+        if (length !== stat.size) throw new Error();
+        markdown = new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, length));
+      } finally { await file.close(); }
+    }
+    if (!markdown.trim() || markdown.includes("\0") || Buffer.byteLength(markdown) > maxSkillMarkdownBytes) throw new Error();
+    return markdown;
+  } catch {
+    throw new Error("Declared skill must contain nonempty UTF-8 markdown (at most 1 MiB) or point to a readable regular file with that content");
+  }
+}
+
 export async function reconcileDeployment(db: Db, raw: unknown, options: {
   apply: boolean; descriptor: DeploymentDescriptor; config: Config; singleOwner: boolean;
 }) {
@@ -69,6 +103,11 @@ export async function reconcileDeployment(db: Db, raw: unknown, options: {
   const parsed = deploymentManifestSchema.safeParse(raw);
   if (!parsed.success) throw new Error("Invalid deployment manifest or references");
   const m = parsed.data;
+  for (const plugin of Object.values(m.plugins)) {
+    if (plugin.config) assertNonSecretPluginConfig(plugin.config);
+  }
+  const skillMarkdown = new Map<string, string>();
+  for (const [key, skill] of Object.entries(m.skills)) skillMarkdown.set(key, await loadSkillMarkdown(skill.fields));
   stage = "credentials";
   const credentials = Object.fromEntries(Object.entries(options.descriptor.credentialFiles).map(([key, file]) => [key, readCredential(file)]));
   await validateAdapters(m, credentials);
@@ -171,6 +210,49 @@ export async function reconcileDeployment(db: Db, raw: unknown, options: {
         create: async () => (await projectSvc!.create(companyId, { ...p.fields, id: getId("project", key) })).id,
         update: (f) => projectSvc!.update(getId("project", key), f) });
     }
+    const skillKeys = new Map<string, string>();
+    for (const [key, s] of Object.entries(m.skills).sort()) {
+      const companyId = getId("company", s.company);
+      const id = getId("skill", key, s.adopt);
+      const { key: slug, name, description, metadata } = s.fields;
+      const [current] = s.adopt || bindings.has(`skill/${key}`)
+        ? await tx.select().from(companySkills).where(eq(companySkills.id, id)) : [];
+      if (current && (current.companyId !== companyId || current.slug !== slug)) {
+        throw new Error("A managed or adopted skill must retain its company and slug");
+      }
+      const skillKey = current?.key ?? `company/${companyId}/${slug}`;
+      const [collision] = await tx.select({ id: companySkills.id }).from(companySkills)
+        .where(and(eq(companySkills.companyId, companyId), eq(companySkills.slug, slug), sql`${companySkills.id} <> ${id}`)).limit(1);
+      if (collision) throw new Error("Existing skill with this slug requires explicit adoption");
+      skillKeys.set(key, skillKey);
+      const markdown = skillMarkdown.get(key)!;
+      const markdownHash = createHash("sha256").update(markdown).digest("hex");
+      const values = { companyId, key: skillKey, slug, name, markdown,
+        ...(description !== undefined ? { description } : {}), ...(metadata !== undefined ? { metadata } : {}) };
+      const publish = async () => {
+        const content = services!.managedSkillContent(tx, db);
+        const previous = current?.currentVersionId
+          ? (await content.read(companyId, id, current.currentVersionId)).files
+          : [];
+        if (current && !current.currentVersionId && current.fileInventory.some(file => file.path !== "SKILL.md")) {
+          throw new Error("Publish an existing skill package version before adopting it");
+        }
+        const files = [...previous.filter(file => file.path !== "SKILL.md"), { path: "SKILL.md", kind: "skill" as const, content: markdown }];
+        // The manifest is the durable source. Publish an inline native version in the same transaction,
+        // including when the company was just created and is not visible to package-storage connections.
+        const candidate = { files, contentHash: services!.skillSnapshotHash(files),
+          packageSnapshotId: null, packageFileMap: null, implicitFileMap: null };
+        const patch = { ...values, fileInventory: files.map(({ path, kind }) => ({ path, kind })) };
+        const actor = { type: "system" as const };
+        const publication = { label: "Declarative deployment" };
+        if (current) await content.publish(current, candidate, patch, actor, publication);
+        else await content.create({ ...patch, id, sourceType: "managed" }, candidate, actor, publication);
+        return id;
+      };
+      add({ kind: "skill", key, adopt: s.adopt, companyId, enabled: true,
+        fields: () => ({ key: skillKey, slug, name, description, metadata, markdownHash }),
+        create: publish, update: publish });
+    }
     for (const [key, e] of Object.entries(m.environments).sort()) {
       const { collectEnvironmentSecretRefs, normalizeEnvironmentConfig } = await import("../services/environment-config.js");
       // Environments are instance-level: no company owns them.
@@ -234,6 +316,15 @@ export async function reconcileDeployment(db: Db, raw: unknown, options: {
     Object.keys(m.agents).sort().forEach(visit);
     for (const key of agentKeys) {
       const a = m.agents[key], companyId = getId("company", a.company);
+      const desiredSkills = a.skills?.map((key) => skillKeys.get(key)!);
+      const [current] = a.adopt || bindings.has(`agent/${key}`)
+        ? await tx.select({ adapterConfig: agents.adapterConfig }).from(agents).where(eq(agents.id, getId("agent", key)))
+        : [];
+      const skillSync = (adapterConfig: Fields) => {
+        const preference = current?.adapterConfig?.paperclipSkillSync;
+        if (preference !== undefined) adapterConfig.paperclipSkillSync = preference;
+        return desiredSkills === undefined ? adapterConfig : writePaperclipSkillSyncPreference(adapterConfig, desiredSkills);
+      };
       for (const [field, credential] of Object.entries(a.credentials).sort()) {
         const secretKey = `${key}.${field}`;
         const value = credentials[credential];
@@ -252,18 +343,21 @@ export async function reconcileDeployment(db: Db, raw: unknown, options: {
         }
         return { ...declared, adapterConfig, reportsTo: a.reportsTo ? getId("agent", a.reportsTo) : null, companyId,
           ...(runtimeConfig?.heartbeat !== undefined ? { heartbeat: runtimeConfig.heartbeat } : {}),
+          ...(desiredSkills !== undefined ? { skills: desiredSkills } : {}),
           ...(a.environment !== undefined ? { defaultEnvironmentId: a.environment ? getId("environment", a.environment) : null } : {}),
           ...(a.overflowEnvironments !== undefined ? { fallbackEnvironmentIds: a.overflowEnvironments.map((k) => getId("environment", k)) } : {}) };
       };
       add({ kind: "agent", key, adopt: a.adopt, companyId, enabled: a.enabled, fields,
         create: async (f) => {
-          const { budgetMonthlyCents, ...rest } = { ...a.fields, ...withFallbacks(f) };
-          const created = await agentLifecycle!.requestHire(companyId, { ...rest, id: getId("agent", key), status: a.enabled ? "idle" : "paused", ...(a.enabled ? {} : { pauseReason: "deployment" }) }, { runnerResolved: true, responsibleUserId: actor.userId, createdByUserId: actor.userId });
+          const { skills: _skills, ...configuration } = f;
+          const { budgetMonthlyCents, adapterConfig, ...rest } = { ...a.fields, ...withFallbacks(configuration) };
+          const created = await agentLifecycle!.requestHire(companyId, { ...rest, adapterConfig: skillSync(adapterConfig as Fields), id: getId("agent", key), status: a.enabled ? "idle" : "paused", ...(a.enabled ? {} : { pauseReason: "deployment" }) }, { runnerResolved: true, responsibleUserId: actor.userId, createdByUserId: actor.userId });
           if (budgetMonthlyCents) await agentLifecycle!.updateConfiguration(created.id, { budgetMonthlyCents });
           return created.id;
         },
         update: async (f) => {
-          const { companyId: _companyId, ...configuration } = f;
+          const { companyId: _companyId, skills: _skills, adapterConfig, ...configuration } = f;
+          if (adapterConfig !== undefined) configuration.adapterConfig = skillSync(adapterConfig as Fields);
           const [current] = configuration.fallbackEnvironmentIds === undefined && configuration.heartbeat === undefined ? []
             : await tx.select({ runtimeConfig: agents.runtimeConfig }).from(agents).where(eq(agents.id, getId("agent", key)));
           return agentLifecycle!.updateConfiguration(getId("agent", key), withFallbacks(configuration, current?.runtimeConfig));
@@ -271,14 +365,28 @@ export async function reconcileDeployment(db: Db, raw: unknown, options: {
     }
     for (const [key, r] of Object.entries(m.routines).sort()) {
       const companyId = getId("company", r.company);
-      const { adopt: scheduleAdopt, ...schedule } = r.schedule;
+      const { adopt: scheduleAdopt, enabled: declaredTriggerEnabled, ...schedule } = r.schedule;
+      const triggerEnabled = declaredTriggerEnabled ?? r.enabled;
+      const scheduleBinding = bindings.get(`schedule/${key}`);
+      const routineBinding = bindings.get(`routine/${key}`);
+      const changeRoutineStatus = (routineBinding?.enabled ?? true) !== r.enabled;
       const fields = () => ({ ...r.fields, projectId: getId("project", r.project), assigneeAgentId: getId("agent", r.agent), companyId });
       add({ kind: "routine", key, adopt: r.adopt, companyId, enabled: r.enabled, fields,
         create: async () => (await routineSvc!.create(companyId, { ...r.fields, projectId: getId("project", r.project), assigneeAgentId: getId("agent", r.agent), status: r.enabled ? "active" : "paused", variables: [] }, actor)).id,
-        update: (f) => routineSvc!.update(getId("routine", key), f, actor) });
-      add({ kind: "schedule", key, adopt: scheduleAdopt, companyId, enabled: true, fields: () => ({ ...schedule, routineId: getId("routine", key) }),
-        create: async () => (await routineSvc!.createTrigger(getId("routine", key), { ...schedule, enabled: true }, actor)).trigger.id,
-        update: (f) => routineSvc!.updateTrigger(getId("schedule", key), { ...schedule, ...(f.enabled === true ? { enabled: true } : {}) }, actor) });
+        update: (f) => routineSvc!.update(getId("routine", key), {
+          ...f, ...(changeRoutineStatus
+            ? { status: r.enabled ? "active" : "paused" } : {}),
+        }, actor) });
+      add({ kind: "schedule", key, adopt: scheduleAdopt, companyId, enabled: triggerEnabled,
+        fields: () => ({ ...schedule, routineId: getId("routine", key),
+          ...(declaredTriggerEnabled !== undefined ? { enabled: declaredTriggerEnabled } : {}) }),
+        create: async () => (await routineSvc!.createTrigger(getId("routine", key), { ...schedule, enabled: triggerEnabled }, actor)).trigger.id,
+        // Legacy manifests allowed operators to turn triggers off independently. Only
+        // an explicit setting or a change to the inherited enablement owns that switch.
+        update: () => routineSvc!.updateTrigger(getId("schedule", key), {
+          ...schedule,
+          ...(declaredTriggerEnabled !== undefined || scheduleBinding?.enabled !== triggerEnabled ? { enabled: triggerEnabled } : {}),
+        }, actor) });
     }
     for (const [key, b] of Object.entries(m.taskBridges).sort()) {
       const companyId = getId("company", m.agents[b.agent].company);
@@ -303,6 +411,41 @@ export async function reconcileDeployment(db: Db, raw: unknown, options: {
     if (!identity) differences.push({ kind: "instance", key: options.descriptor.instance, action: "create", fields: ["instance"] });
     else if (options.singleOwner && !identity.general.owner) {
       differences.push({ kind: "instance", key: options.descriptor.instance, action: "update", fields: ["owner"] });
+    }
+    const applyPlugins: Array<() => Promise<void>> = [];
+    for (const [key, declaration] of Object.entries(m.plugins).sort()) {
+      const [installed] = await tx.select({ id: plugins.id, status: plugins.status, manifest: plugins.manifestJson })
+        .from(plugins).where(eq(plugins.pluginKey, declaration.pluginKey));
+      if (!installed || installed.status === "uninstalled") throw new MissingDeploymentPluginError(declaration.pluginKey);
+      const { enabled, config } = declaration;
+      const status = enabled === false ? "disabled"
+        : enabled === true && installed.status === "disabled" ? "ready" : installed.status;
+      const changed = status !== installed.status ? ["enabled"] : [];
+      const configCompanies: string[] = [];
+      if (config !== undefined) {
+        const existing = new Map((await tx.select({ companyId: pluginConfig.companyId, config: pluginConfig.configJson })
+          .from(pluginConfig).where(eq(pluginConfig.pluginId, installed.id))).map(row => [row.companyId, row.config]));
+        for (const company of Object.keys(m.companies)) {
+          const id = getId("company", company);
+          const current = existing.get(id);
+          if (installed.manifest.instanceConfigSchema) {
+            validateDeclaredPluginConfig(config, installed.manifest.instanceConfigSchema, current);
+          }
+          if (!current || Object.entries(config).some(([field, value]) => stableJson(current[field]) !== stableJson(value))) {
+            configCompanies.push(id);
+          }
+        }
+        if (configCompanies.length) changed.push("config");
+      }
+      if (!changed.length) continue;
+      differences.push({ kind: "plugin", key, action: "update", fields: changed });
+      applyPlugins.push(async () => {
+        const registry = services!.pluginRegistryService(tx);
+        for (const companyId of configCompanies) {
+          await registry.patchConfig(installed.id, companyId, { companyId, configJson: config! });
+        }
+        if (status !== installed.status) await registry.updateStatus(installed.id, { status });
+      });
     }
     const actions = new Map<Spec, DeploymentDifference>();
     const claimed = new Set<string>();
@@ -391,6 +534,22 @@ export async function reconcileDeployment(db: Db, raw: unknown, options: {
       }
       const declared = spec.fields();
       const changed = changedFields(binding?.fields ?? {}, declared);
+      if (binding && spec.kind === "agent" && declared.skills !== undefined && !changed.includes("skills")) {
+        const [live] = await tx.select({ adapterConfig: agents.adapterConfig }).from(agents).where(eq(agents.id, spec.id));
+        if (stableJson(readPaperclipSkillSyncPreference(live.adapterConfig).desiredSkillEntries)
+          !== stableJson((declared.skills as string[]).map(key => ({ key, versionId: null })))) changed.push("skills");
+      }
+      if (spec.kind === "skill" && binding && existing.length) {
+        const [live] = await tx.select({ name: companySkills.name, description: companySkills.description,
+          metadata: companySkills.metadata, markdown: companySkills.markdown, currentVersionId: companySkills.currentVersionId })
+          .from(companySkills).where(eq(companySkills.id, spec.id));
+        if (!live.currentVersionId || createHash("sha256").update(live.markdown).digest("hex") !== declared.markdownHash) {
+          if (!changed.includes("markdownHash")) changed.push("markdownHash");
+        }
+        for (const field of ["name", "description", "metadata"] as const) {
+          if (declared[field] !== undefined && stableJson(live[field]) !== stableJson(declared[field]) && !changed.includes(field)) changed.push(field);
+        }
+      }
       // A declared heartbeat owns only its keys; live application-managed keys never cause drift.
       if (spec.kind === "agent" && declared.heartbeat && !changed.includes("heartbeat") && !changed.includes("runtimeConfig")) {
         const heartbeat = declared.heartbeat;
@@ -448,7 +607,9 @@ export async function reconcileDeployment(db: Db, raw: unknown, options: {
             && !actions.get(spec)!.fields.includes("budgetMonthlyCents")) {
             delete updateFields.budgetMonthlyCents;
           }
-          if (binding && !binding.enabled && spec.kind === "schedule") updateFields.enabled = true;
+          if (spec.kind === "agent" && !actions.get(spec)!.fields.some(field => field === "adapterConfig" || field === "skills")) {
+            delete updateFields.adapterConfig;
+          }
           await spec.update(updateFields);
         }
         if (spec.kind === "agent") lifecycleAgents.add(spec.id);
@@ -459,7 +620,7 @@ export async function reconcileDeployment(db: Db, raw: unknown, options: {
             .where(and(eq(budgetPolicies.scopeType, spec.kind), eq(budgetPolicies.scopeId, spec.id),
               eq(budgetPolicies.metric, "billed_cents"), eq(budgetPolicies.windowKind, "calendar_month_utc")));
         }
-        if (!spec.enabled) await disableResource(tx, spec.kind, spec.id, agentLifecycle!);
+        if (!spec.enabled && spec.kind !== "routine" && spec.kind !== "schedule") await disableResource(tx, spec.kind, spec.id, agentLifecycle!);
         const next = { owner: m.owner, kind: spec.kind, key: spec.key, resourceId: spec.id, companyId: spec.companyId, fields: spec.fields(), enabled: spec.enabled };
         await tx.insert(deploymentResources).values(next).onConflictDoUpdate({ target: [deploymentResources.owner, deploymentResources.kind, deploymentResources.key], set: next });
         const companyId = spec.companyId ?? spec.id;
@@ -468,6 +629,7 @@ export async function reconcileDeployment(db: Db, raw: unknown, options: {
         }
         for (const auditCompanyId of (spec.kind === "operatorKey" || spec.kind === "environment") ? auditCompanies : [companyId]) await services!.logActivity(tx, { companyId: auditCompanyId, actorType: "system", actorId: `deployment:${m.owner}`, action: "deployment.reconciled", entityType: spec.kind, entityId: spec.id, details: { key: spec.key, fields: actions.get(spec)!.fields } }, publications);
       }
+      for (const apply of applyPlugins) await apply();
       for (const binding of removed) {
         if (binding.kind === "secret" && /^environment-.+\.privateKey$/.test(binding.key)) {
           // Superseded by the instance credential file: delete the company-held copy once no environment references it.

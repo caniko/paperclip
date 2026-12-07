@@ -132,6 +132,7 @@ beforeAll(async () => {
     }),
   );
   writeFileSync(join(root, "database"), database.connectionString, { mode: 0o600 });
+  writeFileSync(join(root, "migration"), database.connectionString, { mode: 0o600 });
   writeFileSync(join(root, "auth"), "entry-test-signing-secret-at-least-32-characters", { mode: 0o600 });
   writeFileSync(join(root, "password"), "entry-test-operator-password", { mode: 0o600 });
   writeFileSync(join(root, "bridge"), "entry-test-bridge-token-at-least-32-characters", { mode: 0o600 });
@@ -144,7 +145,7 @@ beforeAll(async () => {
       instance: "entry",
       configFile: join(root, "config.json"),
       manifestFile: join(root, "manifest.json"),
-      serverCredentials: { auth: join(root, "auth"), database: join(root, "database") },
+      serverCredentials: { auth: join(root, "auth"), database: join(root, "database"), migration: join(root, "migration") },
       credentialFiles: { bridge: join(root, "bridge"), gateway: join(root, "gateway") },
       bootstrap: { email: "operator@example.test", name: "Entry operator", passwordFile: join(root, "password") },
     }),

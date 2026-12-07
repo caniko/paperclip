@@ -1,4 +1,4 @@
-import { mkdtempSync, writeFileSync, readFileSync, existsSync, rmSync } from "node:fs";
+import { mkdtempSync, writeFileSync, readFileSync, existsSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer } from "node:http";
@@ -7,6 +7,8 @@ import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import { createHash, randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { createDb, startEmbeddedPostgresTestDatabase, deploymentResources, agents, companies, projects, companyMemberships, companySecrets, companySecretVersions, budgetPolicies, authAccounts, routines, routineTriggers, agentApiKeys, boardApiKeys, authUsers, acquireDeploymentLease, assertDeploymentSchemaCompatible, activityLog } from "@paperclipai/db";
+import { companySkills, companySkillVersions, pluginConfig, plugins } from "@paperclipai/db";
+import { readPaperclipSkillSyncPreference } from "@paperclipai/adapter-utils/server-utils";
 import { reconcileDeployment } from "./reconcile.js";
 import { loadConfig } from "../config.js";
 import { secretService } from "../services/secrets.js";
@@ -161,7 +163,7 @@ it("provisions declared operator keys as board keys, refuses reuse and rotation,
   expect(JSON.stringify(audit)).not.toContain("fixture-only");
 }, 90000);
 
-it.each(["manual", "budget"])("reenables declarations without resuming %s pauses", async (pauseReason) => {
+it.each(["manual", "budget"])("resumes declared routines without resuming %s agent pauses", async (pauseReason) => {
   const declaration = { ...structuredClone(manifest), owner: `enablement-${pauseReason}`, taskBridges: {} };
   declaration.companies.example.fields.name = `Enablement ${pauseReason}`;
   const first = await reconcile(declaration);
@@ -184,9 +186,8 @@ it.each(["manual", "budget"])("reenables declarations without resuming %s pauses
   expect((await db.select().from(routineTriggers).where(eq(routineTriggers.id, first.bindings["schedule/daily"])))[0].enabled).toBe(true);
   expect((await db.select().from(agents).where(eq(agents.id, agentId)))[0])
     .toMatchObject({ status: "paused", pauseReason, spentMonthlyCents: 123 });
-  expect((await db.select().from(routines).where(eq(routines.id, routineId)))[0].status).toBe("paused");
+  expect((await db.select().from(routines).where(eq(routines.id, routineId)))[0].status).toBe("active");
   await db.update(agents).set({ status: "idle", pauseReason: null }).where(eq(agents.id, agentId));
-  await db.update(routines).set({ status: "active" }).where(eq(routines.id, routineId));
   expect((await reconcile(enabled)).differences).toEqual([]);
   const scheduleId = first.bindings["schedule/daily"];
   await db.update(routineTriggers).set({ enabled: false }).where(eq(routineTriggers.id, scheduleId));
@@ -813,4 +814,158 @@ it("declares agent heartbeat policy and merges it without clobbering runtime key
     { setupAgentId: draft.id, runnerResolved: true })).rejects.toMatchObject({ status: 409 });
   expect((await db.select().from(agents).where(eq(agents.id, draft.id)))[0]!.runtimeConfig)
     .toMatchObject({ heartbeat: { enabled: true, intervalSec: 300 } });
+});
+
+it("pauses and resumes routines without overriding explicitly disabled triggers", async () => {
+  const declaration = {
+    ...manifest, owner: "schedule-enabled", companies: { example: { fields: { name: "Schedule enablement" } } }, taskBridges: {},
+  };
+  const schedule = declaration.routines.daily.schedule;
+  const desired = (enabled: boolean, triggerEnabled?: boolean) => ({
+    ...declaration, routines: { daily: { ...declaration.routines.daily, enabled, schedule: { ...schedule, enabled: triggerEnabled } } },
+  });
+  const { bindings } = await reconcile(desired(false));
+  const check = async (status: string, enabled: boolean) => {
+    const [routine] = await db.select().from(routines).where(eq(routines.id, bindings["routine/daily"]));
+    const [trigger] = await db.select().from(routineTriggers).where(eq(routineTriggers.id, bindings["schedule/daily"]));
+    expect(routine.status).toBe(status);
+    expect(trigger.enabled).toBe(enabled);
+  };
+  await check("paused", false);
+  await reconcile(desired(true, false));
+  await check("active", false);
+  await reconcile(desired(false, true));
+  await check("paused", true);
+  await reconcile(desired(false));
+  await check("paused", false);
+  await reconcile(desired(true));
+  await check("active", true);
+  expect((await reconcile(desired(true), false)).differences).toEqual([]);
+});
+
+it("publishes skill versions and reconciles native agent preferences without deleting skills on omission", async () => {
+  const sourcePath = join(root, "declared-SKILL.md");
+  writeFileSync(sourcePath, "# Initial from file\n");
+  const base = {
+    version: 1, owner: "skills", companies: { example: { fields: { name: "Skill deployment" } } },
+    agents: { worker: { company: "example", fields: { name: "Skill worker", adapterType: "process", adapterConfig: { command: "true" } } } },
+  };
+  const declaration = {
+    ...base,
+    skills: {
+      local: { company: "example", fields: { key: "local-skill", name: "Local skill", sourcePath, metadata: { origin: "deployment" } } },
+      inline: { company: "example", fields: { key: "inline-skill", name: "Inline skill", markdown: "# Inline\n" } },
+    },
+    agents: { worker: { ...base.agents.worker, skills: ["local", "inline"] } },
+  };
+  const plan = await reconcile(declaration, false);
+  expect(plan.differences).toContainEqual(expect.objectContaining({ kind: "skill", key: "local", action: "create" }));
+  expect(JSON.stringify(plan)).not.toContain("Initial from file");
+  const { bindings } = await reconcile(declaration);
+  const readSkill = async (id: string) => (await db.select().from(companySkills).where(eq(companySkills.id, id)))[0]!;
+  const local = await readSkill(bindings["skill/local"]);
+  const inline = await readSkill(bindings["skill/inline"]);
+  const readSkills = async () => {
+    const [agent] = await db.select().from(agents).where(eq(agents.id, bindings["agent/worker"]));
+    return readPaperclipSkillSyncPreference(agent.adapterConfig).desiredSkills;
+  };
+  expect(local).toMatchObject({ slug: "local-skill", markdown: "# Initial from file\n", metadata: { origin: "deployment" } });
+  expect(await readSkills()).toEqual([local.key, inline.key]);
+  expect((await reconcile(declaration)).differences).toEqual([]);
+  writeFileSync(sourcePath, "# Updated from file\n");
+  await reconcile(declaration);
+  const updated = await readSkill(local.id);
+  expect(updated.currentVersionId).not.toBe(local.currentVersionId);
+  const [version] = await db.select().from(companySkillVersions).where(eq(companySkillVersions.id, updated.currentVersionId!));
+  expect(version.fileInventory).toEqual([{ path: "SKILL.md", kind: "skill", content: "# Updated from file\n" }]);
+  const omitted = { ...base, agents: { worker: { ...base.agents.worker, fields: {
+    ...base.agents.worker.fields, adapterConfig: { command: "/bin/true" },
+  } } } };
+  await reconcile(omitted);
+  expect(await readSkills()).toEqual([local.key, inline.key]);
+  expect(await readSkill(local.id)).toMatchObject({ currentVersionId: updated.currentVersionId });
+  await reconcile({ ...omitted, agents: { worker: { ...omitted.agents.worker, skills: [] } } });
+  expect(await readSkills()).toEqual([]);
+  expect(await readSkill(inline.id)).toBeDefined();
+});
+
+it("requires explicit skill adoption and rejects invalid sources and foreign-company bindings", async () => {
+  const base = {
+    version: 1, owner: "skill-adoption", companies: {
+      example: { fields: { name: "Skill adoption" } }, foreign: { fields: { name: "Other skills" } },
+    },
+  };
+  const { bindings } = await reconcile(base);
+  const [unmanaged] = await db.insert(companySkills).values({
+    companyId: bindings["company/example"], key: "local/existing", slug: "existing", name: "Original", markdown: "# Original",
+  }).returning();
+  const fields = { key: "existing", name: "Owned", markdown: "# Adopted" };
+  const skill = { company: "example", fields };
+  const desired = { ...base, skills: { guide: skill } };
+  await expect(reconcile(desired, false)).rejects.toThrow("requires explicit adoption");
+  await expect(reconcile({ ...desired, agents: { invalid: { company: "foreign", skills: ["guide"],
+    fields: { name: "Invalid attachment", adapterType: "process", adapterConfig: { command: "true" } },
+  } } }, false)).rejects.toThrow("Invalid deployment manifest or references");
+  await expect(reconcile({ ...base, skills: { guide: {
+    company: "foreign", fields, adopt: unmanaged.id,
+  } } }, false)).rejects.toThrow("retain its company and slug");
+  const invalidUtf8 = join(root, "bad-encoding.md");
+  const oversized = join(root, "oversized.md");
+  const symlink = join(root, "linked.md");
+  writeFileSync(invalidUtf8, Buffer.from([0xff, 0xfd]));
+  writeFileSync(oversized, Buffer.alloc(1024 * 1024 + 1, 0x41));
+  symlinkSync(invalidUtf8, symlink);
+  for (const sourcePath of ["../SKILL.md", root, join(root, "missing-skill.md"), invalidUtf8, oversized, symlink]) {
+    await expect(reconcile({ ...desired, skills: { guide: {
+      ...skill, fields: { key: fields.key, name: fields.name, sourcePath },
+    } } }, false)).rejects.toThrow("readable regular file");
+  }
+  await expect(reconcile({ ...desired, skills: { guide: { ...skill, fields: { ...fields, sourcePath: root } } } }, false))
+    .rejects.toThrow("Invalid deployment manifest or references");
+  const { bindings: adopted } = await reconcile({ ...desired, skills: { guide: { ...skill, adopt: unmanaged.id } } });
+  expect(adopted["skill/guide"]).toBe(unmanaged.id);
+  expect((await db.select().from(companySkills).where(eq(companySkills.id, unmanaged.id)))[0])
+    .toMatchObject({ key: unmanaged.key, name: "Owned", markdown: "# Adopted" });
+});
+
+it("requires installed plugins and updates only declared non-secret settings for declared companies", async () => {
+  const base = {
+    version: 1, owner: "plugin-settings", companies: {
+      example: { fields: { name: "Plugin settings" } }, other: { fields: { name: "Another plugin company" } },
+    },
+  };
+  const pluginKey = "fixture.deployment-plugin";
+  const plugin = { pluginKey, enabled: false, config: { mode: "fixture-mode", flags: [true, null] } };
+  const desired = { ...base, plugins: { example: plugin } };
+  await expect(reconcile(desired)).rejects.toThrow("PAPERCLIP_MANAGED_CONFIG.plugins.autoInstall");
+  expect(await db.select().from(companies).where(eq(companies.name, "Plugin settings"))).toEqual([]);
+  await expect(reconcile({ ...base, plugins: { example: { ...plugin, config: { nested: [{ accessToken: "not-for-store" }] } } } }, false))
+    .rejects.toThrow("must not contain credentials");
+  const [installed] = await db.insert(plugins).values({
+    pluginKey, packageName: pluginKey, version: "1.0.0", status: "ready",
+    manifestJson: { id: pluginKey, apiVersion: 1, version: "1.0.0", displayName: "Deployment fixture",
+      description: "Test fixture", author: "Fixture", categories: [], capabilities: [], entrypoints: { worker: "./worker.js" },
+      instanceConfigSchema: { type: "object", properties: { mode: { type: "string" }, flags: { type: "array" },
+        login: { type: "string", format: "secret-ref" } }, required: ["mode"] } },
+  }).returning();
+  await expect(reconcile({ ...base, plugins: { example: { pluginKey, config: { mode: 42 } } } }, false))
+    .rejects.toThrow("instanceConfigSchema");
+  await expect(reconcile({ ...base, plugins: { example: { pluginKey, config: { mode: "valid", login: "opaque-value" } } } }, false))
+    .rejects.toThrow("must not contain credentials");
+  const { bindings } = await reconcile(base);
+  await db.insert(pluginConfig).values({ pluginId: installed.id, companyId: bindings["company/example"], configJson: { unmanaged: true } });
+  const planned = await reconcile(desired, false);
+  expect(planned.differences).toEqual([{ kind: "plugin", key: "example", action: "update", fields: ["enabled", "config"] }]);
+  expect(JSON.stringify(planned)).not.toContain("fixture-mode");
+  expect((await db.select().from(plugins).where(eq(plugins.id, installed.id)))[0].status).toBe("ready");
+  await reconcile(desired);
+  expect((await db.select().from(plugins).where(eq(plugins.id, installed.id)))[0].status).toBe("disabled");
+  const configs = await db.select().from(pluginConfig).where(eq(pluginConfig.pluginId, installed.id));
+  expect(Object.fromEntries(configs.map(row => [row.companyId, row.configJson]))).toEqual({
+    [bindings["company/example"]]: { unmanaged: true, ...plugin.config },
+    [bindings["company/other"]]: plugin.config,
+  });
+  expect((await reconcile(desired)).differences).toEqual([]);
+  await reconcile({ ...base, plugins: { example: { pluginKey, enabled: true } } });
+  expect((await db.select().from(plugins).where(eq(plugins.id, installed.id)))[0].status).toBe("ready");
 });

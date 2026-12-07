@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { chmodSync } from "node:fs";
-import { atlasExecutionPolicy, deploymentDescriptorSchema, deploymentEnvironment, isAtlasT3CodeAdmission, readCredential, validateDeploymentConfig } from "./runtime.js";
+import { atlasExecutionPolicy, deploymentDescriptorSchema, deploymentEnvironment, isAtlasT3CodeAdmission, loadDeploymentDescriptor, readCredential, validateDeploymentConfig } from "./runtime.js";
 import { prepareAtlasT3Target } from "../services/heartbeat/atlas-execution.js";
 
 const dirs: string[] = [];
@@ -28,6 +28,68 @@ describe("declarative startup credentials", () => {
     expect(env.UNRELATED_KEY).toBeUndefined();
     expect(env).toMatchObject({ XDG_CONFIG_HOME: "/home/operator/.config", XDG_DATA_HOME: "/home/operator/.local/share",
       XDG_STATE_HOME: "/home/operator/.local/state", XDG_CACHE_HOME: "/home/operator/.cache", XDG_RUNTIME_DIR: "/run/user/1000" });
+  });
+  it("uses protected external database and signing credentials without an embedded descriptor", () => {
+    const d = mkdtempSync(join(tmpdir(), "paperclip-credential-")); dirs.push(d);
+    const configFile = join(d, "config.json");
+    const descriptorFile = join(d, "descriptor.json");
+    writeFileSync(configFile, JSON.stringify({
+      $meta: { version: 1, updatedAt: new Date().toISOString(), source: "configure" },
+      database: { mode: "postgres" },
+      server: {}, logging: { mode: "file" }, telemetry: { enabled: false },
+    }));
+    const serverCredentials = {
+      auth: join(d, "auth"), database: join(d, "database"), migration: join(d, "migration"),
+      decisionSigning: join(d, "decision"), toolActionSigning: join(d, "tool"), agentJwt: join(d, "jwt"),
+    };
+    for (const [key, file] of Object.entries(serverCredentials)) {
+      writeFileSync(file, `disposable-${key}-credential-fixture-at-least-32\n`, { mode: 0o400 });
+    }
+    writeFileSync(descriptorFile, JSON.stringify({ version: 1, home: d, instance: "one", configFile, serverCredentials }));
+    const descriptor = loadDeploymentDescriptor(descriptorFile);
+    expect(descriptor.embedded).toBeUndefined();
+    const env = deploymentEnvironment(descriptor, {
+      DATABASE_URL: "ambient", DATABASE_MIGRATION_URL: "ambient",
+      PAPERCLIP_DECISION_SIGNING_SECRET: "ambient", PAPERCLIP_TOOL_ACTION_SIGNING_SECRET: "ambient", PAPERCLIP_AGENT_JWT_SECRET: "ambient",
+    });
+    expect(env).toMatchObject({
+      DATABASE_URL: "disposable-database-credential-fixture-at-least-32",
+      DATABASE_MIGRATION_URL: "disposable-migration-credential-fixture-at-least-32",
+      PAPERCLIP_DECISION_SIGNING_SECRET: "disposable-decisionSigning-credential-fixture-at-least-32",
+      PAPERCLIP_TOOL_ACTION_SIGNING_SECRET: "disposable-toolActionSigning-credential-fixture-at-least-32",
+      PAPERCLIP_AGENT_JWT_SECRET: "disposable-agentJwt-credential-fixture-at-least-32",
+    });
+    chmodSync(serverCredentials.agentJwt, 0o644);
+    expect(() => deploymentEnvironment(descriptor, {})).toThrow("publicly readable");
+  });
+
+  it("takes managed JSON from the descriptor and forwards only approved operational environment", () => {
+    const d = mkdtempSync(join(tmpdir(), "paperclip-managed-config-")); dirs.push(d);
+    const managedConfigFile = join(d, "managed.json");
+    const raw = '{\n  "plugins": { "autoInstall": [] }\n}\n';
+    writeFileSync(managedConfigFile, raw);
+    const base = { version: 1, home: d, instance: "one", configFile: "/unused", managedConfigFile };
+    const descriptor = deploymentDescriptorSchema.parse({ ...base, extraEnv: ["EXTRA_NOTE"] });
+    for (const name of ["NODE_OPTIONS", "PAPERCLIP_MANAGED_CONFIG", "PAPERCLIP_AGENT_JWT_SECRET", "MY_API_KEY_FILE", "DATABASE_URL"]) {
+      expect(deploymentDescriptorSchema.safeParse({ ...base, extraEnv: [name] }).success).toBe(false);
+    }
+    const approved = Object.fromEntries([
+      "PAPERCLIP_SERVER_METRICS", "PAPERCLIP_GIT_RESTORE_POINTS_ENABLED", "PAPERCLIP_GIT_RESTORE_POINT_POLICY",
+      "PAPERCLIP_WORKSPACE_REAPER_COOLDOWN_DAYS", "PAPERCLIP_GIT_CACHE_EXPIRATION_ENABLED",
+      "PAPERCLIP_GIT_BASE_EXPIRATION_ENABLED", "PAPERCLIP_SKILL_VERSION_RETENTION_ENABLED",
+      "PAPERCLIP_NATIVE_HARNESS_BACKUP_EXPIRATION_ENABLED", "PAPERCLIP_TASK_DIRECTORY_RETENTION_ENABLED",
+      "HEARTBEAT_SCHEDULER_ENABLED", "PAPERCLIP_AUTH_RATE_LIMIT_ENABLED", "PAPERCLIP_ENABLE_COMPANY_DELETION",
+      "PAPERCLIP_CHAT_WEBHOOK_PUBLIC_URL", "PAPERCLIP_HIDDEN_SETTINGS", "PAPERCLIP_SETTING_DEFAULTS",
+      "TRUST_PROXY", "GNUPGHOME", "GIT_CONFIG_NOSYSTEM", "EXTRA_NOTE",
+    ].map(key => [key, "fixture"]));
+    const env = deploymentEnvironment(descriptor, {
+      ...approved, PAPERCLIP_MANAGED_CONFIG: "ambient", PAPERCLIP_AGENT_JWT_SECRET: "ambient",
+      PAPERCLIP_WORKSPACE_API_KEY: "ambient", NODE_OPTIONS: "ambient", UNRELATED: "ambient",
+    });
+    expect(env).toMatchObject({ ...approved, PAPERCLIP_MANAGED_CONFIG: raw });
+    expect(Object.values(env)).not.toContain("ambient");
+    writeFileSync(managedConfigFile, "invalid, possibly sensitive contents");
+    expect(() => deploymentEnvironment(descriptor, {})).toThrow(/^Cannot read deployment managed config JSON$/);
   });
   it("pins the agent API URL from the descriptor and ignores the ambient one", () => {
     const d = mkdtempSync(join(tmpdir(), "paperclip-credential-")); dirs.push(d);

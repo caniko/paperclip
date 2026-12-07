@@ -32,6 +32,7 @@ const project = identity.extend({
   fields: undefaulted(createProjectSchema.pick({ name: true, description: true, executionWorkspacePolicy: true })).strict(),
 }).strict();
 const agent = identity.extend({
+  skills: z.array(key).optional(),
   company: key,
   environment: key.nullable().optional(),
   /** Ordered environment keys tried when the agent's default lacks capacity. */
@@ -53,9 +54,23 @@ const routine = identity.extend({
     title: true, description: true, priority: true, concurrencyPolicy: true,
     catchUpPolicy: true,
   })).strict(),
-  schedule: createRoutineTriggerSchema.options[0].omit({ enabled: true }).extend({
+  schedule: createRoutineTriggerSchema.options[0].extend({
+    enabled: z.boolean().optional(),
     adopt: z.string().uuid().optional(),
   }).strict(),
+}).strict();
+
+const skill = identity.extend({
+  company: key,
+  fields: z.object({
+    key: z.string().max(128).regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/),
+    name: z.string().trim().min(1),
+    description: z.string().nullable().optional(),
+    markdown: z.string().min(1).optional(),
+    sourcePath: z.string().min(1).optional(),
+    metadata: z.record(z.string(), z.json()).optional(),
+  }).strict().refine(f => (f.markdown === undefined) !== (f.sourcePath === undefined),
+    "Declare exactly one of markdown or sourcePath"),
 }).strict();
 
 export const deploymentManifestSchema = z.object({
@@ -98,6 +113,12 @@ export const deploymentManifestSchema = z.object({
     fields: createProjectWorkspaceSchema.strict(),
   }).strict()).default({}),
   agents: z.record(key, agent).default({}),
+  skills: z.record(key, skill).default({}),
+  plugins: z.record(key, z.object({
+    pluginKey: z.string().trim().min(1),
+    enabled: z.boolean().optional(),
+    config: z.record(z.string(), z.json()).optional(),
+  }).strict()).default({}),
   routines: z.record(key, routine).default({}),
   taskBridges: z.record(key, z.object({
     agent: key, project: key, credential: key,
@@ -121,7 +142,7 @@ export const deploymentManifestSchema = z.object({
       }
     }
   }
-  for (const kind of ["projects", "agents", "routines"] as const) {
+  for (const kind of ["projects", "agents", "routines", "skills"] as const) {
     for (const [name, resource] of Object.entries(m[kind])) {
       if (!m.companies[resource.company]) issue([kind, name, "company"], "Unknown company key");
     }
@@ -129,7 +150,28 @@ export const deploymentManifestSchema = z.object({
   if (Object.values(m.environments).filter((e) => e.fields.driver === "local").length > 1) {
     issue(["environments"], "The instance has one local environment; declare it at most once");
   }
+  const skillKeys = new Set<string>();
+  for (const [name, skill] of Object.entries(m.skills)) {
+    const identity = `${skill.company}/${skill.fields.key}`;
+    if (skillKeys.has(identity)) issue(["skills", name, "fields", "key"], "Duplicate skill key in company");
+    skillKeys.add(identity);
+  }
+  const pluginKeys = new Set<string>();
+  for (const [name, plugin] of Object.entries(m.plugins)) {
+    if (pluginKeys.has(plugin.pluginKey)) issue(["plugins", name, "pluginKey"], "Duplicate plugin key");
+    pluginKeys.add(plugin.pluginKey);
+    if (plugin.config !== undefined && !Object.keys(m.companies).length) {
+      issue(["plugins", name, "config"], "Plugin config requires a declared company");
+    }
+  }
   for (const [name, a] of Object.entries(m.agents)) {
+    const attached = new Set<string>();
+    for (const skill of a.skills ?? []) {
+      if (m.skills[skill]?.company !== a.company || attached.has(skill)) {
+        issue(["agents", name, "skills"], "Skills must be distinct declared skills in the same company");
+      }
+      attached.add(skill);
+    }
     if (a.environment && !m.environments[a.environment]) {
       issue(["agents", name, "environment"], "Unknown environment key");
     }

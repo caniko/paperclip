@@ -1,3 +1,5 @@
+import { MissingDeploymentPluginError } from "./plugin-config.js";
+
 /** A bounded startup receipt for operator logs; never print exception messages or query text. */
 export function startupDiagnostic(error: unknown, phase: "configuration" | "serve" | "command"): string {
   let current: unknown = error;
@@ -5,6 +7,9 @@ export function startupDiagnostic(error: unknown, phase: "configuration" | "serv
   let code = "unclassified";
   for (let depth = 0; depth < 5 && current && typeof current === "object"; depth++) {
     const detail = current as { code?: unknown; cause?: unknown; deploymentStage?: unknown };
+    if (current instanceof MissingDeploymentPluginError) {
+      return `Paperclip declarative startup failed (phase=${phase}): a declared plugin is not installed. ${MissingDeploymentPluginError.remedy}`;
+    }
     if (typeof detail.deploymentStage === "string" && /^(?:manifest|credentials|database-preflight|encryption-check|operator-preflight|resource-preflight|operator-apply|resource-apply)$/.test(detail.deploymentStage)) {
       stage = detail.deploymentStage;
     }

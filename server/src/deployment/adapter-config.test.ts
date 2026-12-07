@@ -2,6 +2,18 @@ import { describe, expect, it } from "vitest";
 import { validateDeclaredAdapterConfig } from "./adapter-config.js";
 
 describe("native declaration adapter contracts", () => {
+  it.each(["gemini", "agy"])("accepts the Gemini %s CLI config and a runtime credential binding", cliFlavor => {
+    expect(() => validateDeclaredAdapterConfig("gemini_local", {
+      engine: "cli", cliFlavor, model: "gemini-3.8-flash", cwd: "/workspace", command: cliFlavor,
+      timeoutSec: 90, graceSec: 5, instructionsFilePath: "/workspace/AGENTS.md", env: { MODE: "test" }, extraArgs: ["--debug"],
+    }, { "env.GEMINI_API_KEY": "gemini" })).not.toThrow();
+  });
+
+  it.each([undefined, true, false])("accepts Codex useHostAuth=%s", useHostAuth => {
+    expect(() => validateDeclaredAdapterConfig("codex_local", {
+      engine: "cli", dangerouslyBypassApprovalsAndSandbox: false, useHostAuth,
+    }, {})).not.toThrow();
+  });
   it("accepts structured process arguments and environment credential bindings", () => {
     expect(() => validateDeclaredAdapterConfig("process", {
       command: "/run/current-system/sw/bin/worker", args: ["--once"], env: { MODE: "test" },
@@ -196,6 +208,14 @@ describe("native declaration adapter contracts", () => {
     ["codex_local", { engine: "cli", dangerouslyBypassApprovalsAndSandbox: false, networkScope: "open" }, {}],
     ["codex_local", { engine: "cli", dangerouslyBypassApprovalsAndSandbox: false, env: { OPENAI_API_KEY: "inline" } }, {}],
     ["codex_local", { engine: "cli", dangerouslyBypassApprovalsAndSandbox: false }, { "env.OPENAI_API_KEY": "provider" }],
+    ["codex_local", { engine: "cli", dangerouslyBypassApprovalsAndSandbox: false, useHostAuth: "true" }, {}],
+    ["gemini_local", { engine: "acp", cliFlavor: "gemini" }, {}],
+    ["gemini_local", { engine: "cli", cliFlavor: "unsupported" }, {}],
+    ["gemini_local", { engine: "cli", timeoutSec: -1 }, {}],
+    ["gemini_local", { engine: "cli", env: { GEMINI_API_KEY: "inline" } }, {}],
+    ["gemini_local", { engine: "cli", env: { MODEL_SETTINGS: '{"nested":{"token":"inline"}}' } }, {}],
+    ["gemini_local", { engine: "cli", env: { MODE: "test" } }, { "env.MODE": "conflict" }],
+    ["gemini_local", { engine: "cli" }, { "env.PAPERCLIP_AGENT_JWT_SECRET": "reserved" }],
     ["t3code_local", { provider: "claudeAgent" }, {}],
     ["t3code_local", { model: "claude-opus-5-5" }, {}],
     ["t3code_local", { command: "t3", worktree: "main" }, {}],
