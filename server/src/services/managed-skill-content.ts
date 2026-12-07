@@ -30,11 +30,12 @@ export type SkillContentPublication = {
 
 export function managedSkillContent(db: Db, packageDb: Db = db, storage?: StorageService) {
   const packages = skillPackageStore(packageDb, storage);
+  const reader = db === packageDb ? packages : skillPackageStore(db, storage, packageDb);
 
   async function read(companyId: string, skillId: string, versionId: string) {
-    const version = await packages.version(companyId, skillId, versionId);
+    const version = await reader.version(companyId, skillId, versionId);
     if (!version) throw notFound("Skill version not found");
-    return { version, files: await packages.versionFiles(version) };
+    return { version, files: await reader.versionFiles(version) };
   }
 
   async function prepare(companyId: string, files: CompanySkillVersionFileInventoryEntry[], signal?: AbortSignal): Promise<PreparedSkillContent> {

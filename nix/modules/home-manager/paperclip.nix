@@ -5,6 +5,7 @@
   ...
 }: let
   cfg = config.programs.paperclip;
+  inherit (import ./plugin-config-check.nix lib) checkManifest;
   runtimePath = lib.types.strMatching "^/[^[:space:]]+$";
   wrapperEnv = flag: vars: lib.mapAttrsToList
     (name: value: "${flag} ${name} ${lib.escapeShellArg value}")
@@ -89,6 +90,7 @@ in {
     deployments = lib.mkOption {
       type = lib.types.attrsOf (lib.types.attrsOf (pkgs.formats.json {}).type);
       default = {};
+      apply = lib.mapAttrs (_: checkManifest);
       description = ''
         Nonsecret native deployment manifests, keyed by a native resource key.
         Home Manager writes these declarations under XDG configuration. The

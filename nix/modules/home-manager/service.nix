@@ -6,6 +6,7 @@
 }: let
   cfg = config.services.paperclip;
   json = pkgs.formats.json {};
+  inherit (import ./plugin-config-check.nix lib) checkManifest isCredentialKey;
   runtimePath = lib.types.strMatching "^/[^[:space:]]+$";
   inherit (lib) types;
   option = type: default: description: lib.mkOption {inherit type default description;};
@@ -24,17 +25,15 @@
     toolActionSigning = cfg.signingSecrets.toolActionSigningSecretFile;
     agentJwt = cfg.signingSecrets.agentJwtSecretFile;
   };
-  healthBaseUrl =
-    if cfg.bind == "tailnet"
-    then cfg.localApiUrl
-    else let
-      host =
-        if cfg.bind != "custom"
-        then "127.0.0.1"
-        else if lib.hasInfix ":" cfg.host
-        then "[${cfg.host}]"
-        else cfg.host;
-    in "http://${host}:${toString cfg.port}";
+  defaultLocalApiUrl = let
+    host =
+      if cfg.bind != "custom" || lib.elem cfg.host ["" "0.0.0.0" "::"]
+      then "127.0.0.1"
+      else if lib.hasInfix ":" cfg.host
+      then "[${cfg.host}]"
+      else cfg.host;
+  in "http://${host}:${toString cfg.port}";
+  healthBaseUrl = if cfg.bind == "tailnet" then cfg.localApiUrl else defaultLocalApiUrl;
   moduleEnv = nonNull {
     PAPERCLIP_SECRETS_AWS_DEPLOYMENT_ID = cfg.secrets.awsSecretsManager.deploymentId;
     PAPERCLIP_SECRETS_AWS_KMS_KEY_ID = cfg.secrets.awsSecretsManager.kmsKeyId;
@@ -66,31 +65,38 @@
     PAPERCLIP_SETTING_DEFAULTS =
       if cfg.settingDefaults == null then null else builtins.toJSON cfg.settingDefaults;
   };
-  reservedEnv = [
-    "PORT"
-    "HOST"
-    "PAPERCLIP_BIND"
-    "PAPERCLIP_BIND_HOST"
-    "PAPERCLIP_PORT"
-    "PAPERCLIP_HOST"
-    "PAPERCLIP_CONFIG"
-    "PAPERCLIP_HOME"
-    "PAPERCLIP_INSTANCE_ID"
-    "PAPERCLIP_DEPLOYMENT_MODE"
-    "PAPERCLIP_DEPLOYMENT_EXPOSURE"
-    "PAPERCLIP_MANAGED_CONFIG"
-    "PAPERCLIP_DECLARATIVE_MANAGED_CONFIG"
-    "PAPERCLIP_AUTH_PUBLIC_BASE_URL"
-    "PAPERCLIP_AUTH_BASE_URL_MODE"
-    "PAPERCLIP_AUTH_DISABLE_SIGN_UP"
-    "PAPERCLIP_MIGRATION_AUTO_APPLY"
-    "PAPERCLIP_MIGRATION_PROMPT"
-    "DATABASE_URL"
-    "DATABASE_MIGRATION_URL"
-    "BETTER_AUTH_URL"
-    "BETTER_AUTH_BASE_URL"
-    "BETTER_AUTH_SECRET"
+  # Mirror explicitEnvironmentName in server/src/deployment/runtime.ts.
+  inheritedEnvironment = [
+    "PATH" "HOME" "LANG" "LC_ALL" "TZ" "TMPDIR" "XDG_RUNTIME_DIR" "XDG_CONFIG_HOME"
+    "XDG_DATA_HOME" "XDG_STATE_HOME" "XDG_CACHE_HOME" "LD_LIBRARY_PATH" "SSL_CERT_FILE" "NIX_SSL_CERT_FILE"
   ];
+  explicitOperationalEnvironment =
+    "PAPERCLIP_(LOG_LEVEL|SERVER_METRICS|AUTH_RATE_LIMIT_ENABLED|ENABLE_COMPANY_DELETION|CHAT_WEBHOOK_PUBLIC_URL|HIDDEN_SETTINGS|SETTING_DEFAULTS|BUNDLED_PLUGIN_ROOT)"
+    + "|(PAPERCLIP_(GIT_RESTORE_POINTS?|WORKSPACE|GIT_CACHE_EXPIRATION|GIT_BASE_EXPIRATION|SKILL_VERSION|NATIVE_HARNESS_BACKUP|TASK_DIRECTORY)|HEARTBEAT_SCHEDULER|GIT_CONFIG)_[A-Z0-9_]+";
+  nonSecretAwsEnvironment = ["PAPERCLIP_SECRETS_AWS_DEPLOYMENT_ID" "PAPERCLIP_SECRETS_AWS_KMS_KEY_ID" "AWS_REGION"];
+  isExplicitEnvName = name: let
+    lower = lib.toLower name;
+    fileName = builtins.match "(.*)[_-](file|path)" lower;
+    secret =
+      isCredentialKey (if fileName == null then lower else builtins.head fileName)
+      || builtins.match ".*(secret|token|password|passwd|cookie|credential).*" lower != null
+      || builtins.match "(.*_)?key.*" lower != null
+      || builtins.match "(.*_)?jwt(_.*)?" lower != null;
+    reserved =
+      "port|host|paperclip_bind.*|paperclip_port|paperclip_(declarative_)?managed_config"
+      + "|database_url.*|better_auth_.*|aws_(access_key_id|secret_access_key|session_token)(_.*)?";
+    restricted = "(paperclip_|database_|node_|ld_|dyld_|bash_func_).*|bash_env|env";
+  in
+    builtins.match "[A-Za-z_][A-Za-z0-9_]*" name != null
+    && builtins.match reserved lower == null
+    && (
+      lib.elem name nonSecretAwsEnvironment
+      || (!secret && (
+        lib.elem name inheritedEnvironment
+        || builtins.match explicitOperationalEnvironment name != null
+        || builtins.match restricted lower == null
+      ))
+    );
   envValue = value: lib.replaceStrings ["%"] ["%%"] (
     if builtins.isBool value then lib.boolToString value else toString value
   );
@@ -295,7 +301,15 @@ in {
       toolActionSigningSecretFile = optional runtimePath "Protected runtime file holding the tool-action signing secret.";
       agentJwtSecretFile = optional runtimePath "Protected runtime file holding the agent JWT signing secret.";
     } "Runtime signing credentials.";
-    extraEnv = option (types.attrsOf types.str) {} "Extra nonsecret systemd environment variables. These take precedence over generated variables with the same name.";
+    extraEnv = lib.mkOption {
+      type = types.attrsOf types.str;
+      default = {};
+      apply = env:
+        assert lib.assertMsg (lib.all isExplicitEnvName (lib.attrNames env))
+        "Paperclip extraEnv names must be valid environment variable names and must not declare credentials or reserved runtime variables.";
+        env;
+      description = "Extra nonsecret systemd environment variables. These take precedence over generated variables with the same name.";
+    };
     serviceConfig = option (types.attrsOf types.anything) {} "Overrides for the systemd Service section. Use extraEnv for Environment.";
     serverMetrics = optional types.bool "Override whether the server collects metrics.";
     gitRestorePoints = group {
@@ -341,7 +355,7 @@ in {
     };
     localApiUrl = lib.mkOption {
       type = lib.types.str;
-      default = "http://127.0.0.1:${toString cfg.port}";
+      default = defaultLocalApiUrl;
       description = "API URL that local agents and runners receive as PAPERCLIP_API_URL, independent of publicBaseUrl.";
     };
     executionProfile = lib.mkOption {
@@ -370,6 +384,7 @@ in {
           owner = cfg.instance;
           companies = {};
         };
+      apply = checkManifest;
       description = "Native resource declarations reconciled before the listener opens.";
     };
     credentialFiles = lib.mkOption {
@@ -522,18 +537,6 @@ in {
       {
         assertion = cfg.storage.provider != "s3" || (cfg.storage.s3.bucket != null && cfg.storage.s3.bucket != "");
         message = "Paperclip S3 storage requires a nonempty storage.s3.bucket.";
-      }
-      {
-        assertion = lib.all (name: builtins.match "^[A-Za-z_][A-Za-z0-9_]*$" name != null) (lib.attrNames cfg.extraEnv);
-        message = "Paperclip extraEnv names must match ^[A-Za-z_][A-Za-z0-9_]*$.";
-      }
-      {
-        assertion = lib.all (name: !(lib.elem name reservedEnv)) (lib.attrNames cfg.extraEnv);
-        message = "Paperclip extraEnv cannot override reserved listener, deployment, database, or authentication variables.";
-      }
-      {
-        assertion = lib.all (name: builtins.match ".*(SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_KEY|API_KEY|ACCESS_KEY|CREDENTIAL).*" (lib.toUpper name) == null) (lib.attrNames cfg.extraEnv);
-        message = "Paperclip extraEnv cannot contain credential-shaped names. Use credentialFiles, signingSecrets, or another runtime credential file option.";
       }
     ];
     xdg.configFile."paperclip/${cfg.instance}/deployment.json".source = descriptor;

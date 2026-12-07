@@ -342,8 +342,9 @@ export function assertAtlasEnvironment(binding: AtlasAdmission, environment: Env
       config.username !== binding.username || config.remoteWorkspacePath !== binding.remoteWorkspacePath ||
       config.knownHosts !== knownHosts || config.strictHostKeyChecking !== true || config.privateKeyCredential !== binding.privateKeyCredential ||
       (config.workspaceRealizationMode !== undefined && config.workspaceRealizationMode !== "copy") ||
+      (config.useHostAuth !== undefined && config.useHostAuth !== false) ||
       Object.entries(config).some(([key, value]) => ![
-        "host", "port", "username", "remoteWorkspacePath", "knownHosts", "strictHostKeyChecking", "privateKeyCredential", "workspaceRealizationMode", "capacity",
+        "host", "port", "username", "remoteWorkspacePath", "knownHosts", "strictHostKeyChecking", "privateKeyCredential", "workspaceRealizationMode", "capacity", "useHostAuth",
       ].includes(key) && value != null)) {
     throw forbidden("Atlas SSH environment is unavailable or differs from the controller pin");
   }

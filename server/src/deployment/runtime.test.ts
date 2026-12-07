@@ -11,6 +11,9 @@ import { getManagedInstanceConfig } from "../services/managed-config.js";
 import { isCloudManagedInstance } from "../services/cloud-instance.js";
 import { managedPluginEnabledCompanies, managedPluginWorkerEnvGrant } from "../services/managed-plugin-worker-env.js";
 import { createLocalAgentJwt, verifyLocalAgentJwt } from "../agent-auth-jwt.js";
+import { loadConfig } from "../config.js";
+import { resolveDecisionSigningSecret } from "../services/decision-signing.js";
+import { resolveToolActionSigningSecret } from "../services/tool-content-guards.js";
 
 const dirs: string[] = [];
 afterEach(() => dirs.splice(0).forEach((d) => rmSync(d, { recursive: true, force: true })));
@@ -63,25 +66,41 @@ describe("declarative startup credentials", () => {
       DATABASE_URL: "ambient", DATABASE_MIGRATION_URL: "ambient",
       PAPERCLIP_DECISION_SIGNING_SECRET: "ambient", PAPERCLIP_TOOL_ACTION_SIGNING_SECRET: "ambient", PAPERCLIP_AGENT_JWT_SECRET: "ambient",
     });
-    expect(env).toMatchObject({
-      DATABASE_URL: "disposable-database-credential-fixture-at-least-32",
-      DATABASE_MIGRATION_URL: "disposable-migration-credential-fixture-at-least-32",
-      PAPERCLIP_DECISION_SIGNING_SECRET: "disposable-decisionSigning-credential-fixture-at-least-32",
-      PAPERCLIP_TOOL_ACTION_SIGNING_SECRET: "disposable-toolActionSigning-credential-fixture-at-least-32",
-    });
-    expect(env).not.toHaveProperty("PAPERCLIP_AGENT_JWT_SECRET");
+    const child = spawnSync(process.execPath, ["-e", "process.stdout.write(JSON.stringify(process.env))"],
+      { env, encoding: "utf8" });
+    expect(child.status).toBe(0);
+    for (const name of ["DATABASE_URL", "DATABASE_MIGRATION_URL", "PAPERCLIP_DECISION_SIGNING_SECRET",
+      "PAPERCLIP_TOOL_ACTION_SIGNING_SECRET", "PAPERCLIP_AGENT_JWT_SECRET", "BETTER_AUTH_SECRET"]) {
+      expect(JSON.parse(child.stdout)).not.toHaveProperty(name);
+    }
+    expect(child.stdout).not.toContain("credential-fixture");
+    try {
+      vi.stubEnv("PAPERCLIP_DECLARATIVE", "true");
+      expect(loadConfig(null)).toMatchObject({
+        databaseUrl: "disposable-database-credential-fixture-at-least-32",
+        databaseMigrationUrl: "disposable-migration-credential-fixture-at-least-32",
+      });
+      expect(resolveDecisionSigningSecret()).toBe("disposable-decisionSigning-credential-fixture-at-least-32");
+      expect(resolveToolActionSigningSecret()).toBe("disposable-toolActionSigning-credential-fixture-at-least-32");
+    } finally {
+      vi.unstubAllEnvs();
+    }
     chmodSync(serverCredentials.agentJwt, 0o644);
     expect(() => deploymentEnvironment(descriptor, {})).toThrow("publicly readable");
   });
 
-  it("rejects a JWT secret shorter than 32 characters after trimming", () => {
-    const home = mkdtempSync(join(tmpdir(), "paperclip-jwt-preflight-")); dirs.push(home);
-    const agentJwt = join(home, "jwt");
+  it.each([
+    ["agentJwt", "Agent JWT"],
+    ["decisionSigning", "Decision"],
+    ["toolActionSigning", "Tool action"],
+  ] as const)("checks the trimmed minimum for %s", (credential, label) => {
+    const home = mkdtempSync(join(tmpdir(), "paperclip-signing-preflight-")); dirs.push(home);
+    const file = join(home, "signing-key");
     const descriptor = { version: 1 as const, home, instance: "one", configFile: "/config.json",
-      credentialFiles: {}, serverCredentials: { agentJwt } };
-    writeFileSync(agentJwt, `  ${"a".repeat(31)}\n`, { mode: 0o600 });
-    expect(() => deploymentEnvironment(descriptor, {})).toThrow("Agent JWT signing secret must contain at least 32 characters");
-    writeFileSync(agentJwt, `  ${"a".repeat(32)}\n`);
+      credentialFiles: {}, serverCredentials: { [credential]: file } };
+    writeFileSync(file, `  ${"a".repeat(31)}\n`, { mode: 0o600 });
+    expect(() => deploymentEnvironment(descriptor, {})).toThrow(`${label} signing secret must contain at least 32 characters`);
+    writeFileSync(file, `  ${"a".repeat(32)}\n`);
     expect(() => deploymentEnvironment(descriptor, {})).not.toThrow();
   });
 
@@ -128,6 +147,8 @@ describe("declarative startup credentials", () => {
       "PAPERCLIP_AGENT_JWT_SECRET", "MY_API_KEY_FILE", "LOGIN_SECRET_CUSTOM_SUFFIX", "AWS_SECRET_ACCESS_KEY",
       "AWS_ACCESS_KEY_ID", "AWS_SESSION_TOKEN", "DATABASE_URL", "DATABASE_URL_READONLY", "BETTER_AUTH_TRUSTED_ORIGINS",
       "S3_ACCESS_KEY_ID", "GIT_CONFIG_ACCESS_KEYS", "ACCESS_KEY",
+      "SESSION_COOKIE", "SESSION_COOKIE_JAR", "PAPERCLIP_WORKSPACE_COOKIE_NAME", "MY_KEY_FILE", "PAPERCLIP_UNKNOWN",
+      "MY_PASSWORD_FILE", "MY_CREDENTIAL_FILE", "MY_TOKEN_CACHE",
       "PORT", "HOST", "PAPERCLIP_BIND", "PAPERCLIP_BIND_HOST", "PAPERCLIP_PORT", "PAPERCLIP_WORKSPACE_API_KEY"]) {
       expect(deploymentDescriptorSchema.safeParse({ ...base, extraEnv: [name] }).success).toBe(false);
     }
@@ -137,6 +158,7 @@ describe("declarative startup credentials", () => {
       "PAPERCLIP_GIT_BASE_EXPIRATION_ENABLED", "PAPERCLIP_SKILL_VERSION_RETENTION_ENABLED",
       "PAPERCLIP_NATIVE_HARNESS_BACKUP_EXPIRATION_ENABLED", "PAPERCLIP_TASK_DIRECTORY_RETENTION_ENABLED",
       "HEARTBEAT_SCHEDULER_ENABLED", "PAPERCLIP_AUTH_RATE_LIMIT_ENABLED", "PAPERCLIP_ENABLE_COMPANY_DELETION",
+      "PAPERCLIP_LOG_LEVEL",
       "PAPERCLIP_CHAT_WEBHOOK_PUBLIC_URL", "PAPERCLIP_HIDDEN_SETTINGS", "PAPERCLIP_SETTING_DEFAULTS",
       "TRUST_PROXY", "GNUPGHOME", "GIT_CONFIG_NOSYSTEM", "EXTRA_NOTE",
       "PAPERCLIP_SECRETS_AWS_DEPLOYMENT_ID", "PAPERCLIP_SECRETS_AWS_KMS_KEY_ID", "AWS_REGION",
@@ -155,7 +177,7 @@ describe("declarative startup credentials", () => {
     expect(managedPluginEnabledCompanies("paperclip.kubernetes-sandbox-provider", env)).toEqual([companyId]);
     expect(Object.values(env)).not.toContain("ambient");
     writeFileSync(managedConfigFile, "invalid, possibly sensitive contents");
-    expect(() => deploymentEnvironment(descriptor, {})).toThrow(/^Cannot read deployment managed config JSON$/);
+    expect(() => deploymentEnvironment(descriptor, {})).toThrow("does not match the managed config contract");
   });
   it("rejects app and migration connection credentials for embedded PostgreSQL", () => {
     const home = mkdtempSync(join(tmpdir(), "paperclip-embedded-descriptor-")); dirs.push(home);

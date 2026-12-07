@@ -6,7 +6,7 @@ import {
 import { loadConfig } from "../config.js";
 import { embeddedDeploymentIdentity, readJson, type DeploymentDescriptor } from "./runtime.js";
 import { reconcileDeployment } from "./reconcile.js";
-import { publishDeploymentBindings } from "./startup.js";
+import { assertDeploymentDatabaseBeforeMigrations, publishDeploymentBindings } from "./startup.js";
 
 const startup = channel("paperclip.deployment.startup");
 
@@ -15,6 +15,8 @@ export async function deploymentCommand(command: "plan" | "apply" | "check", des
   startup.publish({ phase: "database-preflight" });
   const config = loadConfig();
   const apply = command === "apply";
+  const manifest = descriptor.manifestFile ? readJson(descriptor.manifestFile)
+    : { version: 1, owner: descriptor.instance, companies: {} };
   let stop: (() => Promise<void>) | undefined;
   let release: (() => Promise<void>) | undefined;
   let db: ReturnType<typeof createDb> | undefined;
@@ -38,13 +40,13 @@ export async function deploymentCommand(command: "plan" | "apply" | "check", des
     const migrationUrl = config.databaseMigrationUrl ?? url;
     await assertSameDeploymentDatabase(url, migrationUrl);
     await assertDeploymentSchemaCompatible(migrationUrl);
-    if (apply) await applyPendingMigrations(migrationUrl);
-    else if ((await inspectMigrations(migrationUrl)).status !== "upToDate") {
+    db = createDb(url);
+    if (apply) {
+      await assertDeploymentDatabaseBeforeMigrations(db, { descriptor, manifest });
+      await applyPendingMigrations(migrationUrl);
+    } else if ((await inspectMigrations(migrationUrl)).status !== "upToDate") {
       throw new Error("Database requires migrations; plan and check never migrate");
     }
-    db = createDb(url);
-    const manifest = descriptor.manifestFile ? readJson(descriptor.manifestFile)
-      : { version: 1, owner: descriptor.instance, companies: {} };
     startup.publish({ phase: "reconciliation" });
     const result = await reconcileDeployment(db, manifest, { apply, descriptor, config, singleOwner: true });
     if (apply) await publishDeploymentBindings(descriptor, result);

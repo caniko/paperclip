@@ -18,8 +18,9 @@ function readStartupDeclaration() {
 }
 
 /** Under the startup lease, refuse a foreign database even if it would otherwise be migrated. */
-export async function assertDeploymentDatabaseBeforeMigrations(db: Db) {
-  const { descriptor, manifest } = readStartupDeclaration();
+export async function assertDeploymentDatabaseBeforeMigrations(
+  db: Db, { descriptor, manifest } = readStartupDeclaration(),
+) {
   const { owner } = deploymentManifestSchema.parse(manifest);
   const [tables] = await db.execute<{ identity: boolean; ledger: boolean }>(sql`
     select to_regclass('instance_settings') is not null as identity,

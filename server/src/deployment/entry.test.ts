@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import { createServer } from "node:net";
 import { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import {
   agents,
@@ -21,6 +21,8 @@ import {
   deploymentResources,
   instanceSettings,
   plugins,
+  applyPendingMigrations,
+  inspectMigrations,
   closeRegisteredClients,
   ensurePostgresDatabase,
   runDatabaseBackup,
@@ -194,8 +196,26 @@ it.each([
   if (ledgerOwner) {
     await db.insert(deploymentResources).values({ owner: ledgerOwner, kind: "company", key: "foreign", resourceId: adoptedCompanyId, fields: {} });
   }
+  const migration = "0525_deployment_skill_preference_guard.sql";
+  const originalGuard = readFileSync(new URL("../../../packages/db/src/migrations/0521_sweet_titanium_man.sql", import.meta.url), "utf8")
+    .split("--> statement-breakpoint").find(statement => statement.includes("CREATE FUNCTION paperclip_deployment_guard()"))!;
+  await db.execute(sql.raw(originalGuard.replace("CREATE FUNCTION", "CREATE OR REPLACE FUNCTION")));
+  const readGuard = async () => (await db.execute<{ definition: string }>(
+    sql`select pg_get_functiondef('paperclip_deployment_guard()'::regprocedure) as definition`,
+  ))[0].definition;
+  const guardBefore = await readGuard();
+  await db.execute(sql`delete from drizzle.__drizzle_migrations where hash = ${
+    createHash("sha256").update(readFileSync(new URL(`../../../packages/db/src/migrations/${migration}`, import.meta.url))).digest("hex")
+  }`);
   vi.stubEnv("PAPERCLIP_DEPLOYMENT_FILE", descriptorFile);
   try {
+    const pending = await inspectMigrations(database.connectionString);
+    expect(pending).toMatchObject({ status: "needsMigrations", pendingMigrations: expect.arrayContaining([migration]) });
+    const offline = await command("apply");
+    expect(offline.code).toBe(1);
+    expect(offline.stderr).toContain(error);
+    expect(await inspectMigrations(database.connectionString)).toEqual(pending);
+    expect(await readGuard()).toBe(guardBefore);
     await expect(reconcileDeploymentOnStartup(db, config, bundles)).rejects.toThrow(error);
     expect(await db.select().from(plugins).where(eq(plugins.pluginKey, bundle.manifest.id))).toEqual([]);
     if (instance !== "entry") {
@@ -208,6 +228,43 @@ it.each([
     vi.unstubAllEnvs();
     await db.delete(instanceSettings).where(eq(instanceSettings.singletonKey, "deployment"));
     if (ledgerOwner) await db.delete(deploymentResources).where(eq(deploymentResources.owner, ledgerOwner));
+    await applyPendingMigrations(database.connectionString);
+  }
+  expect(await readGuard()).not.toBe(guardBefore);
+});
+
+it.each([
+  ["plan", "v"],
+  ["check", "plugins"],
+  ["apply", "catalogVersion"],
+  ["serve", "mode"],
+])("refuses %s before database preflight when managed config omits %s", async (name, field) => {
+  const original = readFileSync(managedConfigFile, "utf8");
+  const invalid = JSON.parse(original);
+  if (field === "plugins") invalid.plugins = {};
+  else delete invalid[field];
+  writeFileSync(managedConfigFile, JSON.stringify(invalid));
+  try {
+    const failed = await command(name);
+    expect(failed.code).toBe(1);
+    expect(failed.stderr).toContain("does not match the managed config contract");
+    expect(failed.stderr).not.toMatch(/database-preflight|command-import/);
+  } finally {
+    writeFileSync(managedConfigFile, original);
+  }
+});
+
+it("refuses declared agent credentials with an external secret provider before database preflight", async () => {
+  const file = join(root, "config.json");
+  const original = readFileSync(file, "utf8");
+  writeFileSync(file, JSON.stringify({ ...JSON.parse(original), secrets: { provider: "aws_secrets_manager" } }));
+  try {
+    const failed = await command("apply");
+    expect(failed.code).toBe(1);
+    expect(failed.stderr).toContain("Declared agent credentials require secrets.provider to be local_encrypted");
+    expect(failed.stderr).not.toContain("database-preflight");
+  } finally {
+    writeFileSync(file, original);
   }
 });
 

@@ -92,8 +92,9 @@ describe("agent local JWT", () => {
     expect(verifyLocalAgentJwt("abc.def.ghi")).toBeNull();
   });
 
-  it("falls back to BETTER_AUTH_SECRET when PAPERCLIP_AGENT_JWT_SECRET is absent", () => {
-    delete process.env[secretEnv];
+  it.each([undefined, "", " \t "])("falls back to BETTER_AUTH_SECRET for PAPERCLIP_AGENT_JWT_SECRET=%j", (secret) => {
+    if (secret === undefined) delete process.env[secretEnv];
+    else process.env[secretEnv] = secret;
     process.env[betterAuthSecretEnv] = "fallback-secret";
     vi.setSystemTime(new Date("2026-01-01T00:00:00.000Z"));
     const token = createLocalAgentJwt("agent-1", "company-1", "claude_local", "run-1");
@@ -106,6 +107,9 @@ describe("agent local JWT", () => {
       adapter_type: "claude_local",
       run_id: "run-1",
     });
+    process.env[secretEnv] = "fallback-secret";
+    delete process.env[betterAuthSecretEnv];
+    expect(verifyLocalAgentJwt(token!)?.sub).toBe("agent-1");
   });
 
   it("rejects expired tokens", () => {

@@ -5,6 +5,7 @@ import { z } from "zod";
 import { readT3Options, T3_OPTIONS_INVALID } from "@paperclipai/adapter-t3code-local/options";
 import { paperclipConfigSchema, deploymentManifestSchema, instanceGeneralSettingsSchema } from "@paperclipai/shared";
 import { SECRET_PAYLOAD_KEY_RE } from "../redaction.js";
+import { parseManagedConfigEnv } from "../services/managed-config.js";
 import { readDeploymentCredential as readCredential } from "./credentials.js";
 export { readDeploymentCredential as readCredential } from "./credentials.js";
 
@@ -88,11 +89,11 @@ const inheritedEnvironment = [
   "PATH", "HOME", "LANG", "LC_ALL", "TZ", "TMPDIR", "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME",
   "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "LD_LIBRARY_PATH", "SSL_CERT_FILE", "NIX_SSL_CERT_FILE",
 ];
-const explicitOperationalEnvironment = /^(?:PAPERCLIP_(?:SERVER_METRICS|AUTH_RATE_LIMIT_ENABLED|ENABLE_COMPANY_DELETION|CHAT_WEBHOOK_PUBLIC_URL|HIDDEN_SETTINGS|SETTING_DEFAULTS|BUNDLED_PLUGIN_ROOT)|(?:PAPERCLIP_(?:GIT_RESTORE_POINTS?|WORKSPACE|GIT_CACHE_EXPIRATION|GIT_BASE_EXPIRATION|SKILL_VERSION|NATIVE_HARNESS_BACKUP|TASK_DIRECTORY)|HEARTBEAT_SCHEDULER|GIT_CONFIG)_[A-Z0-9_]+)$/;
+const explicitOperationalEnvironment = /^(?:PAPERCLIP_(?:LOG_LEVEL|SERVER_METRICS|AUTH_RATE_LIMIT_ENABLED|ENABLE_COMPANY_DELETION|CHAT_WEBHOOK_PUBLIC_URL|HIDDEN_SETTINGS|SETTING_DEFAULTS|BUNDLED_PLUGIN_ROOT)|(?:PAPERCLIP_(?:GIT_RESTORE_POINTS?|WORKSPACE|GIT_CACHE_EXPIRATION|GIT_BASE_EXPIRATION|SKILL_VERSION|NATIVE_HARNESS_BACKUP|TASK_DIRECTORY)|HEARTBEAT_SCHEDULER|GIT_CONFIG)_[A-Z0-9_]+)$/;
 const nonSecretAwsEnvironment = ["PAPERCLIP_SECRETS_AWS_DEPLOYMENT_ID", "PAPERCLIP_SECRETS_AWS_KMS_KEY_ID", "AWS_REGION"];
 const reservedEnvironment = /^(?:PORT$|HOST$|PAPERCLIP_BIND|PAPERCLIP_PORT$|PAPERCLIP_(?:DECLARATIVE_)?MANAGED_CONFIG$|DATABASE_URL|BETTER_AUTH_|AWS_(?:ACCESS_KEY_ID|SECRET_ACCESS_KEY|SESSION_TOKEN)(?:_|$))/i;
 const secretEnvironment = (name: string) => SECRET_PAYLOAD_KEY_RE.test(name.replace(/[_-](?:FILE|PATH)$/i, ""))
-  || /SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_KEY|API_KEY|ACCESS_KEY|CREDENTIAL/i.test(name)
+  || /SECRET|TOKEN|PASSWORD|PASSWD|COOKIE|CREDENTIAL|(?:^|_)KEY/i.test(name)
   || /(?:^|_)JWT(?:_|$)/i.test(name);
 const explicitEnvironmentName = z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/).refine(name =>
   !reservedEnvironment.test(name) && (nonSecretAwsEnvironment.includes(name) || (!secretEnvironment(name)
@@ -154,9 +155,15 @@ export class UnqualifiedRemoteExecutionError extends Error {
 const publicDeploymentErrors = {
   archivedSchedule: "Cannot reconcile an archived schedule trigger; restore it before declaring it",
   pinnedAtlasSkills: "Declared skills are unsupported for pinned Atlas agents",
+  pinnedAtlasHostAuth: "Pinned Atlas SSH environments require useHostAuth to be false or omitted",
+  attachedSkill: "Cannot adopt a source-owned skill; detach it from its source or adopt a local copy",
+  agentCredentialProvider: "Declared agent credentials require secrets.provider to be local_encrypted",
+  invalidManagedConfig: "Cannot read deployment managed config JSON or it does not match the managed config contract",
   missingM3SigningKey: "Pinned M3 admissions require m3AdmissionPrivateKeyFile",
   invalidM3SigningKey: "Pinned M3 could not read a protected Ed25519 admission private key file",
   shortAgentJwt: "Agent JWT signing secret must contain at least 32 characters",
+  shortDecisionSigning: "Decision signing secret must contain at least 32 characters",
+  shortToolActionSigning: "Tool action signing secret must contain at least 32 characters",
   instanceMismatch: "Database belongs to another deployment instance",
   ownerMismatch: "Deployment owner changed; an explicit ownership handoff is required",
 } as const;
@@ -174,7 +181,8 @@ export function assertDeploymentIdentity(
   if (owner !== undefined && general?.owner && general.owner !== owner) throw new DeploymentPolicyError("ownerMismatch");
 }
 
-let serverCredentials: Partial<Record<"auth" | "oidc" | "database" | "migration" | "agentJwt", string>> = {};
+type ControllerCredential = "auth" | "oidc" | "database" | "migration" | "agentJwt" | "decisionSigning" | "toolActionSigning";
+let serverCredentials: Partial<Record<ControllerCredential, string>> = {};
 export function deploymentServerCredential(name: keyof typeof serverCredentials) {
   return process.env.PAPERCLIP_DECLARATIVE === "true" ? serverCredentials[name] : undefined;
 }
@@ -204,6 +212,15 @@ export function validateDeploymentConfig(raw: unknown) {
   return parsed.data;
 }
 
+export function assertDeclaredAgentCredentialProvider(
+  manifest: z.output<typeof deploymentManifestSchema>, provider: string | undefined,
+) {
+  if (provider !== undefined && provider !== "local_encrypted"
+    && Object.values(manifest.agents).some(agent => Object.keys(agent.credentials).length > 0)) {
+    throw new DeploymentPolicyError("agentCredentialProvider");
+  }
+}
+
 export function loadDeploymentDescriptor(file: string): DeploymentDescriptor {
   const parsed = deploymentDescriptorSchema.safeParse(readJson(file));
   if (!parsed.success) {
@@ -221,8 +238,10 @@ export function loadDeploymentDescriptor(file: string): DeploymentDescriptor {
     throw new Error("Atlas SSH requires authenticated Board access");
   }
   if (config.database.connectionString) throw new Error("Database connections must use runtime credential files");
-  if (descriptor.manifestFile && !deploymentManifestSchema.safeParse(readJson(descriptor.manifestFile)).success) {
-    throw new Error("Invalid deployment manifest");
+  if (descriptor.manifestFile) {
+    const manifest = deploymentManifestSchema.safeParse(readJson(descriptor.manifestFile));
+    if (!manifest.success) throw new Error("Invalid deployment manifest");
+    assertDeclaredAgentCredentialProvider(manifest.data, config.secrets?.provider);
   }
   if (!descriptor.serverCredentials.auth) {
     throw new Error("Deployment requires a signing credential for authentication and scoped agent tokens");
@@ -264,32 +283,28 @@ export function deploymentEnvironment(d: DeploymentDescriptor, inherited: NodeJS
   if (d.apiUrl) env.PAPERCLIP_API_URL = d.apiUrl;
   if (d.managedConfigFile) {
     try {
-      const managedConfig = readFileSync(d.managedConfigFile, "utf8");
-      JSON.parse(managedConfig);
-      env.PAPERCLIP_DECLARATIVE_MANAGED_CONFIG = managedConfig;
+      env.PAPERCLIP_DECLARATIVE_MANAGED_CONFIG = readFileSync(d.managedConfigFile, "utf8");
+      parseManagedConfigEnv(env);
     } catch {
-      throw new Error("Cannot read deployment managed config JSON");
+      throw new DeploymentPolicyError("invalidManagedConfig");
     }
   }
-  serverCredentials = {};
+  const credentials: typeof serverCredentials = {};
   for (const name of ["auth", "oidc", "database", "migration"] as const) {
     const file = d.serverCredentials[name];
-    if (file) serverCredentials[name] = readCredential(file).trimEnd();
+    if (file) credentials[name] = readCredential(file).trimEnd();
   }
-  if (serverCredentials.auth && serverCredentials.auth.length < 32) throw new Error("Authentication signing secret must contain at least 32 characters");
-  if (d.serverCredentials.agentJwt) {
-    const secret = readCredential(d.serverCredentials.agentJwt).trim();
-    if (secret.length < 32) throw new DeploymentPolicyError("shortAgentJwt");
-    serverCredentials.agentJwt = secret;
-  }
-  if (serverCredentials.database) env.DATABASE_URL = serverCredentials.database;
-  if (serverCredentials.migration) env.DATABASE_MIGRATION_URL = serverCredentials.migration;
-  for (const [name, variable] of [
-    ["decisionSigning", "PAPERCLIP_DECISION_SIGNING_SECRET"],
-    ["toolActionSigning", "PAPERCLIP_TOOL_ACTION_SIGNING_SECRET"],
+  if (credentials.auth && credentials.auth.length < 32) throw new Error("Authentication signing secret must contain at least 32 characters");
+  for (const [name, policy] of [
+    ["agentJwt", "shortAgentJwt"],
+    ["decisionSigning", "shortDecisionSigning"],
+    ["toolActionSigning", "shortToolActionSigning"],
   ] as const) {
     const file = d.serverCredentials[name];
-    if (file) env[variable] = readCredential(file).trimEnd();
+    if (!file) continue;
+    const secret = readCredential(file).trim();
+    if (secret.length < 32) throw new DeploymentPolicyError(policy);
+    credentials[name] = secret;
   }
   if (d.serverCredentials.encryption) {
     readCredential(d.serverCredentials.encryption);
@@ -319,6 +334,7 @@ export function deploymentEnvironment(d: DeploymentDescriptor, inherited: NodeJS
     credentialFiles: Object.freeze({ ...d.credentialFiles }),
     ...(m3AdmissionPrivateKeyFile ? { m3AdmissionPrivateKeyFile } : {}),
   }) : null;
+  serverCredentials = credentials;
   return env;
 }
 

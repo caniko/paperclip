@@ -7,8 +7,8 @@ import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import { createHash, randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { createDb, startEmbeddedPostgresTestDatabase, deploymentResources, agents, companies, projects, companyMemberships, companySecrets, companySecretVersions, budgetPolicies, authAccounts, routines, routineTriggers, agentApiKeys, boardApiKeys, authUsers, acquireDeploymentLease, assertDeploymentSchemaCompatible, activityLog } from "@paperclipai/db";
-import { companySkills, companySkillVersions, pluginConfig, plugins } from "@paperclipai/db";
-import { readPaperclipSkillSyncPreference } from "@paperclipai/adapter-utils/server-utils";
+import { companySkills, companySkillSourceEntries, companySkillSources, companySkillVersions, pluginConfig, plugins } from "@paperclipai/db";
+import { readPaperclipSkillSyncPreference, writePaperclipSkillSyncPreference } from "@paperclipai/adapter-utils/server-utils";
 import { reconcileDeployment } from "./reconcile.js";
 import { loadConfig } from "../config.js";
 import { secretService } from "../services/secrets.js";
@@ -18,6 +18,7 @@ import { findServerAdapter } from "../adapters/registry.js";
 import { projectWorkspaces, environments } from "@paperclipai/db";
 import { resolveEnvironmentDriverConfigForRuntime } from "../services/environment-config.js";
 import { environmentService } from "../services/environments.js";
+import { assertAtlasEnvironment } from "../services/heartbeat/atlas-execution.js";
 import { projectService } from "../services/projects.js";
 import { resourceLifecycleEvents } from "@paperclipai/db";
 import { createAgentLifecycle } from "../services/agent-lifecycle.js";
@@ -709,6 +710,18 @@ it("reconciles protected SSH environments at instance level with a credential-fi
     username: "can", hostKey: `ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI${"A".repeat(43)}`,
     privateKeyCredential: "executor", remoteWorkspacePath: "/work",
   }] } };
+  const pin = pins.atlasExecutionPolicy!.admissions[0];
+  if (pin.adapterType === "t3code_local") throw new Error("Expected SSH pin");
+  const matching = { ...environment, config: { ...environment.config, host: pin.host,
+    knownHosts: `[${pin.host}]:${pin.port} ${pin.hostKey}`, useHostAuth: false } };
+  assertAtlasEnvironment(pin, matching);
+  expect(() => assertAtlasEnvironment(pin, { ...matching, config: { ...matching.config, useHostAuth: true } }))
+    .toThrow("differs from the controller pin");
+  for (const apply of [false, true]) {
+    const scoped = { descriptor: pins, config, apply, singleOwner: false };
+    await expect(reconcileDeployment(db, declaration, scoped)).rejects.toThrow("require useHostAuth to be false or omitted");
+    expect((await reconcileDeployment(db, withoutHostAuth, scoped)).differences).toEqual([]);
+  }
   const withSkills = { ...withoutHostAuth, agents: { worker: { ...declaration.agents.worker, skills: [] } } };
   for (const apply of [false, true]) {
     await expect(reconcileDeployment(db, withSkills, { descriptor: pins, config, apply, singleOwner: false }))
@@ -909,7 +922,12 @@ it("publishes skill versions and reconciles native agent preferences without del
   expect(await readSkills()).toEqual([local.key, inline.key]);
   expect((await reconcile(declaration)).differences).toEqual([]);
   writeFileSync(sourcePath, "# Updated from file\n");
-  await reconcile(declaration);
+  const singleConnection = createDb(database.connectionString, { maxConnections: 1 });
+  try {
+    await reconcileDeployment(singleConnection, declaration, { descriptor, config, apply: true, singleOwner: false });
+  } finally {
+    await singleConnection.$client.end({ timeout: 1 });
+  }
   const updated = await readSkill(local.id);
   expect(updated.currentVersionId).not.toBe(local.currentVersionId);
   const [version] = await db.select().from(companySkillVersions).where(eq(companySkillVersions.id, updated.currentVersionId!));
@@ -926,8 +944,23 @@ it("publishes skill versions and reconciles native agent preferences without del
   );
   await reconcile(omitted);
   expect(await readSkills()).toEqual([local.key, inline.key]);
+  const updatePreference = async (keys: string[]) => {
+    const id = bindings["agent/worker"];
+    const [agent] = await db.select().from(agents).where(eq(agents.id, id));
+    return createAgentLifecycle(db).updateConfiguration(id, {
+      adapterConfig: writePaperclipSkillSyncPreference(agent.adapterConfig, keys),
+    });
+  };
+  await updatePreference([inline.key]);
+  expect(await readSkills()).toEqual([inline.key]);
+  expect((await reconcile(omitted, false)).differences).toEqual([]);
+  await expect(createAgentLifecycle(db).updateConfiguration(bindings["agent/worker"], {
+    adapterConfig: { command: "/bin/false" },
+  })).rejects.toThrow();
   expect(await readSkill(local.id)).toMatchObject({ currentVersionId: updated.currentVersionId });
   await reconcile({ ...omitted, agents: { worker: { ...omitted.agents.worker, skills: [] } } });
+  expect(await readSkills()).toEqual([]);
+  await expect(updatePreference([local.key])).rejects.toThrow();
   expect(await readSkills()).toEqual([]);
   expect(await readSkill(inline.id)).toBeDefined();
   expect((await skills.deleteSkill(inline.companyId, inline.id))?.id).toBe(inline.id);
@@ -969,7 +1002,21 @@ it("requires explicit skill adoption and rejects invalid sources and foreign-com
   }
   await expect(reconcile({ ...desired, skills: { guide: { ...skill, fields: { ...fields, sourcePath: root } } } }, false))
     .rejects.toThrow("Invalid deployment manifest or references");
-  const { bindings: adopted } = await reconcile({ ...desired, skills: { guide: { ...skill, adopt: unmanaged.id } } });
+  const [source] = await db.insert(companySkillSources).values({
+    companyId: unmanaged.companyId, repositoryUrl: "https://github.com/example/skills",
+    fullName: "example/skills", trackingRef: "main",
+  }).returning();
+  await db.insert(companySkillSourceEntries).values({
+    companyId: unmanaged.companyId, sourceId: source.id, skillId: unmanaged.id,
+    path: "existing", name: "Original", selection: "selected",
+  });
+  const adopting = { ...desired, skills: { guide: { ...skill, adopt: unmanaged.id } } };
+  for (const apply of [false, true]) {
+    await expect(reconcile(adopting, apply)).rejects.toThrow("detach it from its source");
+  }
+  expect((await db.select().from(companySkills).where(eq(companySkills.id, unmanaged.id)))[0]?.markdown).toBe("# Original");
+  await db.delete(companySkillSources).where(eq(companySkillSources.id, source.id));
+  const { bindings: adopted } = await reconcile(adopting);
   expect(adopted["skill/guide"]).toBe(unmanaged.id);
   expect((await db.select().from(companySkills).where(eq(companySkills.id, unmanaged.id)))[0])
     .toMatchObject({ key: unmanaged.key, name: "Owned", markdown: "# Adopted" });

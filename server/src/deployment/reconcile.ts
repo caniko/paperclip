@@ -8,7 +8,7 @@ import {
   routineTriggers, agentApiKeys, boardApiKeys, companySecrets, companySecretVersions, companyMemberships,
   pluginManagedResources, builtInManagedResources,
   instanceSettings, projectWorkspaces, environments, budgetPolicies,
-  companySkills, pluginConfig, plugins,
+  companySkills, companySkillSourceEntries, pluginConfig, plugins,
 } from "@paperclipai/db";
 import { LOCAL_ENVIRONMENT_ADOPT, deploymentManifestSchema, type DeploymentManifest, type Environment } from "@paperclipai/shared";
 import { writePaperclipSkillSyncPreference, readPaperclipSkillSyncPreference } from "@paperclipai/adapter-utils/server-utils";
@@ -20,7 +20,7 @@ import { stableJson } from "../services/managed-resource-drift.js";
 import { validateDeclaredAdapterConfig } from "./adapter-config.js";
 import { validateCron } from "../services/cron.js";
 import { bootstrapOperator } from "./bootstrap.js";
-import { assertDeploymentIdentity, DeploymentPolicyError, readCredential, type DeploymentDescriptor } from "./runtime.js";
+import { assertDeclaredAgentCredentialProvider, assertDeploymentIdentity, DeploymentPolicyError, isAtlasT3CodeAdmission, readCredential, type DeploymentDescriptor } from "./runtime.js";
 import type { Config } from "../config.js";
 import { verifyLocalEncryptedMaterials } from "../secrets/local-encrypted-provider.js";
 import { mergeProjectWorkspaceRuntimeConfig } from "../services/project-workspace-runtime-config.js";
@@ -99,6 +99,7 @@ export async function reconcileDeployment(db: Db, raw: unknown, options: {
   const parsed = deploymentManifestSchema.safeParse(raw);
   if (!parsed.success) throw new Error("Invalid deployment manifest or references");
   const m = parsed.data;
+  assertDeclaredAgentCredentialProvider(m, options.config.secretsProvider);
   for (const plugin of Object.values(m.plugins)) {
     if (plugin.config) assertNonSecretPluginConfig(plugin.config);
   }
@@ -207,6 +208,18 @@ export async function reconcileDeployment(db: Db, raw: unknown, options: {
     for (const [key, e] of Object.entries(m.environments)) getId("environment", key, environmentAdopt(e));
     for (const [key, a] of Object.entries(m.agents)) getId("agent", key, a.adopt);
     const admissions = new Map(options.descriptor.atlasExecutionPolicy?.admissions.map(a => [a.agentId, a]));
+    const pinnedSshEnvironmentIds = new Set([...admissions.values()]
+      .filter(admission => !isAtlasT3CodeAdmission(admission)).map(admission => admission.environmentId));
+    for (const [key, environment] of Object.entries(m.environments)) {
+      if (!pinnedSshEnvironmentIds.delete(getId("environment", key))) continue;
+      if (environment.fields.driver === "ssh" && environment.fields.config.useHostAuth === true) {
+        throw new DeploymentPolicyError("pinnedAtlasHostAuth");
+      }
+    }
+    for (const id of pinnedSshEnvironmentIds) {
+      const [environment] = await tx.select({ config: environments.config }).from(environments).where(eq(environments.id, id));
+      if (environment?.config.useHostAuth === true) throw new DeploymentPolicyError("pinnedAtlasHostAuth");
+    }
     for (const [key, a] of Object.entries(m.agents)) {
       const admission = admissions.get(getId("agent", key));
       // The pinned adapters do not consume controller-managed skills on
@@ -253,6 +266,14 @@ export async function reconcileDeployment(db: Db, raw: unknown, options: {
         ? await tx.select().from(companySkills).where(eq(companySkills.id, id)) : [];
       if (current && (current.companyId !== companyId || current.slug !== slug)) {
         throw new Error("A managed or adopted skill must retain its company and slug");
+      }
+      if (current) {
+        const [attached] = await tx.select({ sourceId: companySkillSourceEntries.sourceId })
+          .from(companySkillSourceEntries).where(and(eq(companySkillSourceEntries.companyId, companyId),
+            eq(companySkillSourceEntries.skillId, id))).limit(1);
+        if (attached || (current.sourceType !== "local_path" && current.sourceType !== "managed")) {
+          throw new DeploymentPolicyError("attachedSkill");
+        }
       }
       const skillKey = current?.key ?? `company/${companyId}/${slug}`;
       const [collision] = await tx.select({ id: companySkills.id }).from(companySkills)
