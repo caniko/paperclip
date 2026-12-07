@@ -405,5 +405,31 @@ describe("declarative plugin config references and dynamic properties", () => {
       wrappedBranchSchema,
       { selector: { type: "secret_ref", secretId }, value: "previous" },
     )).toThrow("must not contain credentials");
+
+    // When the merged root itself forms a secret_ref binding under a wrapped
+    // branch, originalAjv validates the projected secretId string (ignoring
+    // `properties`), so a mismatching property const must not exclude the branch.
+    const bindingRootBranchSchema = {
+      type: "object",
+      oneOf: [
+        {
+          format: "secret-ref",
+          properties: {
+            type: { const: "other-type" },
+          },
+        },
+        {
+          properties: {
+            type: { const: "plain" },
+          },
+          required: ["type"],
+        },
+      ],
+    };
+    expect(() => validateDeclaredPluginConfig(
+      { secretId },
+      bindingRootBranchSchema,
+      { type: "secret_ref" },
+    )).toThrow("must not contain credentials");
   });
 });

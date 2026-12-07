@@ -60,9 +60,12 @@ function branchExcludedByDiscriminant(
   try {
     const resourceRoot = isSchemaResourceId(schema.$id) ? schema : root;
     // Once a branch (or enclosing node) is wrapped by paperclipSecretRef,
-    // originalAjv validates its non-binding descendants without projecting
-    // child secret_ref bindings.
-    const wrapped = insideWrapper || schemaMarksSecretRef(schema, resourceRoot);
+    // originalAjv validates a binding value as its projected secretId string
+    // (where object `properties` do not apply) and non-binding objects without
+    // projecting child secret_ref bindings.
+    const newlyWrapped = !insideWrapper && schemaMarksSecretRef(schema, resourceRoot);
+    if (newlyWrapped && projectSecretRefValidatorValue(value) !== value) return false;
+    const wrapped = insideWrapper || newlyWrapped;
     if (Object.hasOwn(schema, "$ref")) {
       const resolved = resolveLocalSchemaRef(resourceRoot, schema.$ref);
       if (resolved && isSchemaObject(resolved.target) && branchExcludedByDiscriminant(resolved.resourceRoot, resolved.target, value, seen, wrapped)) {
