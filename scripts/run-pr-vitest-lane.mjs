@@ -45,15 +45,17 @@ if (laneMatch && (laneCount < 1 || laneIndex < 1 || laneIndex > laneCount)) {
   fail(`invalid package lane: ${laneArgs[0]}`);
 }
 const nativeArgs = args.filter((value) => value === "--native-server" || value.startsWith("--native-server="));
-const nativeMatch = nativeArgs.length === 1 ? /^--native-server(?:=(\d+)\/(\d+))?$/.exec(nativeArgs[0]) : null;
-if (nativeArgs.length > 0 && !nativeMatch) {
+const nativeMatch = nativeArgs.length === 1
+  ? /^--native-server(?:=(\d+)\/(\d+))?$/.exec(nativeArgs[0])
+  : null;
+if (nativeArgs.length > 1 || (nativeArgs.length === 1 && !nativeMatch)) {
   fail(`unrecognized native server argument: ${nativeArgs.join(" ")}`);
 }
 const nativeServerOnly = Boolean(nativeMatch);
-const nativeLaneIndex = Number(nativeMatch?.[1] ?? 1);
-const nativeLaneCount = Number(nativeMatch?.[2] ?? 1);
-if (!Number.isSafeInteger(nativeLaneIndex) || !Number.isSafeInteger(nativeLaneCount)
-    || nativeLaneIndex < 1 || nativeLaneIndex > nativeLaneCount) {
+const nativeLaneIndex = nativeMatch ? Number(nativeMatch[1] ?? 1) : null;
+const nativeLaneCount = nativeMatch ? Number(nativeMatch[2] ?? 1) : null;
+if (nativeServerOnly && (!Number.isSafeInteger(nativeLaneIndex) || !Number.isSafeInteger(nativeLaneCount)
+    || nativeLaneIndex < 1 || nativeLaneIndex > nativeLaneCount)) {
   fail(`invalid native server lane: ${nativeArgs[0]}`);
 }
 if ([shardArg, laneMatch, nativeServerOnly].filter(Boolean).length > 1) {
@@ -100,6 +102,10 @@ if (laneMatch) {
   packageArgs = separateWorkloads ? args.filter((arg) => arg !== shardArg) : args;
 }
 
+const nativeServerShardArgs = nativeLaneCount !== null && nativeLaneCount > 1
+  ? ["--shard-index", String(nativeLaneIndex - 1), "--shard-count", String(nativeLaneCount)]
+  : [];
+
 const plannedCommands = [
   { command: "pnpm", args: ["run", "ensure:eval-build-deps"], cwd: packageRoot },
   { command: "pnpm", args: ["run", "build:rust"], cwd: packageRoot },
@@ -109,8 +115,7 @@ const plannedCommands = [
   ...(runNativeRunnerGroup
     ? [{
         command: "pnpm",
-        args: ["test:run:general", "--", "--group", "general-server-native-runner",
-          ...(nativeLaneCount > 1 ? ["--shard-index", String(nativeLaneIndex - 1), "--shard-count", String(nativeLaneCount)] : [])],
+        args: ["test:run:general", "--", "--group", "general-server-native-runner", ...nativeServerShardArgs],
         cwd: workspaceRoot,
       }]
     : []),
@@ -123,6 +128,7 @@ if (dryRun) {
     runNativeRunnerGroup,
     runPackageTests,
     ...(packageLane ? { packageLane } : {}),
+    ...(nativeLaneCount !== null ? { nativeServerLane: { index: nativeLaneIndex, count: nativeLaneCount } } : {}),
     plannedCommands,
   }, null, 2));
   process.exit(0);

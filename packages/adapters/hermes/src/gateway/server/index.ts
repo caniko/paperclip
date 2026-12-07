@@ -2,6 +2,7 @@ import type { AdapterSessionCodec } from "@paperclipai/adapter-utils";
 import { normalizeBaseUrl } from "./http-config.js";
 
 export { execute, normalizeBaseUrl, resolveSessionKey, parseSseFramesForTest, mapFinalResultForTest } from "./execute.js";
+export { hasHermesGatewayTerminalStopProof } from "./terminal-failure.js";
 export { testEnvironment } from "./test.js";
 export { getConfigSchema } from "./config-schema.js";
 export { reconcileExecution } from "./recovery.js";

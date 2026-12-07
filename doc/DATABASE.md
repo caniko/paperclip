@@ -40,16 +40,17 @@ Docker note: the Docker quickstart image also uses embedded PostgreSQL by defaul
 
 ### Unix sockets
 
-For a local PostgreSQL service with Unix sockets, set the socket directory
-using the connection URI's `host` query parameter:
+For a local PostgreSQL service with Unix sockets, set the socket directory in
+the connection URI's `host` query parameter:
 
 ```sh
 export DATABASE_URL='postgresql://paperclip@localhost:5432/paperclip?host=/run/postgresql'
 ```
 
-The query parameter replaces the URI hostname. Percent-encoded paths also work.
-Application connections, migrations, backups, and restores use the same socket
-setting and follow PostgreSQL's local authentication rules.
+The query parameter selects the socket directory instead of the URI hostname.
+Percent-encoded paths, such as `host=%2Frun%2Fpostgresql`, also work. PostgreSQL's
+local authentication rules still apply. Application connections, migrations,
+database backups, and restores use the same socket setting.
 
 ### Docker
 
@@ -148,6 +149,7 @@ DATABASE_PREPARED_STATEMENTS=false   # use false when the pooler does not suppor
 DATABASE_POOL_MAX=25                 # connection pool size; default: 10
 DATABASE_IDLE_TIMEOUT_SECONDS=60     # close idle pooled connections; default: 60 (0 = keep open)
 DATABASE_CONNECT_TIMEOUT_SECONDS=10  # default: 30
+DATABASE_CONNECT_ATTEMPT_TIMEOUT_MS=2000  # time for each address of the host before the next; default: 2000
 DATABASE_MAX_LIFETIME_SECONDS=1800   # recycle a pooled connection after this long; default: 30-60 min (random)
 DATABASE_APPLICATION_NAME=paperclip  # application_name in pg_stat_activity; default for the server's main pool: paperclip:<boot id>
 ```

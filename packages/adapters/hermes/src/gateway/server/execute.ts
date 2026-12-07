@@ -35,6 +35,7 @@ import { requireManagedMcpCapability, resolveManagedMcp, type ManagedMcpManifest
 import { selectExecutor } from "./executor-selection.js";
 import { buildHeaders, normalizeBaseUrl, parseHeaders } from "./http-config.js";
 export { buildHeaders, normalizeBaseUrl, parseHeaders } from "./http-config.js";
+import { classifyTerminalFailure } from "./terminal-failure.js";
 
 type SessionKeyStrategy = "issue" | "agent" | "run" | "none";
 
@@ -84,6 +85,7 @@ type GatewayRequestFailure = Extract<ConnectionFailure, { provider: "hermes_gate
 // Only errors observed at our outbound request boundary acquire this provenance.
 // A callback or remote payload cannot opt itself out of product error reporting.
 const requestConnectionFailures = new WeakMap<Error, GatewayRequestFailure>();
+const drainingAdmissionRefusals = new WeakSet<Error>();
 const NETWORK_FAILURE_REASONS: Readonly<Record<string, GatewayRequestFailure["reason"]>> = {
   ECONNREFUSED: "connection_refused",
   ENOTFOUND: "dns_failure",
@@ -134,6 +136,11 @@ function rememberNetworkFailure(target: Error, error: unknown): void {
   if (reason) requestConnectionFailures.set(target, {
     schemaVersion: 1, provider: "hermes_gateway", operation: "create_run", reason,
   });
+}
+
+function isDrainingAdmissionRefusal(response: Response, body: unknown): boolean {
+  return response.status === 503 && !response.redirected &&
+    asRecord(asRecord(body)?.error)?.code === "gateway_draining";
 }
 
 function httpFailureReason(status: number): GatewayRequestFailure["reason"] | null {
@@ -414,6 +421,7 @@ async function fetchJson(input: RequestInfo | URL, init: RequestInit): Promise<u
     if (reason) requestConnectionFailures.set(err, {
       schemaVersion: 1, provider: "hermes_gateway", operation: "create_run", reason,
     });
+    if (isDrainingAdmissionRefusal(response, body)) drainingAdmissionRefusals.add(err);
     throw err;
   }
   return body;
@@ -786,7 +794,13 @@ function extractModel(value: unknown): string | null {
 
 function extractErrorMessage(value: unknown): string | null {
   const record = asRecord(value);
-  return nonEmpty(record?.error) ?? nonEmpty(record?.message) ?? nonEmpty(record?.detail) ?? extractOutput(value);
+  const nestedError = asRecord(record?.error);
+  return nonEmpty(record?.error)
+    ?? nonEmpty(nestedError?.message)
+    ?? nonEmpty(nestedError?.detail)
+    ?? nonEmpty(record?.message)
+    ?? nonEmpty(record?.detail)
+    ?? extractOutput(value);
 }
 
 function terminalResultCode(status: string): { exitCode: number; signal: string | null; errorCode: string | null } {
@@ -817,16 +831,25 @@ export function mapFinalResultForTest(input: {
   }
   const usage = parseUsage(payload);
   const costUsd = parseCostUsd(payload);
-  const errorMessage = mapped.errorCode
-    ? redactText(extractErrorMessage(payload) ?? `Hermes run ${input.terminal.status}`)
+  const rawErrorMessage = mapped.errorCode
+    ? (extractErrorMessage(payload) ?? `Hermes run ${input.terminal.status}`)
     : null;
+  const errorMessage = rawErrorMessage ? redactText(rawErrorMessage) : null;
+  const terminalClassification = mapped.errorCode
+    ? classifyTerminalFailure(input.terminal.status, payload, rawErrorMessage)
+    : { errorFamily: null, retryNotBefore: null, gatewayShutdown: false };
+  const effectiveSignal = terminalClassification.gatewayShutdown ? null : mapped.signal;
+  const effectiveErrorCode = terminalClassification.gatewayShutdown ? "hermes_gateway_run_failed" : mapped.errorCode;
+  const resultStatus = terminalClassification.gatewayShutdown ? "interrupted" : input.terminal.status;
   return {
     exitCode: mapped.exitCode,
-    signal: mapped.signal,
+    signal: effectiveSignal,
     timedOut: false,
     provider: "hermes_gateway",
     model: extractModel(payload),
-    ...(mapped.errorCode ? { errorCode: mapped.errorCode } : {}),
+    ...(effectiveErrorCode ? { errorCode: effectiveErrorCode } : {}),
+    ...(terminalClassification.errorFamily ? { errorFamily: terminalClassification.errorFamily } : {}),
+    ...(terminalClassification.retryNotBefore ? { retryNotBefore: terminalClassification.retryNotBefore } : {}),
     ...(errorMessage ? { errorMessage } : {}),
     ...(usage ? { usage } : {}),
     ...(costUsd !== null ? { costUsd } : {}),
@@ -840,7 +863,8 @@ export function mapFinalResultForTest(input: {
     sessionDisplayId,
     resultJson: {
       run_id: input.terminal.runId,
-      status: input.terminal.status,
+      status: resultStatus,
+      ...(terminalClassification.gatewayShutdown ? { gateway_status: input.terminal.status } : {}),
       session_id: sessionDisplayId,
       last_event: input.terminal.eventName ?? null,
       output: output ?? "",
@@ -937,6 +961,9 @@ function errorResult(err: unknown, baseUrl: URL, redactText: TextRedactor = sani
     errorFamily: classified?.family ?? (code === "hermes_gateway_connect_failed" ? "transient_upstream" : null),
     retryNotBefore: hermesError.retryNotBefore ?? null,
     errorMessage,
+    ...(err instanceof Error && drainingAdmissionRefusals.has(err)
+      ? { executionRecovery: { kind: "bootstrap" as const, providerWorkStarted: false as const } }
+      : {}),
     ...(connectionFailure ? { resultJson: { connectionFailure } } : {}),
     errorMeta: {
       // Diagnosis only: a redirected request may have received a response

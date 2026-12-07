@@ -142,7 +142,12 @@ export async function testEnvironment(
   // Prevent OpenCode from writing an opencode.json into the working directory.
   if (!atlas) env.OPENCODE_DISABLE_PROJECT_CONFIG = "true";
   const preparedRuntimeConfig = await prepareOpenCodeRuntimeConfig({
-    env, config, targetIsAtlas: Boolean(atlas), targetIsRemote, includeOperatorGitConfig: !targetIsRemote,
+    env,
+    config,
+    targetIsAtlas: Boolean(atlas),
+    targetIsRemote,
+    includeOperatorGitConfig: !targetIsRemote,
+    useSourceGlobalPaths: !targetIsRemote,
   });
   const localRuntimeConfigHome =
     preparedRuntimeConfig.notes.length > 0 ? preparedRuntimeConfig.env.XDG_CONFIG_HOME : "";

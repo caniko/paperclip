@@ -329,10 +329,12 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     env.PAPERCLIP_API_KEY = authToken;
   }
   const preparedRuntimeConfig = await prepareOpenCodeRuntimeConfig({
-    includeOperatorGitConfig: executionTarget?.kind !== "remote",
-    env, config,
+    env,
+    config,
     targetIsRemote: executionTargetIsRemote,
     targetIsAtlas: Boolean(atlas),
+    includeOperatorGitConfig: !executionTargetIsRemote,
+    useSourceGlobalPaths: !executionTargetIsRemote,
     sandboxToolOomPreference: executionTarget?.kind === "remote" && executionTarget.transport === "sandbox",
   });
   const localRuntimeConfigHome =
@@ -804,6 +806,9 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
             adapterExecutionTimeout,
             stdout: attempt.proc.stdout,
             stderr: attempt.proc.stderr,
+            ...(synthesizedExitCode === 0 && !attempt.proc.signal && attempt.parsed.finalResponseText
+              ? { finalResponse: { disposition: "final", text: attempt.parsed.finalResponseText } }
+              : {}),
           },
           summary: attempt.parsed.summary,
           clearSession: Boolean((clearSessionOnMissingSession || (runtimeSessionId && !canResumeSession)) && !attempt.parsed.sessionId),

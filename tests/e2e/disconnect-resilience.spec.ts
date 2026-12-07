@@ -316,8 +316,8 @@ for (const status of [403, 404]) test(`a genuine ${status} replaces cached task 
     await expectCachedTask(page, data.issue);
     // Restored tasks can revalidate through either bootstrap endpoint before
     // falling back to the direct task read. None should return the old task.
-    await page.route(`**/api/companies/${data.company.id}/issues/chat-bootstrap?*`, route =>
-      route.fulfill({ json: { items: [] } }));
+    await page.route(url => url.pathname === `/api/companies/${data.company.id}/issues/chat-bootstrap`,
+      route => route.fulfill({ json: { items: [] } }));
     const taskPaths = new Set([data.issue.id, data.issue.identifier].flatMap(ref => [
       `/api/issues/${ref}`,
       `/api/issues/${ref}/chat-bootstrap`,

@@ -384,14 +384,14 @@ describe("the shipped migrations", () => {
   });
 
   it("grandfathers only the exact imported or already-applied migration bytes", () => {
-    for (const fileName of ["0466_drop_project_environment.sql", "0508_deployment_budget_guard.sql"]) {
+    for (const fileName of ["0466_drop_project_environment.sql", "0524_deployment_budget_guard.sql"]) {
       const sql = readFileSync(`${dbDir}src/migrations/${fileName}`, "utf8");
       const historical = checkNewMigrationCompatibility([{ fileName, sql }]);
       expect(historical).toMatchObject({ passed: true, errors: [] });
       expect(historical.notices).toEqual([expect.stringContaining("historical")]);
       expect(historical.results[0]?.result.compatibility).not.toBe("online_compatible");
       expect(checkNewMigrationCompatibility([{ fileName, sql: `${sql}\n` }]).passed).toBe(false);
-      expect(checkNewMigrationCompatibility([{ fileName: "0509_new_migration.sql", sql }]).passed).toBe(false);
+      expect(checkNewMigrationCompatibility([{ fileName: "0525_new_migration.sql", sql }]).passed).toBe(false);
     }
   });
 

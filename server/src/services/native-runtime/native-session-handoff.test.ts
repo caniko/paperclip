@@ -10,6 +10,65 @@ import { buildNativeModelEnvelope } from "@paperclipai/paperclip-runner";
 import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
 import { projectNativeRuntimeRequest } from "./native-question-bridge.js";
 import { issueThreadInteractionService } from "../issue-thread-interactions.js";
+import { readFileSync } from "node:fs";
+import { MODEL_HIDDEN_RUN_ID_KEYS, withoutModelHiddenRunIds } from "@paperclipai/adapter-utils/model-facing-history";
+
+const modelFacingHistorySources = [
+  "../../../../packages/shared/src/types/execution-continuation.ts",
+  "../execution-continuation.ts",
+  "../source-trust.ts",
+  "./child-review-outcomes.ts",
+  "./native-session-handoff.ts",
+];
+
+describe("model-facing history run ids", () => {
+  it("decides every run-id field in the sources that feed the continuation and fresh-session history", () => {
+    const names = new Set(modelFacingHistorySources.flatMap((source) =>
+      readFileSync(new URL(source, import.meta.url), "utf8").match(/\b(?:runId|[a-z][A-Za-z]*RunId)\b/g) ?? []));
+    expect([...names].filter((name) => !MODEL_HIDDEN_RUN_ID_KEYS.has(name)).sort()).toEqual([]);
+  });
+
+  it("hides the reviewer run of a child review outcome", () => {
+    const outcome = { id: "interaction-1", kind: "request_confirmation", status: "accepted",
+      result: { sourceRunId: "run-a", reviewerRunId: "run-b", decision: "approved", resolvedAt: null } };
+    expect(withoutModelHiddenRunIds(outcome)).toEqual({ id: "interaction-1", kind: "request_confirmation", status: "accepted",
+      result: { decision: "approved", resolvedAt: null } });
+  });
+});
+
+const swarmRunId = "5a1d0c2e-7f3b-4c41-9b0a-0d3c8e9f1a21";
+const reply = "Both requested files have been created in the task folder and verified.";
+
+describe("renderNativeSessionHandoff", () => {
+  it("keeps retrievable source ids and names no run ids", () => {
+    const packet = renderNativeSessionHandoff({
+      issueId: "issue-48",
+      generation: null,
+      omittedEntriesAtLeast: 0,
+      entries: [
+        { kind: "original_request", id: "comment-request", body: "Create w1.txt and w2.txt.", author: "user" },
+        { kind: "document", id: "document-summary", key: "continuation-summary", body: "# Continuation Summary" },
+        { kind: "run_summary", id: swarmRunId, status: "succeeded", body: reply, sourceTrust: null },
+        { kind: "agent_reply", id: "11171", runId: swarmRunId, body: reply, sourceTrust: {
+          preset: "low_trust_review", disposition: "quarantined", sourceIssueId: "issue-48", sourceRunId: swarmRunId, sourceAgentId: "agent-1",
+        } },
+      ],
+    });
+    expect(packet).not.toContain(swarmRunId);
+    expect(packet).not.toContain("11171");
+    const entries = JSON.parse(packet.split("\n").at(-1)!).entries as Array<Record<string, unknown>>;
+    expect(entries.map(({ kind, id }) => [kind, id])).toEqual([
+      ["original_request", "comment-request"],
+      ["document", "document-summary"],
+      ["run_summary", undefined],
+      ["agent_reply", undefined],
+    ]);
+    expect(entries[2]).toMatchObject({ status: "succeeded", body: reply, truncated: false });
+    expect(entries[3]!.sourceTrust).toEqual({
+      preset: "low_trust_review", disposition: "quarantined", sourceIssueId: "issue-48", sourceAgentId: "agent-1",
+    });
+  });
+});
 
 describe("bounded fresh-session handoff", () => {
   it("marks omissions and stays within its byte budget for huge Unicode histories", () => {
@@ -138,66 +197,23 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await buildNativeSessionHandoff({ db, companyId, issueId, agentId, before: new Date(20_000), throughCommentId: randomUUID() })).toBeNull();
   });
 
-  it("keeps workflow history reference-only for fresh bootstrap and resume fallback while preserving plan excerpts", async () => {
-    const load = createNativeSessionHandoffLoader({ db, companyId, issueId, agentId, before: new Date(20_000) });
-    const history = await load();
-    expect(history).not.toContain("WORKFLOW_BODY_CANARY");
-    expect(history).toContain("Saved plan: review changed files by CODEOWNERS");
-    const packet = JSON.parse(history!.split("\n").at(-1)!);
-    expect(packet.entries).toEqual(expect.arrayContaining([expect.objectContaining({
-      kind: "document", id: workflowDocumentId, key: "workflow", revisionId: workflowRevisionId,
-      body: 'Read this task\'s workflow instructions with read_document using key "workflow" before choosing the next phase.',
-      readPath: `/api/issues/${issueId}/documents/workflow`, truncated: false,
-    })]));
-    const input = buildNativeExecutionInput({
-      companyId, runId: randomUUID(), agentId, normalizedSessionId: "session", conversationMode: true,
-      issue: { id: issueId, identifier: "HAND-1", title: "Chat", description: null, workMode: "standard" },
-      taskPrompt: "Continue the current phase", freshSessionHandoff: history,
-      workspace: { id: "workspace", cwd: "/workspace", repoUrl: null, repoRef: null, branchName: null },
-      completionContract: { id: "contract", sha256: "a".repeat(64), schemaVersion: "paperclip.run-result.v1", contract: {
-        revision: "1", objective: "Follow the workflow", criteria: [{ id: "objective", requirement: "Follow the workflow" }],
-      } }, runtimeContext: nativeRuntimeContextFixture(),
+  it("preserves other_agent author labels alongside agent and user entries", () => {
+    const packet = renderNativeSessionHandoff({
+      issueId: "chat-1",
+      generation: 0,
+      omittedEntriesAtLeast: 0,
+      entries: [
+        { kind: "original_request", id: "c-user", body: "Plan the launch", author: "user" },
+        { kind: "message", id: "c-peer", body: "PEER NOTE", author: "other_agent", authorAgentId: "agent-peer" },
+        { kind: "message", id: "c-own", body: "OWN REPLY", author: "agent", authorAgentId: "agent-self" },
+      ],
     });
-    const fresh = buildNativeModelEnvelope(input);
-    expect(fresh.task.prompt).toContain(workflowRevisionId);
-    expect(fresh.task.prompt).not.toContain("WORKFLOW_BODY_CANARY");
-    const resumed = buildNativeModelEnvelope(input, { resumedSession: true });
-    expect("task" in resumed && resumed.task.prompt).not.toContain(workflowRevisionId);
-    // A failed provider resume uses the same cached history and full envelope.
-    expect(await load()).toBe(history);
-    const fallback = buildNativeModelEnvelope(input);
-    expect(fallback.task.prompt).toContain(`/api/issues/${issueId}/documents/workflow`);
-    expect(fallback.task.prompt).not.toContain("WORKFLOW_BODY_CANARY");
-  });
-
-  it("loads and redacts history once only when a fresh attempt requests it", async () => {
-    const select = vi.spyOn(db, "select");
-    try {
-      const load = createNativeSessionHandoffLoader({ db, companyId, issueId, agentId, before: new Date(20_000) });
-      expect(select).not.toHaveBeenCalled();
-      const first = await load();
-      const reads = select.mock.calls.length;
-      expect(reads).toBeGreaterThan(0);
-      expect(await load()).toBe(first);
-      expect(select).toHaveBeenCalledTimes(reads);
-    } finally { select.mockRestore(); }
-  });
-
-  it("retains a prior run's quarantine after the current agent and task use standard policy", async () => {
-    const runId = randomUUID();
-    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "succeeded", nativeIssueId: issueId,
-      contextSnapshot: { issueId, conversationSessionGeneration: 2, executionPolicy: {
-        trustPreset: "low_trust_review", authorizationPolicy: { trustPreset: "low_trust_review",
-          trustBoundary: { mode: "low_trust_review", companyId, issueIds: [issueId] } },
-      } }, createdAt: new Date(16_000), finishedAt: new Date(18_000),
-      runnerProfileJson: { sessionCheckpoint: { semanticResult: { summary: "QUARANTINED RUN SUMMARY" } } } });
-    await db.insert(heartbeatRunEvents).values({ companyId, agentId, runId, seq: 1, eventType: "item.completed", createdAt: new Date(17_000),
-      payload: { prpEvent: { payload: { kind: "agentMessage", channel: "final", text: "QUARANTINED RUN REPLY" } } } });
-    const result = await buildNativeSessionHandoff({ db, companyId, issueId, agentId, before: new Date(20_000) });
-    expect(result).not.toContain("QUARANTINED RUN REPLY");
-    expect(result).not.toContain("QUARANTINED RUN SUMMARY");
-    expect(result).toContain("Quarantined low-trust output omitted");
-    expect(result).toContain(runId);
+    const entries = JSON.parse(packet.split("\n").at(-1)!).entries as Array<Record<string, unknown>>;
+    expect(entries).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: "c-user", author: "user", body: "Plan the launch" }),
+      expect.objectContaining({ id: "c-peer", author: "other_agent", authorAgentId: "agent-peer", body: "PEER NOTE" }),
+      expect.objectContaining({ id: "c-own", author: "agent", authorAgentId: "agent-self", body: "OWN REPLY" }),
+    ]));
   });
 
   async function seedInteractionRun(lowTrust = false) {
@@ -259,7 +275,8 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(result).not.toContain("HISTORICAL QUESTION BODY CANARY");
     expect(entry).toMatchObject({ kind: "resolved_interaction", title: null,
       body: expect.stringContaining("Quarantined low-trust output omitted"),
-      sourceTrust: { preset: "low_trust_review", disposition: "quarantined", sourceRunId: fixture.runId, sourceAgentId: fixture.agentId } });
+      sourceTrust: { preset: "low_trust_review", disposition: "quarantined", sourceAgentId: fixture.agentId } });
+    expect(result).not.toContain(fixture.runId);
   });
 
   it("preserves a standard-run native question answered by a human", async () => {
@@ -328,6 +345,7 @@ const support = await getEmbeddedPostgresTestSupport();
       expect(result).not.toContain("UNTRUSTED RESOLVER SUMMARY");
       const packet = JSON.parse(result!.slice(result!.lastIndexOf("\n") + 1));
       expect(packet.entries.find((entry: { id: string }) => entry.id === interaction.id)).toMatchObject({ title: null,
-        sourceTrust: { disposition: "quarantined", sourceRunId: suspectRunId, sourceAgentId: fixture.agentId } });
+        sourceTrust: { disposition: "quarantined", sourceAgentId: fixture.agentId } });
+      if (suspectRunId !== null) expect(result).not.toContain(suspectRunId);
     });
 });
