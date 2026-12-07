@@ -347,5 +347,33 @@ describe("declarative plugin config references and dynamic properties", () => {
       bindingDiscriminatorSchema,
       { selector: { type: "secret_ref", secretId }, value: "other-secret-id" },
     )).toThrow("must not contain credentials");
+
+    // An unmarked selector const/enum is NOT projected by the validator, so a
+    // stored binding object uniquely selects the object-selector plain branch
+    // and allows a value-only update.
+    const unmarkedDiscriminatorSchema = {
+      type: "object",
+      oneOf: [
+        {
+          properties: {
+            selector: { type: "object" },
+            value: { type: "string" },
+          },
+          required: ["selector", "value"],
+        },
+        {
+          properties: {
+            selector: { const: secretId },
+            value: reference,
+          },
+          required: ["selector", "value"],
+        },
+      ],
+    };
+    expect(() => validateDeclaredPluginConfig(
+      { value: "ordinary-text" },
+      unmarkedDiscriminatorSchema,
+      { selector: { type: "secret_ref", secretId }, value: "previous" },
+    )).not.toThrow();
   });
 });

@@ -54,7 +54,7 @@ function encodePointerSegment(segment: string): string {
   return encodeURIComponent(segment.replaceAll("~", "~0").replaceAll("/", "~1"));
 }
 
-function schemaMarksSecretRef(
+export function schemaMarksSecretRef(
   node: unknown,
   resourceRoot: Record<string, unknown>,
   seen = new Set<Record<string, unknown>>(),
@@ -75,6 +75,12 @@ function schemaMarksSecretRef(
   } finally {
     seen.delete(node);
   }
+}
+
+export function projectSecretRefValidatorValue(data: unknown): unknown {
+  if (data === null || typeof data !== "object" || Array.isArray(data)) return data;
+  const parsed = envBindingSecretRefSchema.safeParse(data);
+  return parsed.success ? parsed.data.secretId : data;
 }
 
 /**
@@ -195,11 +201,7 @@ export function validateInstanceConfig(
       const validateInner = originalAjv.compile({ $ref: refUri });
       const validateSecretRef = Object.assign(
         (data: unknown, dataCxt?: { instancePath?: string }) => {
-          const binding =
-            data !== null && typeof data === "object" && !Array.isArray(data)
-              ? envBindingSecretRefSchema.safeParse(data)
-              : null;
-          const target = binding?.success ? binding.data.secretId : data;
+          const target = projectSecretRefValidatorValue(data);
           const ok = Boolean(validateInner(target));
           if (!ok) {
             const prefix = dataCxt?.instancePath ?? "";

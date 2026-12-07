@@ -1,7 +1,11 @@
 import { looksLikeCredentialToken, type JsonSchema } from "@paperclipai/shared";
 import { SECRET_PAYLOAD_KEY_RE } from "../redaction.js";
 import { isSchemaObject, isSchemaResourceId, parseSecretRefBindingObject, resolveLocalSchemaRef } from "../services/json-schema-secret-refs.js";
-import { validateInstanceConfig } from "../services/plugin-config-validator.js";
+import {
+  projectSecretRefValidatorValue,
+  schemaMarksSecretRef,
+  validateInstanceConfig,
+} from "../services/plugin-config-validator.js";
 
 export class MissingDeploymentPluginError extends Error {
   static readonly remedy = "Install the plugin first, or list the bundle in the managed config's plugins.autoInstall and start the server, then retry.";
@@ -67,13 +71,11 @@ function branchExcludedByDiscriminant(
     if (isSchemaObject(schema.properties)) {
       for (const [key, propSchema] of Object.entries(schema.properties)) {
         if (!Object.hasOwn(value, key) || !isSchemaObject(propSchema)) continue;
-        // The validator projects a valid secret_ref binding to its secretId on
-        // secret-ref fields, so keep the branch eligible if either the raw
-        // value or its projected secretId satisfies const/enum.
-        const binding = parseSecretRefBindingObject(value[key]);
-        const candidates = binding ? [value[key], binding.secretId] : [value[key]];
-        if (Object.hasOwn(propSchema, "const") && !candidates.some((val) => jsonSchemaEqual(propSchema.const, val))) return true;
-        if (Array.isArray(propSchema.enum) && !candidates.some((val) => (propSchema.enum as unknown[]).some((candidate) => jsonSchemaEqual(candidate, val)))) return true;
+        const effective = schemaMarksSecretRef(propSchema, resourceRoot)
+          ? projectSecretRefValidatorValue(value[key])
+          : value[key];
+        if (Object.hasOwn(propSchema, "const") && !jsonSchemaEqual(propSchema.const, effective)) return true;
+        if (Array.isArray(propSchema.enum) && !(propSchema.enum as unknown[]).some((candidate) => jsonSchemaEqual(candidate, effective))) return true;
       }
     }
     return false;
