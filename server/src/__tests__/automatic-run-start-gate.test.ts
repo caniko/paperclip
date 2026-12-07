@@ -30,6 +30,7 @@ suite("automatic-run start gate in the dispatch pass", () => {
   let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
   let heartbeat!: ReturnType<typeof heartbeatService>;
   const userId = randomUUID();
+  let nextCompanyPrefix = 0;
 
   beforeAll(async () => {
     temporary = await startEmbeddedPostgresTestDatabase("paperclip-automatic-run-start-gate-");
@@ -56,7 +57,7 @@ suite("automatic-run start gate in the dispatch pass", () => {
   async function seedCompany(agentCount: number, maxConcurrentRuns: number) {
     const companyId = randomUUID();
     await db.insert(companies).values({ id: companyId, name: "Start gate", status: "active",
-      issuePrefix: `G${companyId.replaceAll("-", "").slice(0, 6).toUpperCase()}`, requireBoardApprovalForNewAgents: false,
+      issuePrefix: `G${(nextCompanyPrefix++).toString().padStart(6, "0")}`, requireBoardApprovalForNewAgents: false,
       defaultResponsibleUserId: userId });
     await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId, status: "active", membershipRole: "owner" });
     const agentIds: string[] = [];

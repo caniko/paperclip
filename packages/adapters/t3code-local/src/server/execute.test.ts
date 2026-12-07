@@ -214,7 +214,7 @@ describe("t3code_local execute", () => {
     expect(calls.filter(({ args }) => args[0] !== "auth").map(({ args }) => args)).toEqual([
       ["project", "add", cwd],
       ["thread", "start", env.project.id, "-", "--provider", "codex", "--model", "model", "--option", "fast=false",
-        "--title", "Paperclip: T3 Agent (run-1)", "--wait", "--json"],
+        "--tag", "paperclip", "--title", "Paperclip: T3 Agent (run-1)", "--wait", "--json"],
     ]);
     expect(env.lookupAuth).toEqual(Array(3).fill("Bearer tok-secret"));
     expect(calls.find(({ args }) => args[2] === "issue")?.args).not.toContain("orchestration:operate");
