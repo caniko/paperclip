@@ -98,7 +98,7 @@ describeEmbeddedPostgres("cases routes", () => {
   };
 
   beforeAll(async () => {
-    process.env.PAPERCLIP_AGENT_JWT_SECRET = "cases-routes-test-secret";
+    process.env.PAPERCLIP_AGENT_JWT_SECRET = "cases-routes-test-signing-secret";
     tempDb = await startEmbeddedPostgresTestDatabase("paperclip-cases-routes-");
     db = createDb(tempDb.connectionString);
   }, 20_000);

@@ -161,7 +161,7 @@ registerHooks({ load(url, context, next) {
     CODEX_HOME: `${directory}/codex-home`, OPENAI_API_KEY: "composer-stop-fixture-key",
     PAPERCLIP_RUNNER_BINARY: "/composer-runner",
     PAPERCLIP_HOME: `${directory}/paperclip`, PAPERCLIP_CONFIG: `${directory}/paperclip/config.json`,
-    PAPERCLIP_INSTANCE_ID: "playwright-e2e", PAPERCLIP_AGENT_JWT_SECRET: "playwright-e2e-agent-jwt-secret",
+    PAPERCLIP_INSTANCE_ID: "playwright-e2e", PAPERCLIP_AGENT_JWT_SECRET: "playwright-e2e-agent-jwt-secret-fixture",
     PAPERCLIP_DECISION_SIGNING_SECRET: "playwright-e2e-decision-signing-secret",
     PAPERCLIP_TOOL_ACTION_SIGNING_SECRET: "playwright-e2e-tool-action-signing-secret",
     PAPERCLIP_UI_DEV_MIDDLEWARE: "false", PAPERCLIP_OPEN_ON_LISTEN: "false",

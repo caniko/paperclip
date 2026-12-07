@@ -68,6 +68,7 @@ import { logger } from "../middleware/logger.js";
  *   disabled → uninstalled  (uninstall while disabled)
  *
  *   error → ready           (retry / recovery)
+ *   error → disabled        (operator disables a failing plugin)
  *   error → uninstalled     (give up and uninstall)
  *
  *   upgrade_pending → ready       (operator approves new capabilities)
@@ -80,7 +81,7 @@ const VALID_TRANSITIONS: Record<string, readonly PluginStatus[]> = {
   installed: ["ready", "error", "uninstalled"],
   ready: ["ready", "disabled", "error", "upgrade_pending", "uninstalled"],
   disabled: ["ready", "uninstalled"],
-  error: ["ready", "uninstalled"],
+  error: ["ready", "disabled", "uninstalled"],
   upgrade_pending: ["ready", "error", "uninstalled"],
   uninstalled: ["installed"], // reinstall
 };
@@ -520,11 +521,10 @@ export function pluginLifecycleManager(
     async disable(pluginId: string, reason?: string): Promise<PluginRecord> {
       const plugin = await requirePlugin(pluginId);
 
-      // Only allow disabling from ready state
-      if (plugin.status !== "ready") {
+      if (plugin.status !== "ready" && plugin.status !== "error") {
         throw badRequest(
           `Cannot disable plugin in status '${plugin.status}'. ` +
-            `Plugin must be in 'ready' status to be disabled.`,
+            `Plugin must be in 'ready' or 'error' status to be disabled.`,
         );
       }
 

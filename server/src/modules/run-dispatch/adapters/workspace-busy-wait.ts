@@ -1,6 +1,12 @@
 import { and, eq, gt, inArray, ne, sql } from "drizzle-orm";
-import { executionWorkspaces, heartbeatRuns, issues, type Db } from "@paperclipai/db";
+import { agents, executionWorkspaces, heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import { readRemoteWorkspaceAuthority } from "@paperclipai/shared";
+import { isAtlasT3CodeAdmission } from "../../../deployment/runtime.js";
+import { atlasM3CheckoutClaimIsActive } from "../../../services/environments.js";
+import { executionWorkspaceService } from "../../../services/execution-workspaces.js";
+import {
+  atlasAdmissionForAgent, atlasM3WorkspaceWaitBinding, resolveAtlasT3Workspace,
+} from "../../../services/heartbeat/atlas-execution.js";
 import { notifyScheduledRetryDispatch } from "../../../services/run-dispatch-notifications.js";
 import { parkScheduledRetryInTx } from "./scheduled-retry-park.js";
 import { readRemoteWorkspaceWriterHold, runOwnerFenceHeldSql } from "../../../services/remote-workspace-writer-hold.js";
@@ -10,6 +16,8 @@ import {
   WORKSPACE_BUSY_RETRY_REASON,
   WORKSPACE_BUSY_SETTLING_RECHECK_MS,
   WORKSPACE_BUSY_WAIT_KEY,
+  readAtlasM3WorkspaceBusyWait,
+  type AtlasM3WorkspaceBusyWait,
   readWorkspaceBusyWait,
   type WorkspaceBusyWait,
 } from "../domain/wake-context.js";
@@ -31,6 +39,11 @@ const waitingSinceSql = sql<string>`${heartbeatRuns.contextSnapshot} -> ${WORKSP
  */
 export async function parkWorkspaceBusyRetryInTx(tx: Db, run: HeartbeatRun, now: Date): Promise<boolean> {
   if (run.status !== "scheduled_retry") return false;
+  const atlasWait = readAtlasM3WorkspaceBusyWait(run.scheduledRetryReason, run.contextSnapshot);
+  if (atlasWait) {
+    if (!(await atlasCheckoutStillHeld(tx, run, atlasWait))) return false;
+    return parkScheduledRetryInTx(tx, run, now, new Date(now.getTime() + WORKSPACE_BUSY_SETTLING_RECHECK_MS));
+  }
   const wait = readWorkspaceBusyWait(run.scheduledRetryReason, run.contextSnapshot);
   if (!wait) return false;
   // The task may have moved to another workspace while parked (a parked retry
@@ -81,6 +94,26 @@ export async function parkWorkspaceBusyRetryInTx(tx: Db, run: HeartbeatRun, now:
     holderLive ? holderStaleAt! + 1_000 : Number.POSITIVE_INFINITY,
   ));
   return parkScheduledRetryInTx(tx, run, now, recheckAt);
+}
+
+async function atlasCheckoutStillHeld(tx: Db, run: HeartbeatRun, wait: AtlasM3WorkspaceBusyWait): Promise<boolean> {
+  // An Atlas claim is host-wide and can outlive its run. Neither company
+  // ownership nor the incumbent run's age proves the checkout is free.
+  if (!(await atlasM3CheckoutClaimIsActive(tx, run.companyId, wait.incumbentClaim))) return false;
+  const [agent] = await tx.select().from(agents)
+    .where(and(eq(agents.companyId, run.companyId), eq(agents.id, run.agentId)));
+  if (!agent) return false;
+  const candidateIssueId = run.contextSnapshot?.issueId;
+  const issueId = typeof candidateIssueId === "string" && candidateIssueId.trim() ? candidateIssueId : null;
+  try {
+    const binding = atlasAdmissionForAgent(agent, run.companyId);
+    if (!binding || !isAtlasT3CodeAdmission(binding)) return false;
+    const { identity, issueRef } = await resolveAtlasT3Workspace(tx, binding, issueId, executionWorkspaceService(tx));
+    return await atlasM3WorkspaceWaitBinding(binding, issueId, identity, issueRef, agent) === wait.workspaceBinding;
+  } catch {
+    // Let normal dispatch diagnose a workspace or admission that is no longer valid.
+    return false;
+  }
 }
 
 /**

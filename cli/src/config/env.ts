@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { randomBytes } from "node:crypto";
 import { config as loadDotenv, parse as parseEnvFileContents } from "dotenv";
+import { parseAgentJwtSigningSecret } from "@paperclipai/shared";
 import { updateEnvFileContents, writeEnvFileAtomicallyIfChanged } from "@paperclipai/shared/env-file";
 import { resolveConfigPath } from "./store.js";
 
@@ -12,6 +13,7 @@ function resolveEnvFilePath(configPath?: string) {
   return path.resolve(path.dirname(resolveConfigPath(configPath)), ".env");
 }
 const loadedEnvFiles = new Set<string>();
+let fileLoadedJwt: { filePath: string; secret: string } | null = null;
 
 function isNonEmpty(value: unknown): value is string {
   return typeof value === "string" && value.trim().length > 0;
@@ -53,18 +55,79 @@ export function loadPaperclipEnvFile(configPath?: string): void {
   loadAgentJwtEnvFile(resolveEnvFilePath(configPath));
 }
 
-export function loadAgentJwtEnvFile(filePath = resolveEnvFilePath()): void {
-  if (loadedEnvFiles.has(filePath)) return;
+export function invalidateLoadedPaperclipEnvFile(filePath = resolveEnvFilePath()): void {
+  const resolved = path.resolve(filePath);
+  loadedEnvFiles.delete(resolved);
+  if (fileLoadedJwt !== null && fileLoadedJwt.filePath === resolved) {
+    if (process.env[JWT_SECRET_ENV_KEY] === fileLoadedJwt.secret) {
+      delete process.env[JWT_SECRET_ENV_KEY];
+    }
+    fileLoadedJwt = null;
+  }
+}
 
-  if (!fs.existsSync(filePath)) return;
-  loadedEnvFiles.add(filePath);
-  loadDotenv({ path: filePath, override: false, quiet: true });
+export function loadAgentJwtEnvFile(filePath = resolveEnvFilePath()): void {
+  const resolvedFilePath = path.resolve(filePath);
+  if (fileLoadedJwt !== null && process.env[JWT_SECRET_ENV_KEY] !== fileLoadedJwt.secret) {
+    fileLoadedJwt = null;
+  }
+  const ownsProcessJwt = fileLoadedJwt !== null;
+
+  if (ownsProcessJwt && fileLoadedJwt!.filePath !== resolvedFilePath) {
+    delete process.env[JWT_SECRET_ENV_KEY];
+    fileLoadedJwt = null;
+  }
+
+  if (!fs.existsSync(resolvedFilePath)) {
+    loadedEnvFiles.delete(resolvedFilePath);
+    if (ownsProcessJwt && fileLoadedJwt?.filePath === resolvedFilePath) {
+      delete process.env[JWT_SECRET_ENV_KEY];
+      fileLoadedJwt = null;
+    }
+    return;
+  }
+
+  if (ownsProcessJwt && fileLoadedJwt?.filePath === resolvedFilePath) {
+    const diskValue = parseEnvFile(fs.readFileSync(resolvedFilePath, "utf-8"))[JWT_SECRET_ENV_KEY];
+    if (diskValue !== fileLoadedJwt.secret) {
+      delete process.env[JWT_SECRET_ENV_KEY];
+      fileLoadedJwt = null;
+    }
+  }
+
+  if (!loadedEnvFiles.has(resolvedFilePath)) {
+    loadedEnvFiles.add(resolvedFilePath);
+    const hadJwtBeforeLoad = process.env[JWT_SECRET_ENV_KEY] !== undefined;
+    loadDotenv({ path: resolvedFilePath, override: false, quiet: true });
+    if (!hadJwtBeforeLoad && process.env[JWT_SECRET_ENV_KEY] !== undefined) {
+      fileLoadedJwt = { filePath: resolvedFilePath, secret: process.env[JWT_SECRET_ENV_KEY]! };
+    }
+    return;
+  }
+
+  if (process.env[JWT_SECRET_ENV_KEY] === undefined) {
+    const raw = fs.readFileSync(resolvedFilePath, "utf-8");
+    const values = parseEnvFile(raw);
+    const fileValue = values[JWT_SECRET_ENV_KEY];
+    if (fileValue !== undefined) {
+      process.env[JWT_SECRET_ENV_KEY] = fileValue;
+      fileLoadedJwt = { filePath: resolvedFilePath, secret: fileValue };
+    }
+  }
+}
+
+export function readOperatorAgentJwtSecretFromEnv(): string | null {
+  const current = process.env[JWT_SECRET_ENV_KEY];
+  if (fileLoadedJwt !== null) {
+    if (current === fileLoadedJwt.secret) return null;
+    fileLoadedJwt = null;
+  }
+  return parseAgentJwtSigningSecret(current) ?? null;
 }
 
 export function readAgentJwtSecretFromEnv(configPath?: string): string | null {
   loadAgentJwtEnvFile(resolveEnvFilePath(configPath));
-  const raw = process.env[JWT_SECRET_ENV_KEY];
-  return isNonEmpty(raw) ? raw!.trim() : null;
+  return parseAgentJwtSigningSecret(process.env[JWT_SECRET_ENV_KEY]) ?? null;
 }
 
 export function readAgentJwtSecretFromEnvFile(filePath = resolveEnvFilePath()): string | null {
@@ -72,8 +135,7 @@ export function readAgentJwtSecretFromEnvFile(filePath = resolveEnvFilePath()): 
 
   const raw = fs.readFileSync(filePath, "utf-8");
   const values = parseEnvFile(raw);
-  const value = values[JWT_SECRET_ENV_KEY];
-  return isNonEmpty(value) ? value!.trim() : null;
+  return parseAgentJwtSigningSecret(values[JWT_SECRET_ENV_KEY]) ?? null;
 }
 
 export function ensureAgentJwtSecret(configPath?: string): { secret: string; created: boolean } {
@@ -90,6 +152,12 @@ export function ensureAgentJwtSecret(configPath?: string): { secret: string; cre
   if (!existingFile) {
     writeAgentJwtEnv(secret, envFilePath);
   }
+  // dotenv will not replace a short value already loaded into this process,
+  // and loadedEnvFiles caches an existing .env even when JWT was absent.
+  // Track the source config so another config in the same process does not
+  // treat a file-derived key as an operator override.
+  fileLoadedJwt = { filePath: envFilePath, secret };
+  process.env[JWT_SECRET_ENV_KEY] = secret;
 
   return { secret, created };
 }

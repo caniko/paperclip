@@ -67,6 +67,7 @@ import {
   sanitizeWorktreeInstanceId,
 } from "../commands/worktree-lib.js";
 import type { PaperclipConfig } from "../config/schema.js";
+import { loadPaperclipEnvFile } from "../config/env.js";
 import { configureFixtureGitIdentity } from "./helpers/git-fixture.js";
 import {
   EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
@@ -1452,11 +1453,12 @@ describe("worktree helpers", () => {
       const repoRoot = path.join(tempRoot, "repo");
       fs.mkdirSync(repoRoot, { recursive: true });
       process.chdir(repoRoot);
-      process.env.PAPERCLIP_AGENT_JWT_SECRET = "source-jwt-secret";
+      const jwtSecret = "source-jwt-secret-at-least-32-characters";
+      process.env.PAPERCLIP_AGENT_JWT_SECRET = jwtSecret;
       process.env.PAPERCLIP_TOOL_ACTION_SIGNING_SECRET = "source-signing-secret";
       await worktreeInitCommand({ empty: true, fromConfig: path.join(tempRoot, "missing.json"), home: path.join(tempRoot, "instances") });
       const env = fs.readFileSync(path.join(repoRoot, ".paperclip/.env"), "utf8");
-      expect(env).not.toContain("source-jwt-secret");
+      expect(env).not.toContain(jwtSecret);
       expect(env).not.toContain("source-signing-secret");
       expect(env).toContain("PAPERCLIP_AGENT_JWT_SECRET=");
       expect(fs.existsSync(path.join(repoRoot, ".paperclip/seed-manifest.json"))).toBe(false);
@@ -1482,7 +1484,8 @@ describe("worktree helpers", () => {
 
     try {
       fs.mkdirSync(repoRoot, { recursive: true });
-      process.env.PAPERCLIP_AGENT_JWT_SECRET = "worktree-shared-secret";
+      const jwtSecret = "worktree-shared-secret-at-least-32-characters";
+      process.env.PAPERCLIP_AGENT_JWT_SECRET = jwtSecret;
       process.env.PAPERCLIP_TOOL_ACTION_SIGNING_SECRET = "worktree-tool-action-secret";
       process.chdir(repoRoot);
 
@@ -1494,10 +1497,77 @@ describe("worktree helpers", () => {
 
       const envPath = path.join(repoRoot, ".paperclip", ".env");
       const envContents = fs.readFileSync(envPath, "utf8");
-      expect(envContents).toContain("PAPERCLIP_AGENT_JWT_SECRET=worktree-shared-secret");
+      expect(envContents).toContain(`PAPERCLIP_AGENT_JWT_SECRET=${jwtSecret}`);
       expect(envContents).toContain("PAPERCLIP_TOOL_ACTION_SIGNING_SECRET=worktree-tool-action-secret");
       expect(envContents).toContain("PAPERCLIP_WORKTREE_NAME=repo");
       expect(envContents).toMatch(/PAPERCLIP_WORKTREE_COLOR=\"#[0-9a-f]{6}\"/);
+
+      const sourceDir = path.join(tempRoot, "source-short");
+      fs.mkdirSync(sourceDir, { recursive: true });
+      fs.writeFileSync(path.join(sourceDir, ".env"), "PAPERCLIP_AGENT_JWT_SECRET=too-short-source-secret\n", "utf8");
+      await worktreeInitCommand({
+        seed: false,
+        force: true,
+        fromConfig: path.join(sourceDir, "config.json"),
+        home: path.join(tempRoot, ".paperclip-worktrees-short-source"),
+      });
+      const refreshedEnv = fs.readFileSync(envPath, "utf8");
+      expect(refreshedEnv).toContain(`PAPERCLIP_AGENT_JWT_SECRET=${jwtSecret}`);
+      expect(refreshedEnv).not.toContain("too-short-source-secret");
+
+      // A key previously loaded from another config file is not an operator override.
+      const otherDir = path.join(tempRoot, "other-instance");
+      fs.mkdirSync(otherDir, { recursive: true });
+      const otherKey = "other-config-loaded-secret-at-least-32-chars";
+      fs.writeFileSync(path.join(otherDir, ".env"), `PAPERCLIP_AGENT_JWT_SECRET=${otherKey}\n`, "utf8");
+      delete process.env.PAPERCLIP_AGENT_JWT_SECRET;
+      loadPaperclipEnvFile(path.join(otherDir, "config.json"));
+      expect(process.env.PAPERCLIP_AGENT_JWT_SECRET).toBe(otherKey);
+      await worktreeInitCommand({
+        seed: false,
+        force: true,
+        fromConfig: path.join(sourceDir, "config.json"),
+        home: path.join(tempRoot, ".paperclip-worktrees-isolated"),
+      });
+      const isolatedEnv = fs.readFileSync(envPath, "utf8");
+      expect(isolatedEnv).not.toContain(otherKey);
+      expect(isolatedEnv).toMatch(/PAPERCLIP_AGENT_JWT_SECRET=[0-9a-f]{64}/);
+
+      // A key preloaded from the target worktree's own .env must be invalidated
+      // when --force replaces that .env, generating and persisting a fresh key.
+      const priorTargetKey = isolatedEnv.match(/PAPERCLIP_AGENT_JWT_SECRET=([0-9a-f]{64})/)?.[1];
+      expect(priorTargetKey).toBeTruthy();
+      delete process.env.PAPERCLIP_AGENT_JWT_SECRET;
+      loadPaperclipEnvFile(path.join(repoRoot, ".paperclip", "config.json"));
+      expect(process.env.PAPERCLIP_AGENT_JWT_SECRET).toBe(priorTargetKey);
+      await worktreeInitCommand({
+        seed: false,
+        force: true,
+        fromConfig: path.join(sourceDir, "config.json"),
+        home: path.join(tempRoot, ".paperclip-worktrees-reinit"),
+      });
+      const reinitEnv = fs.readFileSync(envPath, "utf8");
+      expect(reinitEnv).toMatch(/PAPERCLIP_AGENT_JWT_SECRET=[0-9a-f]{64}/);
+      expect(reinitEnv).not.toContain(priorTargetKey!);
+
+      // Overriding a file-loaded key A to B before --force must clear A's
+      // provenance so restoring A later in the same process stays an override.
+      const reinitKey = reinitEnv.match(/PAPERCLIP_AGENT_JWT_SECRET=([0-9a-f]{64})/)?.[1]!;
+      const overrideKey = "explicit-override-key-at-least-32-characters";
+      delete process.env.PAPERCLIP_AGENT_JWT_SECRET;
+      loadPaperclipEnvFile(path.join(repoRoot, ".paperclip", "config.json"));
+      expect(process.env.PAPERCLIP_AGENT_JWT_SECRET).toBe(reinitKey);
+      process.env.PAPERCLIP_AGENT_JWT_SECRET = overrideKey;
+      await worktreeInitCommand({
+        seed: false,
+        force: true,
+        fromConfig: path.join(sourceDir, "config.json"),
+        home: path.join(tempRoot, ".paperclip-worktrees-override"),
+      });
+      expect(fs.readFileSync(envPath, "utf8")).toContain(`PAPERCLIP_AGENT_JWT_SECRET=${overrideKey}`);
+      process.env.PAPERCLIP_AGENT_JWT_SECRET = reinitKey;
+      loadPaperclipEnvFile(path.join(repoRoot, ".paperclip", "config.json"));
+      expect(process.env.PAPERCLIP_AGENT_JWT_SECRET).toBe(reinitKey);
     } finally {
       process.chdir(originalCwd);
       if (originalJwtSecret === undefined) {

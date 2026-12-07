@@ -352,16 +352,28 @@ export async function resolveRuntimeSkillCache(
 export async function removeRuntimeSkillCache(
   managedRoot: string, skillId: string, afterRemove?: () => Promise<void>,
 ): Promise<void> {
+  return withRuntimeSkillCacheRemoval(managedRoot, skillId, afterRemove && (async (remove) => {
+    await remove();
+    await afterRemove();
+  }));
+}
+
+/** Allows a caller to authorize removal and commit while builders remain excluded. */
+export async function withRuntimeSkillCacheRemoval(
+  managedRoot: string, skillId: string, aroundRemove?: (remove: () => Promise<void>) => Promise<void>,
+): Promise<void> {
   const root = runtimeSkillCacheRoot(managedRoot, skillId);
   const namespace = path.dirname(root);
-  try { await assertDirectories(namespace, managedRoot, Boolean(afterRemove)); }
-  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT" && !afterRemove) return; throw error; }
+  try { await assertDirectories(namespace, managedRoot, Boolean(aroundRemove)); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT" && !aroundRemove) return; throw error; }
   await publishLocked(namespace, skillId, async () => {
-    try {
-      await assertDirectories(root, managedRoot);
-      await removeTree(root);
-    } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
-    // Commit deletion while builders remain excluded. Lock/cleanup failures leave the row intact.
-    await afterRemove?.();
+    const remove = async () => {
+      try {
+        await assertDirectories(root, managedRoot);
+        await removeTree(root);
+      } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+    };
+    if (aroundRemove) await aroundRemove(remove);
+    else await remove();
   });
 }

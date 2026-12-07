@@ -15,7 +15,7 @@ import { assertLocalImportOutsideSkillPackageCache } from "./skill-local-import-
 import type { AuthorizationActor } from "./authorization.js";
 import { updateAgentConfigurationInTransaction } from "./agent-configuration-transaction.js";
 import { logger } from "../middleware/logger.js";
-import { removeRuntimeSkillCache, resolveRuntimeSkillCache, runtimeSkillCacheSpec } from "./runtime-skill-cache.js";
+import { removeRuntimeSkillCache, resolveRuntimeSkillCache, runtimeSkillCacheSpec, withRuntimeSkillCacheRemoval } from "./runtime-skill-cache.js";
 import { createHash, randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import path from "node:path";
@@ -40,6 +40,7 @@ import {
   costEvents,
   documents,
   issueAttachments,
+  deploymentResources,
   issueDocuments,
   issues,
   issueThreadInteractions,
@@ -3284,9 +3285,14 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
         continue;
       }
 
-      await removeRuntimeSkillCache(resolveManagedSkillsRoot(companyId), skill.id, async () => {
-        await fs.rm(resolveRuntimeSkillMaterializedPath(companyId, skill), { recursive: true, force: true });
+      await withRuntimeSkillCacheRemoval(resolveManagedSkillsRoot(companyId), skill.id, async (removeCache) => {
         await db.transaction(async tx => {
+          await tx.execute(sql`select pg_advisory_xact_lock(1735289201)`);
+          const [binding] = await tx.select({ id: deploymentResources.resourceId }).from(deploymentResources)
+            .where(and(eq(deploymentResources.kind, "skill"), eq(deploymentResources.resourceId, skill.id))).limit(1);
+          if (binding) return;
+          await removeCache();
+          await fs.rm(resolveRuntimeSkillMaterializedPath(companyId, skill), { recursive: true, force: true });
           await notifyDeliveryWork(tx, DELIVERY_QUEUES.skillPackages);
           await notifySkillVersionRetention(tx, companyId);
           await tx.delete(companySkills).where(eq(companySkills.id, skill.id));
@@ -7513,15 +7519,28 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       for (const item of moved.reverse()) await fs.rename(item.quarantine, item.source);
       moved.length = 0;
     }
+    const cacheRemovals: Array<() => Promise<void>> = [];
     async function withCacheLocks(index: number): Promise<CompanySkill[]> {
       if (index < initial.length) {
         if (initial[index]!.sourceType === "managed") return withCacheLocks(index + 1);
         let result: CompanySkill[] = [];
-        await removeRuntimeSkillCache(managedRoot, initial[index]!.id, async () => { result = await withCacheLocks(index + 1); });
+        await withRuntimeSkillCacheRemoval(managedRoot, initial[index]!.id, async (removeCache) => {
+          cacheRemovals.push(removeCache);
+          result = await withCacheLocks(index + 1);
+        });
         return result;
       }
       try {
         return await db.transaction(async tx => {
+          // Serialize with deployment adoption/release before touching skill content.
+          if (initial.length) {
+            await tx.execute(sql`select pg_advisory_xact_lock(1735289201)`);
+            const [binding] = await tx.select({ id: deploymentResources.resourceId }).from(deploymentResources)
+              .where(and(eq(deploymentResources.kind, "skill"),
+                inArray(deploymentResources.resourceId, initial.map(skill => skill.id)))).limit(1);
+            if (binding) throw conflict("Declaratively owned skills cannot be deleted; remove the declaration first");
+          }
+          for (const removeCache of cacheRemovals) await removeCache();
           await notifyDeliveryWork(tx, DELIVERY_QUEUES.skillPackages);
           if (initial.length) await notifySkillVersionRetention(tx, companyId);
           await beforeDelete?.(tx);

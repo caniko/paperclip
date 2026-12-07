@@ -232,6 +232,7 @@ import {
   DEFAULT_LOCAL_PLUGIN_DIR,
   pluginLoader,
   type PluginLoader,
+  type PluginLoaderOptions,
 } from "./services/plugin-loader.js";
 import {
   SELF_HOSTED_AUTO_INSTALL_KEYS,
@@ -261,7 +262,7 @@ import { chatFailedRetryNoticeWork } from "./services/chat-failed-retry-notice-w
 import { chatRunMilestoneWork } from "./services/chat-run-milestone-work.js";
 import { heartbeatService } from "./services/heartbeat.js";
 import { registerInterruptedTurnChatRetry } from "./services/heartbeat/restart-interrupted-turn.js";
-import { pluginLifecycleManager } from "./services/plugin-lifecycle.js";
+import { pluginLifecycleManager, type PluginLifecycleManager } from "./services/plugin-lifecycle.js";
 import { loadPluginAppCatalog } from "./services/plugin-app-catalog.js";
 import { setPluginConnectorWorkers } from "./services/plugin-connector-runtime.js";
 import { completeLegacyPluginToolAccess } from "./services/plugin-connector-legacy-access.js";
@@ -482,6 +483,55 @@ export function createManagedBundledPluginWorkerRecovery(input: {
   };
 }
 
+export interface BundledPluginStartup {
+  catalogRoot: string;
+  managed: boolean;
+  managedBundledPluginKeys: readonly string[];
+  loaderOptions: PluginLoaderOptions;
+  ensureManifests(loader?: PluginLoader, lifecycle?: PluginLifecycleManager): Promise<void>;
+}
+
+/** Resolve the catalog once; declarative startup registers it before applying plugin config. */
+export function prepareBundledPluginStartup(db: Db, opts: {
+  managedPluginAutoInstall?: readonly string[] | null;
+  bundledPluginCatalogRoot?: string;
+  localPluginDir?: string;
+  pluginMigrationDb?: Db;
+}): BundledPluginStartup {
+  const keys = resolveManagedBundledPluginKeys(opts.managedPluginAutoInstall);
+  const catalogRoot = opts.bundledPluginCatalogRoot ?? resolveBundledCatalogRoot(process.env);
+  const distribution = readDistributionPluginCatalog(catalogRoot, BUNDLED_PLUGIN_CATALOG);
+  const managed = keys !== null;
+  const installs = resolveBundledPluginInstalls(keys ?? SELF_HOSTED_AUTO_INSTALL_KEYS, {
+    catalogRoot, env: process.env, enforceCatalogRoot: managed, distributionPlugins: distribution,
+  });
+  const resolver = managed ? createBundledPluginPackageResolver(installs) : undefined;
+  const loaderOptions: PluginLoaderOptions = {
+    localPluginDir: opts.localPluginDir ?? DEFAULT_LOCAL_PLUGIN_DIR,
+    migrationDb: opts.pluginMigrationDb,
+    assertPackageActivation: resolver?.assertActivation ?? distributionPluginActivationGuard(catalogRoot, distribution, keys),
+    resolvePackageRoot: resolver?.resolve,
+    prebuiltOnly: managed,
+    enableLocalFilesystem: !managed,
+    enableNpmDiscovery: !managed,
+  };
+  let manifestsReady: Promise<void> | undefined;
+  return {
+    catalogRoot,
+    managed,
+    managedBundledPluginKeys: managed ? installs.map(install => install.pluginKey) : [],
+    loaderOptions,
+    ensureManifests(loader, lifecycle) {
+      return manifestsReady ??= ensureBundledPlugins(installs, {
+        registry: pluginRegistryService(db),
+        loader: loader ?? pluginLoader(db, loaderOptions),
+        lifecycle: lifecycle ?? pluginLifecycleManager(db),
+        logger,
+      }, { reinstallUninstalled: managed, preservePackagePath: managed });
+    },
+  };
+}
+
 export async function createApp(
   db: Db,
   opts: {
@@ -534,6 +584,7 @@ export async function createApp(
     managedPluginAutoInstall?: readonly string[] | null;
     /** Test override for the bundled plugin catalog root. */
     bundledPluginCatalogRoot?: string;
+    bundledPluginStartup?: BundledPluginStartup;
     serverMetricsEnabled?: boolean;
   },
 ) {
@@ -748,31 +799,15 @@ export async function createApp(
     res.set("Cache-Control", "no-store"); res.set("Referrer-Policy", "no-referrer");
     res.redirect(303, await chatChannels.githubWizard.identityCallback(String(req.query.state ?? ""), String(req.query.code ?? ""), req.actor));
   });
-  const managedAutoInstallKeys = resolveManagedBundledPluginKeys(opts.managedPluginAutoInstall);
-  const bundledCatalogRoot =
-    opts.bundledPluginCatalogRoot ?? resolveBundledCatalogRoot(process.env);
-  const distributionPlugins = readDistributionPluginCatalog(bundledCatalogRoot, BUNDLED_PLUGIN_CATALOG);
-  const bundledPluginInstalls = resolveBundledPluginInstalls(
-    managedAutoInstallKeys ?? SELF_HOSTED_AUTO_INSTALL_KEYS,
-    {
-      catalogRoot: bundledCatalogRoot,
-      env: process.env,
-      enforceCatalogRoot: managedAutoInstallKeys !== null,
-      distributionPlugins,
-    },
-  );
-  const bundledPackageResolver = managedAutoInstallKeys === null ? undefined : createBundledPluginPackageResolver(bundledPluginInstalls);
-  const managedBundledPluginKeys =
-    managedAutoInstallKeys !== null
-      ? bundledPluginInstalls.map((install) => install.pluginKey)
-      : [];
+  const bundled = opts.bundledPluginStartup ?? prepareBundledPluginStartup(db, opts);
+  const { managedBundledPluginKeys } = bundled;
   let runtimePluginLoader: Pick<PluginLoader, "loadSingle"> | null = null;
   // A sibling process can install a managed bundled plugin while this process
   // skips the mid-install row, then finish the row after this process's
   // loadAll() pass. The capabilities route may recover only those managed
   // bundles by starting their ready-but-unstarted worker lazily.
   const recoverManagedBundledPluginWorker =
-    managedAutoInstallKeys !== null
+    bundled.managed
       ? createManagedBundledPluginWorkerRecovery({
           managedBundledPluginKeys,
           workerManager,
@@ -1077,15 +1112,7 @@ export async function createApp(
   let viteHmrServer: HttpServer | null = null;
   const loader = pluginLoader(
     db,
-    {
-      localPluginDir: opts.localPluginDir ?? DEFAULT_LOCAL_PLUGIN_DIR,
-      migrationDb: opts.pluginMigrationDb,
-      assertPackageActivation: bundledPackageResolver?.assertActivation ?? distributionPluginActivationGuard(bundledCatalogRoot, distributionPlugins, managedAutoInstallKeys),
-      resolvePackageRoot: bundledPackageResolver?.resolve,
-      prebuiltOnly: managedAutoInstallKeys !== null,
-      enableLocalFilesystem: managedAutoInstallKeys === null,
-      enableNpmDiscovery: managedAutoInstallKeys === null,
-    },
+    bundled.loaderOptions,
     {
       workerManager,
       eventBus,
@@ -1198,7 +1225,7 @@ export async function createApp(
   app.use(
     pluginUiStaticRoutes(db, {
       localPluginDir: opts.localPluginDir ?? DEFAULT_LOCAL_PLUGIN_DIR,
-      resolvePackageRoot: bundledPackageResolver?.resolve,
+      resolvePackageRoot: bundled.loaderOptions.resolvePackageRoot,
     }),
   );
 
@@ -1463,54 +1490,17 @@ export async function createApp(
   void toolDispatcher.initialize().catch((err) => {
     logger.error({ err }, "Failed to initialize plugin tool dispatcher");
   });
-  const devWatcher = managedAutoInstallKeys !== null ? null : createPluginDevWatcher(
+  const devWatcher = bundled.managed ? null : createPluginDevWatcher(
     lifecycle,
     async (pluginId) =>
       (await pluginRegistry.getById(pluginId))?.packagePath ?? null,
     undefined,
-    { unwatchedRoots: [bundledCatalogRoot] },
+    { unwatchedRoots: [bundled.catalogRoot] },
   );
-  // Auto-provision bundled plugins so their providers are registered for
-  // agent runs. Bundles are excluded from the pnpm
-  // workspace and built standalone into the image (see Dockerfile), then
-  // installed here from their local paths. This runs BEFORE loadAll() so
-  // loadAll() can activate them in the same startup pass.
-  //
-  // Workers are started exactly once, by loadAll(): the `lifecycle` manager
-  // above is constructed without a runtime-capable loader
-  // (pluginLifecycleManager(db, { workerManager }) — no `loader` option), so
-  // the lifecycle.load() that ensureBundledPlugins performs per newly
-  // installed bundle only records the `ready` status and does not spawn a
-  // worker (see activateReadyPlugin in services/plugin-lifecycle.ts).
-  //
-  // Managed instances (`plugins.autoInstall` from PAPERCLIP_MANAGED_CONFIG)
-  // drive the key list from the control plane; self-hosted instances keep
-  // the pre-existing behavior of ensuring only the kubernetes bundle.
-  //
-  // Resolution is deliberately synchronous and NOT fail-safe: an
-  // unknown key or a path escaping the bundled catalog root throws out of
-  // createApp so a managed instance refuses to start (positive allowlist,
-  // fail closed).
-  // SAFETY: installation is fully fail-safe. Any failure
-  // (missing bundle, install error, load error) is caught, logged, and
-  // swallowed per plugin so the server ALWAYS finishes booting. A degraded
-  // boot (a provider unavailable, some agents cannot run) is strictly
-  // preferable to a crash loop.
-  //
-  // The chain is not awaited here (createApp stays fast), but the settled
-  // promise is exposed via `app.locals.bundledPluginsStartup` so boot steps
-  // that must not outrun plugin availability — managed sandbox environments
-  // (`applyManagedEnvironments`) run before the heartbeat resumes queued
-  // runs — can sequence on it. It never rejects.
-  const bundledPluginManifestsReady = ensureBundledPlugins(
-    bundledPluginInstalls,
-    { registry: pluginRegistry, loader, lifecycle, logger },
-    // Managed mode reinstalls soft-uninstalled bundles (the control plane
-    // owns provisioning); self-hosted leaves an operator's uninstall alone.
-    // Disabled plugins never start automatically. Added distribution permissions
-    // still enter upgrade_pending so enabling them requires an operator decision.
-    { reinstallUninstalled: managedAutoInstallKeys !== null, preservePackagePath: managedAutoInstallKeys !== null },
-  );
+  // Declarative startup already registered manifests and applied company config.
+  // Other starts register here. In either case loadAll owns worker activation.
+  // Managed environments wait for this chain before resuming execution.
+  const bundledPluginManifestsReady = bundled.ensureManifests(loader, lifecycle);
   app.locals.bundledPluginManifestsReady = trackIdleWork(bundledPluginManifestsReady);
   const bundledPluginsStartup = bundledPluginManifestsReady
     .then(() => loader.loadAll())

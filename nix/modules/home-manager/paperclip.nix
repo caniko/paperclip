@@ -5,20 +5,36 @@
   ...
 }: let
   cfg = config.programs.paperclip;
+  inherit (import ./plugin-config-check.nix lib) checkManifest;
+  runtimePath = lib.types.strMatching "^/[^[:space:]]+$";
+  wrapperEnv = flag: vars: lib.mapAttrsToList
+    (name: value: "${flag} ${name} ${lib.escapeShellArg value}")
+    (lib.filterAttrs (_: value: value != null) vars);
+  wrapperArgs = lib.concatStringsSep " " (
+    wrapperEnv "--set" {
+      PAPERCLIP_API_URL = cfg.apiUrl;
+      PAPERCLIP_COMPANY_ID = cfg.companyId;
+      PAPERCLIP_API_KEY_FILE = cfg.apiKeyFile;
+    }
+    ++ wrapperEnv "--set-default" {
+      PAPERCLIP_PROFILE = cfg.profile;
+      PAPERCLIP_CONTEXT = cfg.context;
+      PAPERCLIP_AUTH_STORE = cfg.authStore;
+    }
+  );
   client = pkgs.runCommand "paperclip-client" {nativeBuildInputs = [pkgs.makeWrapper];} ''
     mkdir -p "$out/bin"
-    makeWrapper ${cfg.package}/bin/paperclip "$out/bin/paperclip" \
-      ${
-      lib.optionalString (cfg.apiUrl != null) "--set PAPERCLIP_API_URL ${lib.escapeShellArg cfg.apiUrl}"
-    } \
-      ${
-      lib.optionalString (
-        cfg.companyId != null
-      ) "--set PAPERCLIP_COMPANY_ID ${lib.escapeShellArg cfg.companyId}"
-    } \
-      ${lib.optionalString (
-      cfg.apiKeyFile != null
-    ) "--set PAPERCLIP_API_KEY_FILE ${lib.escapeShellArg cfg.apiKeyFile}"}
+    bin=${cfg.package}/bin
+    canonical=paperclip
+    if [ ! -x "$bin/$canonical" ]; then
+      canonical=paperclipai
+    fi
+    makeWrapper "$bin/$canonical" "$out/bin/paperclip" ${wrapperArgs}
+    for name in paperclipai pc; do
+      if [ -x "$bin/$name" ]; then
+        makeWrapper "$bin/$name" "$out/bin/$name" ${wrapperArgs}
+      fi
+    done
   '';
 in {
   imports = [./service.nix];
@@ -29,7 +45,7 @@ in {
       default = pkgs.paperclip;
       defaultText = lib.literalExpression "pkgs.paperclip";
       description = ''
-        Paperclip package providing bin/paperclip. When the client is enabled
+        Paperclip package providing bin/paperclip or bin/paperclipai. When the client is enabled
         with apiKeyFile, this must be a package attribute set declaring
         supportsPaperclipApiKeyFile = true. The marker declares full protected
         credential-file runtime support from Paperclip #14466, not just support
@@ -47,7 +63,7 @@ in {
       description = "Default company ID, for example from a deployment binding.";
     };
     apiKeyFile = lib.mkOption {
-      type = lib.types.nullOr (lib.types.strMatching "^/[^[:space:]]+$");
+      type = lib.types.nullOr runtimePath;
       default = null;
       description = ''
         Runtime CLI credential file outside the Nix store. The client reads the
@@ -56,9 +72,25 @@ in {
         for Paperclip #14466's protected credential-file runtime support.
       '';
     };
+    profile = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "Default profile for the CLI client.";
+    };
+    context = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "Default context file for the CLI client.";
+    };
+    authStore = lib.mkOption {
+      type = lib.types.nullOr runtimePath;
+      default = null;
+      description = "Runtime authentication store path outside the Nix store.";
+    };
     deployments = lib.mkOption {
       type = lib.types.attrsOf (lib.types.attrsOf (pkgs.formats.json {}).type);
       default = {};
+      apply = lib.mapAttrs (_: checkManifest);
       description = ''
         Nonsecret native deployment manifests, keyed by a native resource key.
         Home Manager writes these declarations under XDG configuration. The
@@ -87,6 +119,12 @@ in {
           == null
           || !(cfg.apiKeyFile == builtins.storeDir || lib.hasPrefix "${builtins.storeDir}/" cfg.apiKeyFile);
         message = "Paperclip CLI credentials must be runtime files outside the Nix store.";
+      }
+      {
+        assertion =
+          cfg.authStore == null
+          || !(cfg.authStore == builtins.storeDir || lib.hasPrefix "${builtins.storeDir}/" cfg.authStore);
+        message = "Paperclip CLI authStore must be outside the Nix store.";
       }
       {
         assertion = lib.all (name: builtins.match "[a-z][a-z0-9_-]{0,62}" name != null) (

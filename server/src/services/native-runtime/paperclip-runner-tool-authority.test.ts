@@ -131,7 +131,7 @@ describe("PaperclipRunnerToolAuthority", () => {
       const controllerAddress = controller.address();
       const callbackAddress = callback.address();
       if (!controllerAddress || typeof controllerAddress === "string" || !callbackAddress || typeof callbackAddress === "string") throw new Error("Expected owned TCP listeners");
-      vi.stubEnv("PAPERCLIP_AGENT_JWT_SECRET", "private-controller-test-secret");
+      vi.stubEnv("PAPERCLIP_AGENT_JWT_SECRET", "private-controller-test-signing-secret");
       vi.stubEnv("PAPERCLIP_RUNNER_API_TOOLS_ENABLED", "true");
       vi.stubEnv("PAPERCLIP_API_URL", `http://127.0.0.1:${callbackAddress.port}`);
       vi.stubEnv("PAPERCLIP_AUTH_PUBLIC_BASE_URL", "https://callback-only.example.test");
@@ -722,7 +722,7 @@ describe("PaperclipRunnerToolAuthority", () => {
     const previousEnabled = process.env.PAPERCLIP_RUNNER_API_TOOLS_ENABLED;
     const previousCompanies = process.env.PAPERCLIP_RUNNER_API_TOOLS_COMPANY_IDS;
     const previousSecret = process.env.PAPERCLIP_AGENT_JWT_SECRET;
-    process.env.PAPERCLIP_AGENT_JWT_SECRET = "hire-agent-test-secret";
+    process.env.PAPERCLIP_AGENT_JWT_SECRET = "hire-agent-test-signing-secret-for-fixtures";
     process.env.PAPERCLIP_RUNNER_API_TOOLS_ENABLED = "true";
     process.env.PAPERCLIP_RUNNER_API_TOOLS_COMPANY_IDS = companyId;
     const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(
@@ -784,7 +784,7 @@ describe("PaperclipRunnerToolAuthority", () => {
   });
 
   it("dispatches cross-task Markdown documents that pass route validation and persist revisions", async () => {
-    vi.stubEnv("PAPERCLIP_AGENT_JWT_SECRET", "document-test-secret");
+    vi.stubEnv("PAPERCLIP_AGENT_JWT_SECRET", "document-test-signing-secret-for-fixtures");
     const taskId = randomUUID();
     await db.insert(issues).values({ id: taskId, companyId, title: "Cross-task document target", status: "todo" });
     const service = documentService(db);

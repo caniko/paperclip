@@ -1,5 +1,5 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
-import { normalizeAgentApiKeyScope, type AgentApiKeyScope } from "@paperclipai/shared";
+import { normalizeAgentApiKeyScope, parseAgentJwtSigningSecret, type AgentApiKeyScope } from "@paperclipai/shared";
 import { resolvePaperclipInstanceId } from "./home-paths.js";
 import { deploymentServerCredential } from "./deployment/runtime.js";
 
@@ -39,7 +39,8 @@ function parseBooleanEnv(value: string | undefined): boolean {
 }
 
 function jwtConfig() {
-  const secret = deploymentServerCredential("auth") || process.env.PAPERCLIP_AGENT_JWT_SECRET?.trim() || process.env.BETTER_AUTH_SECRET?.trim();
+  const secret = deploymentServerCredential("agentJwt") ?? parseAgentJwtSigningSecret(process.env.PAPERCLIP_AGENT_JWT_SECRET)
+    ?? deploymentServerCredential("auth") ?? parseAgentJwtSigningSecret(process.env.BETTER_AUTH_SECRET);
   if (!secret) return null;
 
   return {

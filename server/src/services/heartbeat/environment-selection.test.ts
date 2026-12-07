@@ -8,7 +8,7 @@ import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { resolvePaperclipInstanceRoot } from "../../home-paths.js";
-import { EnvironmentCapacityExhaustedError, environmentService } from "../environments.js";
+import { AtlasM3CheckoutBusyError, EnvironmentCapacityExhaustedError, environmentService } from "../environments.js";
 import { executionWorkspaceService } from "../execution-workspaces.js";
 import { instanceSettingsService } from "../instance-settings.js";
 import { resolveSshAuthenticationBeforeRouting, selectHeartbeatEnvironment, selectHeartbeatOverflowEnvironmentId, type HeartbeatEnvironmentSelectionInput } from "./environment-selection.js";
@@ -193,6 +193,38 @@ it("releases an Atlas slot if the actual acquired target differs before preparat
     getById, acquireLease: vi.fn(async () => ({ id: "lease", environmentId: environment.id }) as EnvironmentLease), releaseLease,
   } })).rejects.toThrow("differs from the controller pin");
   expect(releaseLease).toHaveBeenCalledExactlyOnceWith("lease", "failed");
+});
+
+it.each([undefined, true, false])("enforces pinned SSH host auth at lease admission (%s)", async (useHostAuth) => {
+  const binding: AtlasAdmission = {
+    companyId: "company", agentId: "agent", environmentId: "environment", adapterType: "opencode_local",
+    host: "127.0.0.1", port: 2222, username: "worker", hostKey: "ssh-ed25519 fixture", privateKeyCredential: "worker-key",
+    workspaceClass: "copy-scratch", remoteWorkspacePath: "/worker/work", command: "/worker/opencode", sshExecutable: "/bin/ssh",
+    model: "openai/gpt-5.4", variant: "high", standalone: true,
+  };
+  const environment: Environment = { id: binding.environmentId, name: "Atlas", description: null, metadata: null,
+    createdAt: new Date(), updatedAt: new Date(), driver: "ssh", status: "active", envVars: {}, config: {
+    host: binding.host, port: binding.port, username: binding.username, remoteWorkspacePath: binding.remoteWorkspacePath,
+    knownHosts: `[${binding.host}]:${binding.port} ${binding.hostKey}`, strictHostKeyChecking: true,
+    privateKeyCredential: binding.privateKeyCredential, ...(useHostAuth === undefined ? {} : { useHostAuth }),
+  } };
+  const now = new Date();
+  const acquireLease = vi.fn(async (): Promise<EnvironmentLease> => ({
+    id: "lease", companyId: binding.companyId, environmentId: binding.environmentId, heartbeatRunId: "run",
+    provider: "ssh", status: "active", leasePolicy: "ephemeral", providerLeaseId: null,
+    executionWorkspaceId: null, issueId: null, expiresAt: null, releasedAt: null, failureReason: null, cleanupStatus: null,
+    acquiredAt: now, lastUsedAt: now, createdAt: now, updatedAt: now,
+    metadata: { driver: "ssh", agentId: binding.agentId, remoteCwd: binding.remoteWorkspacePath },
+  }));
+  const run = acquireAtlasExecution({ binding, issueId: null, runId: "run", environments: {
+    getById: async () => environment, acquireLease, releaseLease: vi.fn(async () => null),
+  } });
+  if (useHostAuth === false) {
+    await expect(run).rejects.toThrow("differs from the controller pin");
+    expect(acquireLease).not.toHaveBeenCalled();
+  } else {
+    await expect(run).resolves.toMatchObject({ environment: { id: binding.environmentId }, lease: { id: "lease" } });
+  }
 });
 
 it("admits only the pinned M3 config and checks workspace containment again at dispatch", async () => {
@@ -402,7 +434,7 @@ describe.skipIf(!support.supported)("heartbeat environment selection boundary", 
     const results = await Promise.allSettled([reserve(issue, input.agent.id), reserve(aliasIssue!, agent!.id)]);
     const [held] = results.flatMap(result => result.status === "fulfilled" ? [result.value.lease] : []);
     expect(results.filter(result => result.status === "rejected")).toEqual([
-      expect.objectContaining({ reason: expect.any(EnvironmentCapacityExhaustedError) }),
+      expect.objectContaining({ reason: expect.any(AtlasM3CheckoutBusyError) }),
     ]);
     expect(held?.metadata).toMatchObject({ atlasM3WorkspacePath: await realpath(sourcePath) });
     await expect(reserve(otherIssue!, agent!.id)).resolves.toMatchObject({ lease: { status: "active" } });
@@ -410,7 +442,7 @@ describe.skipIf(!support.supported)("heartbeat environment selection boundary", 
       metadata: sql`${environmentLeases.metadata} || '{"stopVerificationRequired":true,"stopVerified":false,"atlasM3WorkspaceSerial":false}'::jsonb`,
     }).where(eq(environmentLeases.id, held!.id));
     expect(await service.releaseLease(held!.id)).toBeNull();
-    await expect(reserve(aliasIssue!, agent!.id)).rejects.toBeInstanceOf(EnvironmentCapacityExhaustedError);
+    await expect(reserve(aliasIssue!, agent!.id)).rejects.toBeInstanceOf(AtlasM3CheckoutBusyError);
     await db.update(environmentLeases).set({
       metadata: sql`${environmentLeases.metadata} || '{"stopVerified":true}'::jsonb`,
     }).where(eq(environmentLeases.id, held!.id));
@@ -429,11 +461,12 @@ describe.skipIf(!support.supported)("heartbeat environment selection boundary", 
     const outsideOwner = join(root, "outside-owner");
     const outsideLinked = join(allowed, "outside-linked");
     await mkdir(join(allowed, "nested"), { recursive: true });
+    const gitOptions = { env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_SYSTEM: "/dev/null" } };
     for (const [repo, wt] of [[owner, linked], [outsideOwner, outsideLinked]] as const) {
-      execFileSync("git", ["init", "-q", "--initial-branch=main", repo]);
+      execFileSync("git", ["init", "-q", "--initial-branch=main", repo], gitOptions);
       execFileSync("git", ["-C", repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
-        "commit", "-qm", "Initial", "--allow-empty"]);
-      execFileSync("git", ["-C", repo, "worktree", "add", "-qb", "linked", wt]);
+        "commit", "-qm", "Initial", "--allow-empty"], gitOptions);
+      execFileSync("git", ["-C", repo, "worktree", "add", "-qb", "linked", wt], gitOptions);
     }
     const [source] = await db.insert(projectWorkspaces).values({ companyId, projectId: project.id,
       name: "Linked source", cwd: linked, sourceType: "local_path" }).returning();

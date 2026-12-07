@@ -22,6 +22,7 @@ import { Readable } from "node:stream";
 import * as p from "@clack/prompts";
 import pc from "picocolors";
 import { and, eq, inArray, sql } from "drizzle-orm";
+import { parseAgentJwtSigningSecret } from "@paperclipai/shared";
 import {
   resolveCanonicalWorktreeSeedSource,
   resolveRegisteredWorktreeSeedSource,
@@ -67,7 +68,7 @@ import {
   prepareEmbeddedPostgresNativeRuntime,
 } from "@paperclipai/db";
 import type { Command } from "commander";
-import { ensureAgentJwtSecret, ensureToolActionSigningSecret, loadPaperclipEnvFile, mergePaperclipEnvEntries, readPaperclipEnvEntries, resolvePaperclipEnvFile } from "../config/env.js";
+import { ensureAgentJwtSecret, ensureToolActionSigningSecret, invalidateLoadedPaperclipEnvFile, loadPaperclipEnvFile, mergePaperclipEnvEntries, readOperatorAgentJwtSecretFromEnv, readPaperclipEnvEntries, resolvePaperclipEnvFile } from "../config/env.js";
 import { expandHomePrefix } from "../config/home.js";
 import type { PaperclipConfig } from "../config/schema.js";
 import { readConfig, resolveConfigPath, writeConfig } from "../config/store.js";
@@ -2442,6 +2443,7 @@ async function runWorktreeInit(opts: WorktreeInitOptions): Promise<void> {
     // checkout, and a recursive rmSync here would nuke them all.
     rmSync(paths.configPath, { force: true });
     rmSync(paths.envPath, { force: true });
+    invalidateLoadedPaperclipEnvFile(paths.envPath);
     const seedMarkers = resolveWorktreeSeedMarkerPaths(paths.configPath);
     rmSync(seedMarkers.manifest, { force: true });
     rmSync(seedMarkers.pending, { force: true });
@@ -2508,8 +2510,8 @@ async function runWorktreeInit(opts: WorktreeInitOptions): Promise<void> {
   }
   const sourceEnvEntries = readPaperclipEnvEntries(resolvePaperclipEnvFile(sourceConfigPath));
   const existingAgentJwtSecret =
-    opts.empty ? randomBytes(32).toString("base64url") : nonEmpty(sourceEnvEntries.PAPERCLIP_AGENT_JWT_SECRET) ??
-    nonEmpty(process.env.PAPERCLIP_AGENT_JWT_SECRET);
+    opts.empty ? randomBytes(32).toString("base64url") : parseAgentJwtSigningSecret(sourceEnvEntries.PAPERCLIP_AGENT_JWT_SECRET) ??
+    readOperatorAgentJwtSecretFromEnv();
   const existingToolActionSigningSecret =
     opts.empty ? randomBytes(32).toString("base64url") : nonEmpty(sourceEnvEntries.PAPERCLIP_TOOL_ACTION_SIGNING_SECRET) ??
     nonEmpty(process.env.PAPERCLIP_TOOL_ACTION_SIGNING_SECRET);

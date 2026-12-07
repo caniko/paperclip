@@ -81,6 +81,15 @@ const schemas: Record<string, z.ZodType> = {
     instructionsFilePath: text.optional(), promptTemplate: z.string().optional(),
     bootstrapPromptTemplate: z.string().optional(),
   }).strict(),
+  gemini_local: z.object({
+    engine: z.literal("cli"),
+    cliFlavor: z.enum(["gemini", "agy"]).optional(),
+    command: text.optional(), model: text.optional(), cwd: text.optional(),
+    timeoutSec: duration.optional(), graceSec: duration.optional(),
+    instructionsFilePath: text.optional(), env: env.optional(),
+    extraArgs: z.array(z.string()).optional(),
+    dangerouslySkipPermissions: z.boolean().optional(),
+  }).strict(),
   // T3 Code threads through the host-local `t3` CLI. The agent runs in the
   // T3 Code server's provider, so the env configures only the `t3` client.
   t3code_local: z.object({
@@ -107,14 +116,22 @@ const schemas: Record<string, z.ZodType> = {
 
 export function validateDeclaredAdapterConfig(
   type: string, config: Record<string, unknown>, credentials: Record<string, string>,
+  { atlasGemini = false }: { atlasGemini?: boolean } = {},
 ): void {
   const schema = Object.hasOwn(schemas, type) ? schemas[type] : undefined;
   if (!schema) throw new Error("Adapter has no native deployment configuration contract");
   if (!schema.safeParse(config).success) throw new Error("Invalid declared adapter configuration");
+  if (type === "gemini_local" && (atlasGemini
+    ? Object.hasOwn(config, "dangerouslySkipPermissions")
+    : typeof config.dangerouslySkipPermissions !== "boolean")) {
+    throw new Error(atlasGemini
+      ? "Pinned Atlas Gemini takes its permission policy from the admission"
+      : "Declared Gemini requires an explicit dangerouslySkipPermissions boolean");
+  }
   for (const field of Object.keys(credentials)) {
     if (type === "hermes_gateway" && field === "apiKey") continue;
     if ((type === "opencode_local" && config.standalone === true)
-      || !["process", "opencode_local", "claude_local"].includes(type) || !/^env\.[A-Z_][A-Z0-9_]*$/.test(field)
+      || !["process", "opencode_local", "claude_local", "gemini_local"].includes(type) || !/^env\.[A-Z_][A-Z0-9_]*$/.test(field)
       || /^(PAPERCLIP_|DATABASE_|BETTER_AUTH_|NODE_OPTIONS$|LD_)/.test(field.slice(4))) {
       throw new Error("Unsupported or reserved adapter credential binding");
     }

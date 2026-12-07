@@ -30,6 +30,48 @@ export function parseSecretRefBindingObject(value: unknown): SecretRefBindingObj
   return null;
 }
 
+export function isSchemaObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+/**
+ * In Draft-07+, a fragment-only `$id` (e.g. `#section`) declares a location-
+ * independent anchor inside the enclosing schema resource rather than a new
+ * JSON Pointer document root.
+ */
+export function isSchemaResourceId(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  const trimmed = value.trim();
+  return trimmed.length > 0 && !trimmed.startsWith("#");
+}
+
+export type ResolvedLocalSchemaRef = {
+  target: boolean | Record<string, unknown>;
+  resourceRoot: Record<string, unknown>;
+};
+
+export function resolveLocalSchemaRef(
+  root: Record<string, unknown>, ref: unknown,
+): ResolvedLocalSchemaRef | undefined {
+  if (typeof ref !== "string" || !ref.startsWith("#")) return undefined;
+  let pointer: string;
+  try { pointer = decodeURIComponent(ref.slice(1)); }
+  catch { return undefined; }
+  if (pointer === "") return { target: root, resourceRoot: root };
+  if (!pointer.startsWith("/") || /~(?![01])/.test(pointer)) return undefined;
+  let target: unknown = root;
+  let resourceRoot: Record<string, unknown> = root;
+  for (const token of pointer.slice(1).split("/")) {
+    const key = token.replaceAll("~1", "/").replaceAll("~0", "~");
+    if (!target || typeof target !== "object" || !Object.hasOwn(target, key)) return undefined;
+    target = (target as Record<string, unknown>)[key];
+    if (isSchemaObject(target) && isSchemaResourceId(target.$id)) {
+      resourceRoot = target;
+    }
+  }
+  return typeof target === "boolean" || isSchemaObject(target) ? { target, resourceRoot } : undefined;
+}
+
 export function collectSecretRefPaths(
   schema: Record<string, unknown> | null | undefined,
 ): Set<string> {

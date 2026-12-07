@@ -102,9 +102,9 @@ import { embeddedPostgresOwnerPort } from "./embedded-postgres-owner.js";
 import { deliverExecutionStatuses } from "./services/execution-status-delivery.js";
 import { registerNativeRestartRecheck } from "./services/recovery/ownership-registry.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "./services/execution-recovery-resolution.js";
-import { reconcileDeploymentOnStartup } from "./deployment/startup.js";
+import { assertDeploymentDatabaseBeforeMigrations, reconcileDeploymentOnStartup } from "./deployment/startup.js";
 import { atlasExecutionPolicy, embeddedDeploymentIdentity } from "./deployment/runtime.js";
-import { acquireDeploymentLease, assertDeploymentSchemaCompatible, assertSameDeploymentDatabase } from "@paperclipai/db";
+import { acquireDeploymentLease, assertDeploymentSchemaCompatible } from "@paperclipai/db";
 import { deliverPendingPauseResumes } from "./services/issue-tree-resume.js";
 import { deliverBudgetResumeContinuations, type BudgetResumeDelivery } from "./services/budget-resume-continuation.js";
 import { invalidateNativeReplacementDiscovery, reconcileSafeNativeReplacements } from "./services/native-runtime/native-safe-replacement.js";
@@ -143,7 +143,7 @@ import {
   closeDedicatedDbConnections,
 } from "@paperclipai/db";
 import detectPort from "detect-port";
-import { createApp } from "./app.js";
+import { createApp, prepareBundledPluginStartup, type BundledPluginStartup } from "./app.js";
 import { serverDatabaseClientOptions } from "./services/controller-process-identity.js";
 import { installRunIntakeStallWatch, stopRunIntakeStallWatch } from "./services/run-intake-stall-watch.js";
 import { drainHttpRequestWork } from "./middleware/idle-admission.js";
@@ -158,10 +158,7 @@ import {
   migrationRefusalError,
   shouldReportStartupFailure,
 } from "./startup-refusals.js";
-import {
-  getManagedInstanceConfig,
-  type ManagedInstanceConfig,
-} from "./services/managed-config.js";
+import { getManagedInstanceConfig } from "./services/managed-config.js";
 import { getOperatorSettingDefaults } from "./services/setting-defaults.js";
 import { setupEnvironmentCustomImageTerminalWebSocketServer } from "./realtime/environment-custom-image-terminal-ws.js";
 import { setupLiveEventsWebSocketServer } from "./realtime/live-events-ws.js";
@@ -542,7 +539,7 @@ async function startServerWithDatabaseTeardown(
   let activeDatabaseConnectionString: string;
   let resolvedEmbeddedPostgresPort: number | null = null;
   let releaseDeploymentLease: (() => Promise<void>) | undefined;
-  const leaseDeployment = async (url: string) => {
+  const leaseDeployment = async (url: string, migrationUrl = url) => {
     if (process.env.PAPERCLIP_DECLARATIVE !== "true") return;
     releaseDeploymentLease = await acquireDeploymentLease(url, () => {
       logger.fatal("Declarative database lease was lost; stopping before further work dispatch");
@@ -552,15 +549,15 @@ async function startServerWithDatabaseTeardown(
       await releaseDeploymentLease?.(); releaseDeploymentLease = undefined;
       if (embeddedPostgresStartedByThisProcess) await (embeddedPostgresSupervisor?.shutdown() ?? embeddedPostgres?.stop());
     };
+    await assertDeploymentDatabaseBeforeMigrations(url, migrationUrl);
   };
   let startupDbInfo:
     | { mode: "external-postgres"; connectionString: string }
     | { mode: "embedded-postgres"; dataDir: string; port: number };
   if ("deploymentMode" in startupConfig) assertCloudDatabaseContract(startupConfig);
   if (startupConfig.databaseUrl) {
-    await leaseDeployment(startupConfig.databaseUrl);
     const migrationUrl = startupConfig.databaseMigrationUrl ?? startupConfig.databaseUrl;
-    if (process.env.PAPERCLIP_DECLARATIVE === "true") await assertSameDeploymentDatabase(startupConfig.databaseUrl, migrationUrl);
+    await leaseDeployment(startupConfig.databaseUrl, migrationUrl);
     migrationSummary = await ensureMigrations(migrationUrl, "PostgreSQL");
 
     db = createDb(startupConfig.databaseUrl, serverDatabaseClientOptions());
@@ -801,9 +798,22 @@ async function startServerWithDatabaseTeardown(
   startupTimeline.mark("database");
   setSentryRunLinkResolver(createSentryRunLinkResolver(db));
 
+  // Parse before constructing any instance-settings consumer. This applies the
+  // managed overlay to both Cloud and declarative deployments, not Cloud identity.
+  const managedConfig = getManagedInstanceConfig();
+  if (managedConfig) {
+    logger.info({ catalogVersion: managedConfig.catalogVersion,
+      managedFeatureKeys: Object.keys(managedConfig.features).sort(),
+      autoInstallPlugins: [...managedConfig.plugins.autoInstall],
+    }, "managed configuration active");
+  }
+  const managedPluginAutoInstall = managedConfig?.plugins.autoInstall ?? null;
+  let bundledPluginStartup: BundledPluginStartup | undefined;
+  let deploymentEncryptionKeyDurable = false;
   if (process.env.PAPERCLIP_DECLARATIVE === "true") {
     if (!("deploymentMode" in startupConfig)) throw new Error("Declarative deployment cannot run from the managed cloud bootstrap");
-    await reconcileDeploymentOnStartup(db, startupConfig);
+    bundledPluginStartup = prepareBundledPluginStartup(db, { managedPluginAutoInstall, pluginMigrationDb });
+    deploymentEncryptionKeyDurable = (await reconcileDeploymentOnStartup(db, startupConfig, bundledPluginStartup)).encryptionKeyDurable;
   }
   await migrateCloudConfiguration(db as any);
   await initializeAdapterSettings(db as any);
@@ -944,31 +954,6 @@ async function startServerWithDatabaseTeardown(
     serverPort: listenPort,
     databasePort: resolvedEmbeddedPostgresPort,
   });
-  // Cloud managed-config contract (harness → app). Parse PAPERCLIP_MANAGED_CONFIG
-  // once so a malformed document (blank value, bad JSON, unknown feature key,
-  // unsupported v, missing section) refuses startup with a precise error instead
-  // of silently running without the feature overlay. Absent env = self-hosted:
-  // nothing changes. The parsed document is never persisted; instanceSettingsService
-  // overlays it per read. This MUST run before any instanceSettingsService(db)
-  // construction — that constructor parses the same env, and it would otherwise
-  // throw first, bypassing this fail-closed log path.
-  let managedConfig: ManagedInstanceConfig | null;
-  try {
-    managedConfig = getManagedInstanceConfig();
-    if (managedConfig) {
-      logger.warn(
-        {
-          catalogVersion: managedConfig.catalogVersion,
-          managedFeatureKeys: Object.keys(managedConfig.features).sort(),
-          autoInstallPlugins: [...managedConfig.plugins.autoInstall],
-        },
-        "cloud managed configuration active",
-      );
-    }
-  } catch (err) {
-    logger.error({ err }, "invalid PAPERCLIP_MANAGED_CONFIG; refusing to start (fail closed)");
-    throw err;
-  }
 
   // Operator setting defaults (PAPERCLIP_SETTING_DEFAULTS). Same fail-closed
   // posture as the managed-config parse above: malformed JSON or an invalid
@@ -1024,10 +1009,6 @@ async function startServerWithDatabaseTeardown(
   const decisionServiceOptions = {
     wakeOriginAgent: createDecisionWakeOriginAgent(heartbeat?.wakeup ?? null),
   };
-  // Managed instances drive bundled plugin auto-install from the managed-config
-  // document parsed fail-closed above (`plugins.autoInstall`). Absent env means
-  // self-hosted: createApp falls back to its built-in kubernetes-only default.
-  const managedPluginAutoInstall = managedConfig?.plugins.autoInstall ?? null;
   const cloudQualification = await qualifyCloudConfigurationForCurrentImage(db as any);
   if (cloudQualification && !cloudQualification.configurationPackagesEligible) {
     logger.warn({ scope: cloudQualification.scope, blockerCodes: cloudQualification.blockers.map((blocker) => blocker.code) }, "Cloud configuration and package qualification has blockers");
@@ -1081,6 +1062,7 @@ async function startServerWithDatabaseTeardown(
     pluginWorkerManager,
     decisionServiceOptions,
     managedPluginAutoInstall,
+    bundledPluginStartup,
   });
   
   startupTimeline.mark("app_created");
@@ -1730,7 +1712,8 @@ async function startServerWithDatabaseTeardown(
         storage: storageService,
         terminalDelayMs: config.gitRestorePointTerminalDelayDays * 24 * 60 * 60 * 1000,
         idleMs: config.gitRestorePointIdleDays > 0 ? config.gitRestorePointIdleDays * 24 * 60 * 60 * 1000 : null,
-        keyDurable: config.storageProvider !== "s3" || Boolean(process.env.PAPERCLIP_SECRETS_MASTER_KEY?.trim()),
+        keyDurable: config.storageProvider !== "s3" || deploymentEncryptionKeyDurable
+          || Boolean(process.env.PAPERCLIP_SECRETS_MASTER_KEY?.trim()),
       } : undefined,
       taskDirectoryRetention: config.taskDirectoryRetentionEnabled ? {
         dryRun: config.taskDirectoryRetentionDryRun,

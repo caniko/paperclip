@@ -622,6 +622,30 @@ describe("gemini remote execution", () => {
     expect(settingsWrite).toContain(".paperclip-runtime");
   });
 
+  it.each(["gemini", "agy"])("does not bypass permissions for local %s when configured false", async (cliFlavor) => {
+    const cwd = await mkdtemp(path.join(os.tmpdir(), "paperclip-gemini-permissions-"));
+    cleanupDirs.push(cwd);
+    const input = {
+      runId: "run-local-permissions",
+      agent: { id: "agent-1", companyId: "company-1", name: "Gemini", adapterType: "gemini_local", adapterConfig: {} },
+      runtime: { sessionId: null, sessionParams: null, sessionDisplayId: null, taskKey: null },
+      config: { engine: "cli", cliFlavor, command: cliFlavor, dangerouslySkipPermissions: false },
+      context: { paperclipWorkspace: { cwd, source: "project_primary" } },
+      onLog: async () => {},
+    };
+    await execute(input);
+    const args = runChildProcess.mock.calls[0]?.[2];
+    expect(args).toContain("--output-format");
+    if (cliFlavor === "gemini") {
+      expect(args?.[args.indexOf("--approval-mode") + 1]).toBe("default");
+    } else {
+      expect(args).not.toContain("--approval-mode");
+    }
+    expect(args).not.toContain("--dangerously-skip-permissions");
+    await expect(execute({ ...input, config: { ...input.config, extraArgs: ["--approval-mode=yolo"] } }))
+      .rejects.toThrow("permission overrides are incompatible");
+  });
+
   it("resumes saved Gemini sessions for remote SSH execution only when the identity matches", async () => {
     const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-gemini-remote-resume-"));
     cleanupDirs.push(rootDir);

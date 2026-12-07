@@ -61,6 +61,23 @@ export const WORKSPACE_BUSY_PARKED_RECHECK_MS = 5 * 60 * 1000;
 export const WORKSPACE_BUSY_SETTLING_RECHECK_MS = 60 * 1000;
 export const WORKSPACE_BUSY_WAIT_KEY = "workspaceBusyWait";
 
+export type AtlasM3WorkspaceBusyWait = {
+  incumbentClaim: string;
+  workspaceBinding: string;
+};
+
+export function readAtlasM3WorkspaceBusyWait(
+  retryReason: string | null | undefined,
+  contextSnapshot: Record<string, unknown> | null | undefined,
+): AtlasM3WorkspaceBusyWait | null {
+  if (retryReason !== WORKSPACE_BUSY_RETRY_REASON) return null;
+  const wait = parseObject(contextSnapshot?.[WORKSPACE_BUSY_WAIT_KEY]);
+  const { incumbentClaim, workspaceBinding } = wait;
+  if (typeof incumbentClaim !== "string" || typeof workspaceBinding !== "string" ||
+      !/^[a-f0-9]{64}$/.test(incumbentClaim) || !/^[a-f0-9]{64}$/.test(workspaceBinding)) return null;
+  return { incumbentClaim, workspaceBinding };
+}
+
 /** What a workspace-busy retry is waiting behind, recorded at deferral. */
 export type WorkspaceBusyWait = {
   /** `execution:<id>` or `project:<id>`; waiters on one key are admitted in arrival order. */

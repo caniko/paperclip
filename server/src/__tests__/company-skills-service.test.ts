@@ -12,6 +12,7 @@ import {
   companySkillVersions,
   companySkills,
   createDb,
+  deploymentResources,
   folders,
   projects,
   projectWorkspaces,
@@ -23,7 +24,7 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 import { companySkillService } from "../services/company-skills.ts";
-import { removeRuntimeSkillCache } from "../services/runtime-skill-cache.js";
+import { removeRuntimeSkillCache, runtimeSkillCacheRoot } from "../services/runtime-skill-cache.js";
 import { folderService } from "../services/folders.js";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
@@ -1996,6 +1997,33 @@ describeEmbeddedPostgres("companySkillService.list", () => {
 
     expect(listed.find((skill) => skill.id === skillId)).toBeUndefined();
     await expect(svc.getById(companyId, skillId)).resolves.toBeNull();
+  });
+
+  it("preserves legacy cache files on both prune and explicit deletion of a declared skill", async () => {
+    const companyId = randomUUID();
+    const skillId = randomUUID();
+    const source = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-declared-skill-source-"));
+    cleanupDirs.add(source);
+    const managedRoot = path.join(paperclipHome!, "instances", "default", "skills", companyId);
+    const cacheRoot = runtimeSkillCacheRoot(managedRoot, skillId);
+    const cachedMarkdown = path.join(cacheRoot, "SKILL.md");
+    await fs.mkdir(cacheRoot, { recursive: true });
+    await fs.writeFile(cachedMarkdown, "# Declared Skill\n");
+    await db.insert(companies).values({
+      id: companyId, name: "Declared skills", issuePrefix: `T${companyId.slice(0, 6).toUpperCase()}`,
+    });
+    await db.insert(companySkills).values({
+      id: skillId, companyId, key: `company/${companyId}/declared`, slug: "declared", name: "Declared Skill",
+      markdown: "# Declared Skill\n", sourceType: "local_path", sourceLocator: path.join(source, "gone"),
+      trustLevel: "markdown_only", compatibility: "compatible", fileInventory: [{ path: "SKILL.md", kind: "skill" }],
+      metadata: { sourceKind: "local_path" },
+    });
+    await db.insert(deploymentResources).values({ owner: "fixture", kind: "skill", key: "declared", resourceId: skillId, companyId, fields: {} });
+    expect((await svc.list(companyId)).find(skill => skill.id === skillId)).toBeDefined();
+    await expect(fs.readFile(cachedMarkdown, "utf8")).resolves.toBe("# Declared Skill\n");
+    await expect(svc.deleteSkill(companyId, skillId)).rejects.toThrow("Declaratively owned skills cannot be deleted");
+    await expect(fs.readFile(cachedMarkdown, "utf8")).resolves.toBe("# Declared Skill\n");
+    await expect(svc.getById(companyId, skillId)).resolves.toMatchObject({ id: skillId });
   });
 
   it("refreshes stale local-path file inventory from disk", async () => {

@@ -166,6 +166,7 @@ export function loadConfig(override?: PaperclipConfig | null): Config {
     !isCloudManagedInstance() && fileDatabaseMode === "postgres"
       ? fileConfig?.database.connectionString
       : undefined;
+  const databaseUrl = deploymentServerCredential("database") ?? process.env.DATABASE_URL ?? fileDbUrl;
   const fileDatabaseBackup = fileConfig?.database.backup;
   const fileSecrets = fileConfig?.secrets;
 
@@ -181,7 +182,7 @@ export function loadConfig(override?: PaperclipConfig | null): Config {
   validateManagedCloudPrerequisites({ ...storage,
     storageS3Bucket: process.env.PAPERCLIP_STORAGE_S3_BUCKET
       ?? (configFile?.explicitStorageS3Bucket ? fileConfig?.storage.s3.bucket : undefined),
-    databaseUrl: process.env.DATABASE_URL ?? fileDbUrl,
+    databaseUrl,
   }, process.env);
   const feedbackExportBackendUrl =
     process.env.PAPERCLIP_FEEDBACK_EXPORT_BACKEND_URL?.trim() ||
@@ -401,7 +402,7 @@ export function loadConfig(override?: PaperclipConfig | null): Config {
     authDisableSignUp,
     authOidc,
     databaseMode: fileDatabaseMode,
-    databaseUrl: deploymentServerCredential("database") ?? process.env.DATABASE_URL ?? fileDbUrl,
+    databaseUrl,
     databaseMigrationUrl: deploymentServerCredential("migration") ?? process.env.DATABASE_MIGRATION_URL,
     embeddedPostgresDataDir: resolveHomeAwarePath(
       fileConfig?.database.embeddedPostgresDataDir ?? resolveDefaultEmbeddedPostgresDir(),

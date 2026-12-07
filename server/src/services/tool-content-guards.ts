@@ -3,6 +3,7 @@ import type { PromptInjectionModelOutcome, PromptInjectionDetectorMetadata } fro
 import { createCipheriv, createDecipheriv, createHash, createHmac, hkdfSync, randomBytes, timingSafeEqual } from "node:crypto";
 import { redactEventPayload, redactSensitiveText, REDACTED_EVENT_VALUE } from "../redaction.js";
 import { deriveLocalEncryptedInstanceSecret, type LocalEncryptedKeyEnv } from "../secrets/local-encrypted-provider.js";
+import { deploymentServerCredential } from "../deployment/runtime.js";
 
 export class ToolContentValidationError extends Error {
   constructor(
@@ -65,7 +66,8 @@ export class ToolActionSigningSecretMissingError extends Error {
 export const TOOL_ACTION_REQUEST_SIGNING_GRACE_MS = 2 * 60 * 1000;
 
 export function resolveToolActionSigningSecret(env: ToolActionSigningSecretEnv = process.env as ToolActionSigningSecretEnv) {
-  const secret = env.PAPERCLIP_TOOL_ACTION_SIGNING_SECRET?.trim();
+  const secret = (env === process.env ? deploymentServerCredential("toolActionSigning") : undefined)
+    ?? env.PAPERCLIP_TOOL_ACTION_SIGNING_SECRET?.trim();
   if (secret) return secret;
   try {
     // Existing deployments already persist this master key with their instance

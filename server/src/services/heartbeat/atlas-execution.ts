@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, realpathSync } from "node:fs";
 import fs from "node:fs/promises";
 import { hostname } from "node:os";
@@ -13,7 +14,7 @@ import { and, eq } from "drizzle-orm";
 import { readRemoteWorkspaceAuthority, type Environment, type ExecutionWorkspace } from "@paperclipai/shared";
 import { atlasExecutionPolicy, isAtlasT3CodeAdmission, readCredential, type AtlasAdmission, type AtlasSshAdmission, type AtlasT3CodeAdmission } from "../../deployment/runtime.js";
 import { forbidden } from "../../errors.js";
-import type { environmentService } from "../environments.js";
+import { AtlasM3CheckoutBusyError, type environmentService } from "../environments.js";
 import type { executionWorkspaceService } from "../execution-workspaces.js";
 import { resolveProjectDefaultWorkspaceId } from "../project-default-workspace.js";
 import {
@@ -22,7 +23,11 @@ import {
 } from "../execution-workspace-policy.js";
 import { instanceSettingsService } from "../instance-settings.js";
 import { resolveHomeAwarePath } from "../../home-paths.js";
-import { resolveGitOwnerRepoRoot, sanitizedWorkspaceGit } from "../workspace-runtime.js";
+import {
+  findRegisteredGitWorktreeByBranch, renderWorkspaceTemplate, resolveGitOwnerRepoRoot, resolveGitWorktreeParent,
+  sanitizedWorkspaceGit, sanitizeBranchName,
+  type ExecutionWorkspaceAgentRef, type ExecutionWorkspaceIssueRef,
+} from "../workspace-runtime.js";
 
 type Agent = Pick<typeof agents.$inferSelect, "id" | "companyId" | "adapterType" | "adapterConfig" | "runtimeConfig" | "defaultEnvironmentId">;
 
@@ -86,6 +91,43 @@ export interface AtlasT3WorkspaceSelection {
   branchTemplate: string | null;
 }
 
+async function atlasM3FreshWorktreeDestination(
+  binding: AtlasT3CodeAdmission, workspace: AtlasT3WorkspaceSelection,
+  issue: ExecutionWorkspaceIssueRef | null, agent: ExecutionWorkspaceAgentRef,
+  attempted?: AtlasM3CheckoutBusyError["freshWorktree"],
+) {
+  const branch = sanitizeBranchName(renderWorkspaceTemplate(workspace.branchTemplate || "{{issue.identifier}}-{{slug}}", {
+    issue, agent, projectId: workspace.projectId, repoRef: workspace.baseRef,
+  }));
+  const configuredDestination = attempted?.configuredDestination ?? await resolveAtlasWorktreePath(binding,
+    path.join(resolveGitWorktreeParent(workspace.gitOwnerRoot!, workspace.worktreeParentDir), branch));
+  let registeredDestination = attempted?.registeredDestination;
+  if (registeredDestination === undefined) {
+    // Realization checks directoryExists(configuredDestination) before consulting
+    // registered branch worktrees (workspace-runtime.ts:3782-3808).
+    const configuredExists = await fs.stat(configuredDestination).then(stat => stat.isDirectory()).catch(() => false);
+    if (configuredExists) {
+      registeredDestination = null;
+    } else {
+      const registered = await findRegisteredGitWorktreeByBranch(workspace.gitOwnerRoot!, branch, true);
+      registeredDestination = registered ? canonicalT3Workspace(registered, binding.allowedWorkspaceRoots) : null;
+    }
+  }
+  return { branch, configuredDestination, registeredDestination };
+}
+
+export async function atlasM3WorkspaceWaitBinding(
+  binding: AtlasT3CodeAdmission, issueId: string | null, workspace: AtlasT3WorkspaceSelection,
+  issue: ExecutionWorkspaceIssueRef | null, agent: ExecutionWorkspaceAgentRef,
+  attempted?: AtlasM3CheckoutBusyError["freshWorktree"],
+) {
+  const fresh = workspace.strategy === "git_worktree" && !workspace.issue?.executionWorkspaceId
+    ? await atlasM3FreshWorktreeDestination(binding, workspace, issue, agent, attempted)
+    : null;
+  const freshDestination = fresh ? [fresh.branch, fresh.configuredDestination, fresh.registeredDestination] : null;
+  return createHash("sha256").update(JSON.stringify([binding.environmentId, issueId, workspace, freshDestination])).digest("hex");
+}
+
 // For linked worktrees this is the individual checkout, not its Git owner.
 export async function atlasM3CheckoutKey(canonicalCwd: string, allowMissing = false): Promise<string> {
   let gitRoot: string;
@@ -130,12 +172,22 @@ export async function assertAtlasLinkedWorktree(cwd: string, gitOwnerRoot: strin
 export async function resolveAtlasT3Workspace(
   db: Db, binding: AtlasT3CodeAdmission, issueId: string | null,
   workspaces: Pick<ReturnType<typeof executionWorkspaceService>, "getStoredById">,
-): Promise<{ identity: AtlasT3WorkspaceSelection; worktree: ExecutionWorkspace | null; repoUrl: string | null; repoRef: string | null }> {
-  const [issue] = issueId ? await db.select({
-    projectId: issues.projectId, projectWorkspaceId: issues.projectWorkspaceId,
-    executionWorkspaceId: issues.executionWorkspaceId, workspaceBindingRevision: issues.workspaceBindingRevision,
-    settings: issues.executionWorkspaceSettings, intent: issues.workspaceSelection,
+): Promise<{
+  identity: AtlasT3WorkspaceSelection;
+  worktree: ExecutionWorkspace | null;
+  issueRef: ExecutionWorkspaceIssueRef | null;
+  repoUrl: string | null;
+  repoRef: string | null;
+}> {
+  const [selectedIssue] = issueId ? await db.select({
+    binding: {
+      projectId: issues.projectId, projectWorkspaceId: issues.projectWorkspaceId,
+      executionWorkspaceId: issues.executionWorkspaceId, workspaceBindingRevision: issues.workspaceBindingRevision,
+      settings: issues.executionWorkspaceSettings, intent: issues.workspaceSelection,
+    },
+    issueRef: { id: issues.id, identifier: issues.identifier, title: issues.title },
   }).from(issues).where(and(eq(issues.id, issueId), eq(issues.companyId, binding.companyId))) : [];
+  const issue = selectedIssue?.binding;
   if (issueId && !issue) throw forbidden("Atlas M3 issue workspace binding is unavailable");
   let worktree: ExecutionWorkspace | null = null;
   if (issue?.executionWorkspaceId) {
@@ -204,6 +256,7 @@ export async function resolveAtlasT3Workspace(
       canonicalSourcePath, cwd, checkoutKey: await atlasM3CheckoutKey(cwd), strategy, worktreeParentDir,
       gitOwnerRoot, baseRef: baseRef ?? source?.repoRef ?? null, branchTemplate: branchTemplate ?? null,
     },
+    issueRef: selectedIssue?.issueRef ?? null,
     worktree, repoUrl: worktree?.repoUrl ?? source?.repoUrl ?? null,
     repoRef: worktree?.baseRef ?? source?.repoRef ?? null,
   };
@@ -289,8 +342,9 @@ export function assertAtlasEnvironment(binding: AtlasAdmission, environment: Env
       config.username !== binding.username || config.remoteWorkspacePath !== binding.remoteWorkspacePath ||
       config.knownHosts !== knownHosts || config.strictHostKeyChecking !== true || config.privateKeyCredential !== binding.privateKeyCredential ||
       (config.workspaceRealizationMode !== undefined && config.workspaceRealizationMode !== "copy") ||
+      (config.useHostAuth !== undefined && config.useHostAuth !== true) ||
       Object.entries(config).some(([key, value]) => ![
-        "host", "port", "username", "remoteWorkspacePath", "knownHosts", "strictHostKeyChecking", "privateKeyCredential", "workspaceRealizationMode", "capacity",
+        "host", "port", "username", "remoteWorkspacePath", "knownHosts", "strictHostKeyChecking", "privateKeyCredential", "workspaceRealizationMode", "capacity", "useHostAuth",
       ].includes(key) && value != null)) {
     throw forbidden("Atlas SSH environment is unavailable or differs from the controller pin");
   }
@@ -304,6 +358,7 @@ export async function acquireAtlasExecution(input: {
   runId: string | null;
   issueId: string | null;
   workspace?: AtlasT3WorkspaceSelection | null;
+  worktreeContext?: { issue: ExecutionWorkspaceIssueRef | null; agent: ExecutionWorkspaceAgentRef };
   assertOwned?: () => Promise<void>;
 }) {
   const { environments, binding } = input;
@@ -319,18 +374,35 @@ export async function acquireAtlasExecution(input: {
   if (isAtlasT3CodeAdmission(binding) && input.runId && !workspace) {
     throw forbidden("Atlas M3 run requires a selected checkout");
   }
-  const atlasM3Workspace = isAtlasT3CodeAdmission(binding) && workspace &&
-      (workspace.strategy === "project_primary" || workspace.issue?.executionWorkspaceId)
-    ? workspace.checkoutKey
-    : undefined;
+  let atlasM3Workspace: string | undefined;
+  let freshWorktree: AtlasM3CheckoutBusyError["freshWorktree"];
+  let atlasM3IntendedWorkspaces: string[] | undefined;
+  if (isAtlasT3CodeAdmission(binding) && workspace) {
+    if (workspace.strategy === "git_worktree" && !workspace.issue?.executionWorkspaceId) {
+      if (!input.worktreeContext) throw forbidden("Atlas M3 run requires a fresh worktree context");
+      const { issue, agent } = input.worktreeContext;
+      freshWorktree = await atlasM3FreshWorktreeDestination(binding, workspace, issue, agent);
+      const { configuredDestination, registeredDestination } = freshWorktree;
+      atlasM3IntendedWorkspaces = registeredDestination && registeredDestination !== configuredDestination
+        ? [configuredDestination, registeredDestination].sort()
+        : [configuredDestination];
+    } else {
+      atlasM3Workspace = workspace.checkoutKey;
+    }
+  }
   // Reserve only the DB slot; the generic driver must not prepare directories
   // or resolve credentials outside the admitted execution path.
   const lease = await environments.acquireLease({
     companyId: binding.companyId, environmentId: binding.environmentId,
     issueId: input.issueId, heartbeatRunId: input.runId, assertCompanyBinding: true,
     leasePolicy: "ephemeral", provider: placement.driver, maxConcurrentRuns,
-    atlasM3Workspace, executionWorkspaceId: workspace?.issue?.executionWorkspaceId ?? null,
+    atlasM3Workspace, atlasM3IntendedWorkspaces, executionWorkspaceId: workspace?.issue?.executionWorkspaceId ?? null,
     metadata: { agentId: binding.agentId, ...placement },
+  }).catch((error: unknown) => {
+    if (freshWorktree && error instanceof AtlasM3CheckoutBusyError) {
+      throw new AtlasM3CheckoutBusyError(error.incumbentClaim, freshWorktree);
+    }
+    throw error;
   });
   try {
     await input.assertOwned?.();

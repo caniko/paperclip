@@ -12,10 +12,11 @@ import type { InProgressRecord, SettleOutcome } from "./recovery/ownership-regis
 import { isBuiltinSandboxProvider } from "./sandbox-provider-runtime.js";
 import { prepareSandboxStopAndRetain } from "./sandbox-stop-and-retain.js";
 import { atlasM3LeaseCanRelease } from "./environment-lease-release-state.js";
-import { confirmPinnedThreadIdle } from "@paperclipai/adapter-t3code-local/server";
+import { inspectPinnedThread } from "@paperclipai/adapter-t3code-local/server";
 import { hostname } from "node:os";
 import { isAbsolute } from "node:path";
 import { environmentService } from "./environments.js";
+import { logger } from "../middleware/logger.js";
 
 /** Failure reason written on a run lease the shared ownership path settled. */
 export const ORPHANED_RUN_LEASE_FAILURE_REASON = "orphaned_active_lease_recovered";
@@ -26,17 +27,24 @@ const TERMINAL_NATIVE_PHASES = ["committed", "terminal_failure", "applied"];
 type LeaseRow = typeof environmentLeases.$inferSelect;
 
 /** Recheck a finished Atlas run without trusting a process exit or issuing a stop. */
-export async function recheckHeldAtlasM3Lease(db: Db, lease: LeaseRow, verify = confirmPinnedThreadIdle): Promise<boolean> {
+export async function recheckHeldAtlasM3Lease(db: Db, lease: LeaseRow, verify = inspectPinnedThread): Promise<boolean> {
   const metadata = lease.metadata;
-  if (!lease.heartbeatRunId || metadata?.atlasM3 !== true || metadata.stopVerificationRequired !== true ||
-      metadata.stopVerified !== false) return false;
-  // RPC goes to a daemon on this host. Unlike a PID proof it can survive reboot.
-  if (metadata.atlasM3Host !== hostname()) return false;
+  if (!lease.heartbeatRunId || metadata?.atlasM3 !== true) return false;
+  const kept = (reason: "missing_receipt" | "wrong_host" | "rpc_failure" | "projection_mismatch" | "active_work") => {
+    logger.warn({ leaseId: lease.id, reason }, "Atlas M3 checkout lease retained");
+    return false;
+  };
+  if (typeof metadata.stopVerificationRequired !== "boolean" || typeof metadata.stopVerified !== "boolean") {
+    return kept("missing_receipt");
+  }
+  if (metadata.stopVerificationRequired === false || metadata.stopVerified === true) return false;
   const receipt = metadata.atlasM3StopReceipt;
-  if (!receipt || typeof receipt !== "object") return false;
+  if (!receipt || typeof receipt !== "object") return kept("missing_receipt");
   const { threadId, runId, command, baseDir } = receipt as Record<string, unknown>;
   if (typeof threadId !== "string" || !threadId || typeof runId !== "string" || !runId ||
-      typeof command !== "string" || !isAbsolute(command) || typeof baseDir !== "string" || !isAbsolute(baseDir)) return false;
+      typeof command !== "string" || !isAbsolute(command) || typeof baseDir !== "string" || !isAbsolute(baseDir)) return kept("missing_receipt");
+  // RPC goes to a daemon on this host. Unlike a PID proof it can survive reboot.
+  if (metadata.atlasM3Host !== hostname()) return kept("wrong_host");
   const unchanged = and(eq(environmentLeases.id, lease.id), eq(environmentLeases.status, "active"),
     eq(environmentLeases.heartbeatRunId, lease.heartbeatRunId),
     sql`exists (select 1 from ${heartbeatRuns} where ${heartbeatRuns.id} = ${environmentLeases.heartbeatRunId}
@@ -44,14 +52,12 @@ export async function recheckHeldAtlasM3Lease(db: Db, lease: LeaseRow, verify = 
     sql`${environmentLeases.metadata} = ${JSON.stringify(metadata)}::jsonb`);
   const [held] = await db.select({ id: environmentLeases.id }).from(environmentLeases).where(unchanged);
   if (!held) return false;
-  try {
-    if (!await verify({
-      runId: lease.heartbeatRunId, command, cwd: baseDir,
-      env: { M3CODE_BASE_DIR: baseDir, T3CODE_HOME: baseDir, M3CODE_HOME: `${baseDir}/m3` },
-    }, threadId, runId)) return false;
-  } catch {
-    return false;
-  }
+  const proof = await verify({
+    runId: lease.heartbeatRunId, command, cwd: baseDir,
+    env: { M3CODE_BASE_DIR: baseDir, T3CODE_HOME: baseDir, M3CODE_HOME: `${baseDir}/m3` },
+  }, threadId, runId).catch(() => null);
+  if (!proof) return kept("rpc_failure");
+  if (proof.stopFailureReason) return kept(proof.stopFailureReason);
   // Compare the same lease and receipt after the RPC; do not hold row locks
   // across a daemon call or apply proof to a different generation.
   return db.transaction(async transaction => {
@@ -102,7 +108,9 @@ export async function settleEnvironmentRunLease(db: Db, record: InProgressRecord
       .from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
     if (run && !TERMINAL_RUN_STATUSES.includes(run.status)) return { settled: false, reason: "owner_run_active" };
     // The Paperclip process disappearing is not evidence that the M3 daemon stopped.
-    if (lease.metadata?.atlasM3 === true && lease.metadata.stopVerificationRequired !== false && lease.metadata.stopVerified !== true) {
+    const metadata = lease.metadata;
+    if (metadata?.atlasM3 === true && (typeof metadata.stopVerificationRequired !== "boolean" ||
+        typeof metadata.stopVerified !== "boolean" || (metadata.stopVerificationRequired && !metadata.stopVerified))) {
       return { settled: false, reason: "t3code_stop_unverified" };
     }
     if (record.owner.kind === "run" && !context.proof.localExecutionsKnown

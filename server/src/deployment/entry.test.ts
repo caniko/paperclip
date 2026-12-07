@@ -5,8 +5,8 @@ import { fileURLToPath } from "node:url";
 import { createServer } from "node:net";
 import { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
-import { randomUUID } from "node:crypto";
-import { afterAll, beforeAll, expect, it } from "vitest";
+import { createHash, randomUUID } from "node:crypto";
+import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import {
   agents,
   authUsers,
@@ -18,6 +18,11 @@ import {
   companyMemberships,
   companySecretVersions,
   createDb,
+  deploymentResources,
+  instanceSettings,
+  plugins,
+  applyPendingMigrations,
+  inspectMigrations,
   closeRegisteredClients,
   ensurePostgresDatabase,
   runDatabaseBackup,
@@ -27,9 +32,22 @@ import {
 import { eq, sql } from "drizzle-orm";
 import { paperclipConfigSchema } from "@paperclipai/shared";
 import { secretService } from "../services/secrets.js";
+import { bundledImageFixture } from "../__tests__/helpers/bundled-image-fixture.js";
+import { loadConfig } from "../config.js";
+import { prepareBundledPluginStartup } from "../app.js";
+import { reconcileDeploymentOnStartup } from "./startup.js";
 
 const root = mkdtempSync(join(tmpdir(), "paperclip-deployment-entry-"));
 const descriptorFile = join(root, "deployment.json");
+const managedConfigFile = join(root, "managed.json");
+const workerConfigReceipt = join(root, "worker-config.json");
+const bundle = bundledImageFixture({
+  capabilities: ["issues.read", "database.namespace.migrate", "database.namespace.read", "database.namespace.write"],
+  database: { migrationsDir: "migrations" },
+}, {
+  workerPrelude: 'import { writeFileSync } from "node:fs";',
+  onConfigChanged: `writeFileSync(${JSON.stringify(workerConfigReceipt)}, JSON.stringify(request.params));`,
+});
 let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
 let adoptedCompanyId: string;
 let port: number;
@@ -49,7 +67,7 @@ const launch = (command: string) =>
       descriptorFile,
       command,
     ],
-    { env: { ...process.env, UNRELATED_TEST_SECRET: "must-not-reach-server" }, stdio: ["ignore", "pipe", "pipe"] },
+    { env: { ...process.env, PAPERCLIP_BUNDLED_PLUGIN_ROOT: bundle.root, PGMAX: "1", UNRELATED_TEST_SECRET: "must-not-reach-server" }, stdio: ["ignore", "pipe", "pipe"] },
   );
 async function command(name: string) {
   const started = performance.now();
@@ -101,6 +119,10 @@ beforeAll(async () => {
     telemetry: { enabled: false },
   });
   writeFileSync(join(root, "config.json"), JSON.stringify(config));
+  writeFileSync(managedConfigFile, JSON.stringify({
+    v: 1, mode: "cloud", catalogVersion: "fixture",
+    features: { enableStatusCards: true }, plugins: { autoInstall: ["fixture"] },
+  }));
   writeFileSync(
     join(root, "manifest.json"),
     JSON.stringify({
@@ -132,6 +154,7 @@ beforeAll(async () => {
     }),
   );
   writeFileSync(join(root, "database"), database.connectionString, { mode: 0o600 });
+  writeFileSync(join(root, "migration"), database.connectionString, { mode: 0o600 });
   writeFileSync(join(root, "auth"), "entry-test-signing-secret-at-least-32-characters", { mode: 0o600 });
   writeFileSync(join(root, "password"), "entry-test-operator-password", { mode: 0o600 });
   writeFileSync(join(root, "bridge"), "entry-test-bridge-token-at-least-32-characters", { mode: 0o600 });
@@ -144,7 +167,9 @@ beforeAll(async () => {
       instance: "entry",
       configFile: join(root, "config.json"),
       manifestFile: join(root, "manifest.json"),
-      serverCredentials: { auth: join(root, "auth"), database: join(root, "database") },
+      managedConfigFile,
+      extraEnv: ["PAPERCLIP_BUNDLED_PLUGIN_ROOT", "PGMAX"],
+      serverCredentials: { auth: join(root, "auth"), database: join(root, "database"), migration: join(root, "migration") },
       credentialFiles: { bridge: join(root, "bridge"), gateway: join(root, "gateway") },
       bootstrap: { email: "operator@example.test", name: "Entry operator", passwordFile: join(root, "password") },
     }),
@@ -153,13 +178,282 @@ beforeAll(async () => {
 afterAll(async () => {
   await stop();
   await database?.cleanup();
+  rmSync(bundle.root, { recursive: true, force: true });
   rmSync(root, { recursive: true, force: true });
+});
+
+it.each([
+  { instance: "another-instance", owner: "entry-owner", ledgerOwner: undefined, error: "Database belongs to another deployment instance" },
+  { instance: "entry", owner: "another-owner", ledgerOwner: undefined, error: "explicit ownership handoff is required" },
+  { instance: "entry", owner: undefined, ledgerOwner: "previous-owner", error: "explicit ownership handoff is required" },
+])("refuses a foreign deployment before provisioning bundles ($instance, $owner, $ledgerOwner)", async ({ instance, owner, ledgerOwner, error }) => {
+  const db = createDb(database.connectionString);
+  const config = loadConfig(paperclipConfigSchema.parse(JSON.parse(readFileSync(join(root, "config.json"), "utf8"))));
+  const bundles = prepareBundledPluginStartup(db, { managedPluginAutoInstall: ["fixture"], bundledPluginCatalogRoot: bundle.root });
+  const [identity] = await db.select().from(instanceSettings).where(eq(instanceSettings.singletonKey, "deployment"));
+  if (identity) throw new Error("Fixture requires a database not yet provisioned by this launcher");
+  await db.insert(instanceSettings).values({ singletonKey: "deployment", general: { instance, owner } });
+  if (ledgerOwner) {
+    await db.insert(deploymentResources).values({ owner: ledgerOwner, kind: "company", key: "foreign", resourceId: adoptedCompanyId, fields: {} });
+  }
+  const migration = "0525_deployment_skill_preference_guard.sql";
+  const originalGuard = readFileSync(new URL("../../../packages/db/src/migrations/0521_sweet_titanium_man.sql", import.meta.url), "utf8")
+    .split("--> statement-breakpoint").find(statement => statement.includes("CREATE FUNCTION paperclip_deployment_guard()"))!;
+  await db.execute(sql.raw(originalGuard.replace("CREATE FUNCTION", "CREATE OR REPLACE FUNCTION")));
+  const readGuard = async () => (await db.execute<{ definition: string }>(
+    sql`select pg_get_functiondef('paperclip_deployment_guard()'::regprocedure) as definition`,
+  ))[0].definition;
+  const guardBefore = await readGuard();
+  await db.execute(sql`delete from drizzle.__drizzle_migrations where hash = ${
+    createHash("sha256").update(readFileSync(new URL(`../../../packages/db/src/migrations/${migration}`, import.meta.url))).digest("hex")
+  }`);
+  vi.stubEnv("PAPERCLIP_DEPLOYMENT_FILE", descriptorFile);
+  try {
+    const pending = await inspectMigrations(database.connectionString);
+    expect(pending).toMatchObject({ status: "needsMigrations", pendingMigrations: expect.arrayContaining([migration]) });
+    const offline = await command("apply");
+    expect(offline.code).toBe(1);
+    expect(offline.stderr).toContain(error);
+    expect(await inspectMigrations(database.connectionString)).toEqual(pending);
+    expect(await readGuard()).toBe(guardBefore);
+    await expect(reconcileDeploymentOnStartup(db, config, bundles)).rejects.toThrow(error);
+    expect(await db.select().from(plugins).where(eq(plugins.pluginKey, bundle.manifest.id))).toEqual([]);
+    if (instance !== "entry") {
+      const failed = await command("serve");
+      expect(failed.code).toBe(1);
+      expect(failed.stderr).toContain(error);
+      expect(await db.select().from(plugins).where(eq(plugins.pluginKey, bundle.manifest.id))).toEqual([]);
+    }
+  } finally {
+    vi.unstubAllEnvs();
+    await db.delete(instanceSettings).where(eq(instanceSettings.singletonKey, "deployment"));
+    if (ledgerOwner) await db.delete(deploymentResources).where(eq(deploymentResources.owner, ledgerOwner));
+    await applyPendingMigrations(database.connectionString);
+  }
+  expect(await readGuard()).not.toBe(guardBefore);
+});
+
+it("refuses a migration connection that resolves a foreign deployment before writing its journal", async () => {
+  const db = createDb(database.connectionString);
+  const migration = new URL(database.connectionString);
+  migration.searchParams.set("search_path", "foreign_deployment,public");
+  const credentialFile = join(root, "migration");
+  const pendingFile = "0525_deployment_skill_preference_guard.sql";
+  const hash = createHash("sha256").update(readFileSync(
+    new URL(`../../../packages/db/src/migrations/${pendingFile}`, import.meta.url),
+  )).digest("hex");
+  const readJournal = () => db.execute(sql`select * from drizzle.__drizzle_migrations order by id`);
+  try {
+    await db.execute(sql`create schema foreign_deployment`);
+    await db.execute(sql`create table foreign_deployment.instance_settings (like public.instance_settings including defaults)`);
+    await db.execute(sql`insert into foreign_deployment.instance_settings (singleton_key, general)
+      values ('deployment', '{"instance":"foreign","owner":"foreign-owner"}')`);
+    await db.execute(sql`delete from drizzle.__drizzle_migrations where hash = ${hash}`);
+    expect(await inspectMigrations(migration.toString())).toMatchObject({
+      status: "needsMigrations", pendingMigrations: expect.arrayContaining([pendingFile]),
+    });
+    const journal = [...await readJournal()];
+    writeFileSync(credentialFile, migration.toString());
+
+    const foreign = await command("apply");
+    expect(foreign.code).toBe(1);
+    expect(foreign.stderr).toContain("Database belongs to another deployment instance");
+    expect([...await readJournal()]).toEqual(journal);
+
+    await db.execute(sql`delete from foreign_deployment.instance_settings`);
+    for (const name of ["apply", "serve"]) {
+      const mismatch = await command(name);
+      expect(mismatch.code).toBe(1);
+      expect(mismatch.stderr).toContain("must resolve the same deployment schema and relations");
+      expect([...await readJournal()]).toEqual(journal);
+    }
+    expect((await db.execute(sql`
+      select to_regprocedure('foreign_deployment.paperclip_deployment_guard()') as guard
+    `))[0].guard).toBeNull();
+  } finally {
+    writeFileSync(credentialFile, database.connectionString);
+    await db.execute(sql`drop schema if exists foreign_deployment cascade`);
+    await applyPendingMigrations(database.connectionString);
+  }
+}, 60_000);
+
+it.each([false, true])("refuses an off-path foreign journal with matching role search paths (multiple journals: %s)", async (multiple) => {
+  const db = createDb(database.connectionString);
+  const migration = new URL(database.connectionString);
+  migration.searchParams.set("search_path", "public");
+  const application = new URL(migration);
+  application.username = "journal_guard_app";
+  application.password = "fixture-journal-guard-password";
+  const appFile = join(root, "database");
+  const migrationFile = join(root, "migration");
+  const pendingFile = "0525_deployment_skill_preference_guard.sql";
+  const hash = createHash("sha256").update(readFileSync(
+    new URL(`../../../packages/db/src/migrations/${pendingFile}`, import.meta.url),
+  )).digest("hex");
+  const readForeignJournal = async () => ({
+    rows: [...await db.execute(sql`select * from foreign_journal.__drizzle_migrations order by id`)],
+    sequence: [...await db.execute(sql`select last_value, is_called from foreign_journal.__drizzle_migrations_id_seq`)],
+  });
+  await db.execute(sql`create role journal_guard_app login password 'fixture-journal-guard-password'`);
+  try {
+    await db.execute(sql`grant usage on schema public to journal_guard_app`);
+    await db.execute(sql`grant select on public.instance_settings, public.deployment_resources to journal_guard_app`);
+    await db.execute(sql`create schema foreign_journal`);
+    await db.execute(sql`alter table drizzle.__drizzle_migrations set schema foreign_journal`);
+    await db.execute(sql`delete from foreign_journal.__drizzle_migrations where hash = ${hash}`);
+    expect(await inspectMigrations(migration.toString())).toMatchObject({
+      status: "needsMigrations", pendingMigrations: expect.arrayContaining([pendingFile]),
+    });
+    if (multiple) {
+      await db.execute(sql`create table drizzle.__drizzle_migrations as select * from foreign_journal.__drizzle_migrations`);
+    }
+    const journal = await readForeignJournal();
+    writeFileSync(appFile, application.toString());
+    writeFileSync(migrationFile, migration.toString());
+
+    const offline = await command("apply");
+    expect(offline.code).toBe(1);
+    expect(offline.stderr).toContain("at most one migration journal, belonging to the deployment schema");
+    expect(await readForeignJournal()).toEqual(journal);
+  } finally {
+    writeFileSync(appFile, database.connectionString);
+    writeFileSync(migrationFile, database.connectionString);
+    if (await db.execute(sql`select to_regclass('foreign_journal.__drizzle_migrations') as journal`).then(rows => rows[0].journal)) {
+      await db.execute(sql`drop table if exists drizzle.__drizzle_migrations`);
+      await db.execute(sql`alter table foreign_journal.__drizzle_migrations set schema drizzle`);
+    }
+    await db.execute(sql`drop schema if exists foreign_journal`);
+    await db.execute(sql`drop owned by journal_guard_app`);
+    await db.execute(sql`drop role journal_guard_app`);
+    await applyPendingMigrations(database.connectionString);
+  }
+}, 60_000);
+
+it("refuses a non-public deployment namespace and a partitioned migration journal before writes", async () => {
+  const db = createDb(database.connectionString);
+  const appFile = join(root, "database");
+  const migrationFile = join(root, "migration");
+
+  const nonPublic = new URL(database.connectionString);
+  nonPublic.searchParams.set("search_path", "isolated_ns");
+  await db.execute(sql`create schema isolated_ns`);
+  try {
+    await db.execute(sql`create table isolated_ns.companies (id uuid primary key)`);
+    await db.execute(sql`alter table drizzle.__drizzle_migrations set schema isolated_ns`);
+    const isolatedBefore = [...await db.execute(sql`select * from isolated_ns.__drizzle_migrations order by id`)];
+    writeFileSync(appFile, nonPublic.toString());
+    writeFileSync(migrationFile, nonPublic.toString());
+    const failed = await command("apply");
+    expect(failed.code).toBe(1);
+    expect(failed.stderr).toContain("at most one migration journal, belonging to the deployment schema");
+    expect([...await db.execute(sql`select * from isolated_ns.__drizzle_migrations order by id`)]).toEqual(isolatedBefore);
+  } finally {
+    writeFileSync(appFile, database.connectionString);
+    writeFileSync(migrationFile, database.connectionString);
+    if (await db.execute(sql`select to_regclass('isolated_ns.__drizzle_migrations') as journal`).then(rows => rows[0].journal)) {
+      await db.execute(sql`alter table isolated_ns.__drizzle_migrations set schema drizzle`);
+    }
+    await db.execute(sql`drop schema if exists isolated_ns cascade`);
+  }
+
+  const savedRows = [...await db.execute(sql`select hash, created_at from drizzle.__drizzle_migrations order by id`)];
+  try {
+    await db.execute(sql`drop table drizzle.__drizzle_migrations`);
+    await db.execute(sql`create table drizzle.__drizzle_migrations (id int not null, hash text not null, created_at bigint) partition by range (id)`);
+    const partitioned = await command("apply");
+    expect(partitioned.code).toBe(1);
+    expect(partitioned.stderr).toContain("at most one migration journal, belonging to the deployment schema");
+    expect((await db.execute(sql`
+      select relkind from pg_class c join pg_namespace n on n.oid = c.relnamespace
+       where n.nspname = 'drizzle' and c.relname = '__drizzle_migrations'
+    `))[0]?.relkind).toBe("p");
+  } finally {
+    await db.execute(sql`drop table if exists drizzle.__drizzle_migrations`);
+    await db.execute(sql`create table drizzle.__drizzle_migrations (id serial primary key, hash text not null, created_at bigint)`);
+    for (const row of savedRows) {
+      await db.execute(sql`insert into drizzle.__drizzle_migrations (hash, created_at) values (${row.hash}, ${row.created_at})`);
+    }
+  }
+
+  await ensurePostgresDatabase(database.connectionString, "no_journal_off_schema");
+  const offSchemaUrl = new URL(database.connectionString);
+  offSchemaUrl.pathname = "/no_journal_off_schema";
+  offSchemaUrl.searchParams.set("search_path", "public, fallback_ns");
+  const offDb = createDb(offSchemaUrl.toString());
+  try {
+    await offDb.execute(sql`create schema fallback_ns`);
+    await offDb.execute(sql`create table fallback_ns.companies (id uuid primary key)`);
+    await offDb.execute(sql`create table fallback_ns.instance_settings (unrelated int)`);
+    writeFileSync(appFile, offSchemaUrl.toString());
+    writeFileSync(migrationFile, offSchemaUrl.toString());
+    const rejected = await command("apply");
+    expect(rejected.code).toBe(1);
+    expect(rejected.stderr).toContain("at most one migration journal, belonging to the deployment schema");
+    expect((await offDb.execute(sql`
+      select count(*)::int as count from pg_class where relname = '__drizzle_migrations'
+    `))[0]?.count).toBe(0);
+  } finally {
+    writeFileSync(appFile, database.connectionString);
+    writeFileSync(migrationFile, database.connectionString);
+    await offDb.$client.end({ timeout: 5 });
+    await db.execute(sql`drop database if exists no_journal_off_schema`);
+  }
+}, 60_000);
+
+it.each([
+  ["plan", "v"],
+  ["check", "plugins"],
+  ["apply", "catalogVersion"],
+  ["serve", "mode"],
+])("refuses %s before database preflight when managed config omits %s", async (name, field) => {
+  const original = readFileSync(managedConfigFile, "utf8");
+  const invalid = JSON.parse(original);
+  if (field === "plugins") invalid.plugins = {};
+  else delete invalid[field];
+  writeFileSync(managedConfigFile, JSON.stringify(invalid));
+  try {
+    const failed = await command(name);
+    expect(failed.code).toBe(1);
+    expect(failed.stderr).toContain("does not match the managed config contract");
+    expect(failed.stderr).not.toMatch(/database-preflight|command-import/);
+  } finally {
+    writeFileSync(managedConfigFile, original);
+  }
+});
+
+it("refuses declared agent credentials with an external secret provider before database preflight", async () => {
+  const file = join(root, "config.json");
+  const original = readFileSync(file, "utf8");
+  writeFileSync(file, JSON.stringify({ ...JSON.parse(original), secrets: { provider: "aws_secrets_manager" } }));
+  try {
+    const failed = await command("apply");
+    expect(failed.code).toBe(1);
+    expect(failed.stderr).toContain("Declared agent credentials require secrets.provider to be local_encrypted");
+    expect(failed.stderr).not.toContain("database-preflight");
+  } finally {
+    writeFileSync(file, original);
+  }
 });
 
 it("runs the real launcher, authenticates, plans read-only and fences online apply", async () => {
   const db = createDb(database.connectionString);
-  const initialPlan = await command("plan");
-  expect(initialPlan.code, initialPlan.stderr).toBe(0);
+  const application = new URL(database.connectionString);
+  application.username = "declarative_observer";
+  application.password = "fixture-observer-password";
+  await db.execute(sql`create role declarative_observer login password 'fixture-observer-password'`);
+  await db.execute(sql`grant usage on schema public to declarative_observer`);
+  await db.execute(sql`grant select on all tables in schema public to declarative_observer`);
+  const credentialFile = join(root, "database");
+  let initialPlan: Awaited<ReturnType<typeof command>>;
+  try {
+    writeFileSync(credentialFile, application.toString());
+    initialPlan = await command("plan");
+    expect(initialPlan.code, initialPlan.stderr).toBe(0);
+    const check = await command("check");
+    expect(check.code, check.stderr).toBe(2);
+  } finally {
+    writeFileSync(credentialFile, database.connectionString);
+  }
   expect(JSON.parse(initialPlan.stdout).differences).toContainEqual(
     expect.objectContaining({
       kind: "company",
@@ -169,6 +463,11 @@ it("runs the real launcher, authenticates, plans read-only and fences online app
   );
   expect(await db.select().from(authUsers)).toHaveLength(0);
   expect(await db.select().from(companyMemberships)).toHaveLength(0);
+  const manifestFile = join(root, "manifest.json");
+  const originalManifest = readFileSync(manifestFile, "utf8");
+  writeFileSync(manifestFile, JSON.stringify({ ...JSON.parse(originalManifest),
+    plugins: { fixture: { pluginKey: bundle.manifest.id, enabled: true, config: { fixtureValue: "from-declaration" } } },
+  }));
   child = launch("serve");
   child.stdout!.on("data", (chunk) => {
     output += chunk;
@@ -203,6 +502,11 @@ it("runs the real launcher, authenticates, plans read-only and fences online app
     .getSetCookie()
     .map((value) => value.split(";")[0])
     .join("; ");
+  const experimental = await fetch(`http://localhost:${port}/api/instance/settings/experimental`, { headers: { cookie } });
+  expect(experimental.status).toBe(200);
+  expect(await experimental.json()).toMatchObject({ enableStatusCards: true });
+  await expect.poll(() => existsSync(workerConfigReceipt), { timeout: 10000 }).toBe(true);
+  expect(JSON.parse(readFileSync(workerConfigReceipt, "utf8"))).toMatchObject({ config: { fixtureValue: "from-declaration" } });
   const listed = await fetch(`http://localhost:${port}/api/companies?scope=accessible`, { headers: { cookie } });
   expect(listed.status).toBe(200);
   expect(((await listed.json()) as { id: string }[]).map((company) => company.id).sort()).toEqual(
@@ -262,6 +566,7 @@ it("runs the real launcher, authenticates, plans read-only and fences online app
   expect(output).toContain("set (runtime credential)");
   await stop();
   expect((await command("apply")).code).toBe(0);
+  writeFileSync(manifestFile, originalManifest);
 }, 240000);
 
 it("refuses HTTP port collisions instead of silently moving the instance", async () => {
@@ -599,6 +904,8 @@ it("preserves embedded controller identity, login and encrypted credentials acro
     instance: "embedded",
     configFile: files[1],
     manifestFile: files[2],
+    managedConfigFile,
+    extraEnv: ["PAPERCLIP_BUNDLED_PLUGIN_ROOT"],
     executionProfile: "trusted-local",
     serverCredentials: { auth: join(root, "auth"), encryption: key },
     credentialFiles: { fixture: join(root, "gateway") },
@@ -676,6 +983,9 @@ it("preserves embedded controller identity, login and encrypted credentials acro
       .getSetCookie()
       .map((value) => value.split(";")[0])
       .join("; ");
+    const experimental = await fetch(`http://localhost:${port}/api/instance/settings/experimental`, { headers: { cookie } });
+    expect(experimental.status).toBe(200);
+    expect(await experimental.json()).toMatchObject({ enableStatusCards: true });
     const bindingsFile = join(root, "instances/embedded/deployment-bindings.json");
     const bindings = JSON.parse(readFileSync(bindingsFile, "utf8")).bindings;
     const db = createDb(connectionString);
@@ -683,6 +993,19 @@ it("preserves embedded controller identity, login and encrypted credentials acro
     const secrets = await db.select().from(companySecretVersions);
     expect(users).toHaveLength(1);
     expect(secrets).toHaveLength(1);
+    const config = loadConfig(paperclipConfigSchema.parse(JSON.parse(readFileSync(files[1], "utf8"))));
+    const bundles = prepareBundledPluginStartup(db, { managedPluginAutoInstall: ["fixture"], bundledPluginCatalogRoot: bundle.root });
+    vi.stubEnv("PAPERCLIP_DEPLOYMENT_FILE", descriptorFile);
+    try {
+      expect((await reconcileDeploymentOnStartup(db, config, bundles)).encryptionKeyDurable).toBe(true);
+      writeFileSync(descriptorFile, JSON.stringify({
+        ...descriptor, serverCredentials: { auth: descriptor.serverCredentials.auth },
+      }));
+      expect((await reconcileDeploymentOnStartup(db, config, bundles)).encryptionKeyDurable).toBe(false);
+    } finally {
+      vi.unstubAllEnvs();
+      writeFileSync(descriptorFile, JSON.stringify(descriptor));
+    }
     const backup = await runDatabaseBackup({
       connectionString,
       backupDir: join(root, "backups"),

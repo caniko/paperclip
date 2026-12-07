@@ -1,13 +1,27 @@
+import { spawnSync } from "node:child_process";
+import { generateKeyPairSync } from "node:crypto";
 import { mkdirSync, mkdtempSync, realpathSync, writeFileSync, rmSync, symlinkSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { chmodSync } from "node:fs";
-import { atlasExecutionPolicy, deploymentDescriptorSchema, deploymentEnvironment, isAtlasT3CodeAdmission, readCredential, validateDeploymentConfig } from "./runtime.js";
+import { atlasExecutionPolicy, deploymentDescriptorSchema, deploymentEnvironment, deploymentServerCredential, isAtlasT3CodeAdmission, loadDeploymentDescriptor, readCredential, validateDeploymentConfig } from "./runtime.js";
 import { prepareAtlasT3Target } from "../services/heartbeat/atlas-execution.js";
+import { getManagedInstanceConfig } from "../services/managed-config.js";
+import { isCloudManagedInstance } from "../services/cloud-instance.js";
+import { managedPluginEnabledCompanies, managedPluginWorkerEnvGrant } from "../services/managed-plugin-worker-env.js";
+import { createLocalAgentJwt, verifyLocalAgentJwt } from "../agent-auth-jwt.js";
+import { loadConfig } from "../config.js";
+import { resolveDecisionSigningSecret } from "../services/decision-signing.js";
+import { resolveToolActionSigningSecret } from "../services/tool-content-guards.js";
 
 const dirs: string[] = [];
 afterEach(() => dirs.splice(0).forEach((d) => rmSync(d, { recursive: true, force: true })));
+
+function privateKeyPem(type: "ed25519" | "x25519") {
+  const { privateKey } = type === "ed25519" ? generateKeyPairSync("ed25519") : generateKeyPairSync("x25519");
+  return privateKey.export({ type: "pkcs8", format: "pem" });
+}
 describe("declarative startup credentials", () => {
   it("reads multiline credentials literally without executing or exposing them", () => {
     const d = mkdtempSync(join(tmpdir(), "paperclip-credential-")); dirs.push(d);
@@ -28,6 +42,167 @@ describe("declarative startup credentials", () => {
     expect(env.UNRELATED_KEY).toBeUndefined();
     expect(env).toMatchObject({ XDG_CONFIG_HOME: "/home/operator/.config", XDG_DATA_HOME: "/home/operator/.local/share",
       XDG_STATE_HOME: "/home/operator/.local/state", XDG_CACHE_HOME: "/home/operator/.cache", XDG_RUNTIME_DIR: "/run/user/1000" });
+  });
+  it("uses protected external database and signing credentials without an embedded descriptor", () => {
+    const d = mkdtempSync(join(tmpdir(), "paperclip-credential-")); dirs.push(d);
+    const configFile = join(d, "config.json");
+    const descriptorFile = join(d, "descriptor.json");
+    writeFileSync(configFile, JSON.stringify({
+      $meta: { version: 1, updatedAt: new Date().toISOString(), source: "configure" },
+      database: { mode: "postgres" },
+      server: {}, logging: { mode: "file" }, telemetry: { enabled: false },
+    }));
+    const serverCredentials = {
+      auth: join(d, "auth"), database: join(d, "database"), migration: join(d, "migration"),
+      decisionSigning: join(d, "decision"), toolActionSigning: join(d, "tool"), agentJwt: join(d, "jwt"),
+    };
+    for (const [key, file] of Object.entries(serverCredentials)) {
+      writeFileSync(file, `disposable-${key}-credential-fixture-at-least-32\n`, { mode: 0o400 });
+    }
+    writeFileSync(descriptorFile, JSON.stringify({ version: 1, home: d, instance: "one", configFile, serverCredentials }));
+    const descriptor = loadDeploymentDescriptor(descriptorFile);
+    expect(descriptor.embedded).toBeUndefined();
+    const env = deploymentEnvironment(descriptor, {
+      DATABASE_URL: "ambient", DATABASE_MIGRATION_URL: "ambient",
+      PAPERCLIP_DECISION_SIGNING_SECRET: "ambient", PAPERCLIP_TOOL_ACTION_SIGNING_SECRET: "ambient", PAPERCLIP_AGENT_JWT_SECRET: "ambient",
+    });
+    const child = spawnSync(process.execPath, ["-e", "process.stdout.write(JSON.stringify(process.env))"],
+      { env, encoding: "utf8" });
+    expect(child.status).toBe(0);
+    for (const name of ["DATABASE_URL", "DATABASE_MIGRATION_URL", "PAPERCLIP_DECISION_SIGNING_SECRET",
+      "PAPERCLIP_TOOL_ACTION_SIGNING_SECRET", "PAPERCLIP_AGENT_JWT_SECRET", "BETTER_AUTH_SECRET"]) {
+      expect(JSON.parse(child.stdout)).not.toHaveProperty(name);
+    }
+    expect(child.stdout).not.toContain("credential-fixture");
+    try {
+      vi.stubEnv("PAPERCLIP_DECLARATIVE", "true");
+      expect(loadConfig(null)).toMatchObject({
+        databaseUrl: "disposable-database-credential-fixture-at-least-32",
+        databaseMigrationUrl: "disposable-migration-credential-fixture-at-least-32",
+      });
+      expect(resolveDecisionSigningSecret()).toBe("disposable-decisionSigning-credential-fixture-at-least-32");
+      expect(resolveToolActionSigningSecret()).toBe("disposable-toolActionSigning-credential-fixture-at-least-32");
+    } finally {
+      vi.unstubAllEnvs();
+    }
+    chmodSync(serverCredentials.agentJwt, 0o644);
+    expect(() => deploymentEnvironment(descriptor, {})).toThrow("publicly readable");
+  });
+
+  it.each([
+    ["auth", "Authentication"],
+    ["agentJwt", "Agent JWT"],
+    ["decisionSigning", "Decision"],
+    ["toolActionSigning", "Tool action"],
+  ] as const)("checks the trimmed minimum for %s", (credential, label) => {
+    const home = mkdtempSync(join(tmpdir(), "paperclip-signing-preflight-")); dirs.push(home);
+    const file = join(home, "signing-key");
+    const descriptor = { version: 1 as const, home, instance: "one", configFile: "/config.json",
+      credentialFiles: {}, serverCredentials: { [credential]: file } };
+    writeFileSync(file, `   ${"a".repeat(29)}`, { mode: 0o600 });
+    expect(() => deploymentEnvironment(descriptor, {})).toThrow(`${label} signing secret must contain at least 32 characters`);
+    const secret = "a".repeat(32);
+    writeFileSync(file, `  ${secret}\n`);
+    deploymentEnvironment(descriptor, {});
+    try {
+      vi.stubEnv("PAPERCLIP_DECLARATIVE", "true");
+      expect(deploymentServerCredential(credential)).toBe(credential === "auth" ? `  ${secret}` : secret);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("signs with the trimmed controller-only JWT secret without exposing it to a child", () => {
+    const home = mkdtempSync(join(tmpdir(), "paperclip-jwt-isolation-")); dirs.push(home);
+    const agentJwt = join(home, "jwt"), auth = join(home, "auth");
+    const secret = "dedicated-agent-jwt-secret-fixture";
+    writeFileSync(agentJwt, `  ${secret}\n`, { mode: 0o600 });
+    writeFileSync(auth, "authentication-secret-distinct-from-jwt", { mode: 0o600 });
+    const env = deploymentEnvironment({ version: 1, home, instance: "one", configFile: "/config.json",
+      credentialFiles: {}, serverCredentials: { agentJwt, auth } }, { PAPERCLIP_AGENT_JWT_SECRET: "ambient" });
+    const child = spawnSync(process.execPath, ["-e", "process.stdout.write(JSON.stringify(process.env))"],
+      { env, encoding: "utf8" });
+    expect(child.status).toBe(0);
+    expect(JSON.parse(child.stdout)).not.toHaveProperty("PAPERCLIP_AGENT_JWT_SECRET");
+    expect(child.stdout).not.toContain(secret);
+    const tokenInputs = ["agent", "company", "codex_local", "run"] as const;
+    try {
+      vi.stubEnv("PAPERCLIP_DECLARATIVE", "true");
+      vi.stubEnv("BETTER_AUTH_SECRET", "ambient-auth-secret");
+      vi.stubEnv("PAPERCLIP_AGENT_JWT_SECRET", undefined);
+      const dedicated = createLocalAgentJwt(...tokenInputs)!;
+      expect(verifyLocalAgentJwt(dedicated)).toMatchObject({ sub: "agent" });
+      vi.stubEnv("PAPERCLIP_DECLARATIVE", undefined);
+      expect(verifyLocalAgentJwt(dedicated)).toBeNull();
+      vi.stubEnv("PAPERCLIP_AGENT_JWT_SECRET", secret);
+      expect(verifyLocalAgentJwt(dedicated)).toMatchObject({ sub: "agent" });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("takes managed JSON from the descriptor and forwards only approved operational environment", () => {
+    const d = mkdtempSync(join(tmpdir(), "paperclip-managed-config-")); dirs.push(d);
+    const managedConfigFile = join(d, "managed.json");
+    const companyId = "01c386b4-02a5-4071-9e07-bea5d4f2824d";
+    const raw = JSON.stringify({ v: 1, mode: "cloud", catalogVersion: "fixture",
+      features: { enableStatusCards: true }, plugins: { autoInstall: ["kubernetes"],
+        workerEnv: { kubernetes: ["FIXTURE_NOTE"] }, enabledCompanies: { kubernetes: [companyId] } },
+    });
+    writeFileSync(managedConfigFile, raw);
+    const base = { version: 1, home: d, instance: "one", configFile: "/unused", managedConfigFile };
+    for (const name of ["NODE_OPTIONS", "PAPERCLIP_MANAGED_CONFIG", "PAPERCLIP_DECLARATIVE_MANAGED_CONFIG",
+      "PAPERCLIP_AGENT_JWT_SECRET", "MY_API_KEY_FILE", "LOGIN_SECRET_CUSTOM_SUFFIX", "AWS_SECRET_ACCESS_KEY",
+      "AWS_ACCESS_KEY_ID", "AWS_SESSION_TOKEN", "DATABASE_URL", "DATABASE_URL_READONLY", "BETTER_AUTH_TRUSTED_ORIGINS",
+      "S3_ACCESS_KEY_ID", "GIT_CONFIG_ACCESS_KEYS", "ACCESS_KEY",
+      "GIT_CONFIG_SECRET", "GIT_CONFIG_TOKEN", "GIT_CONFIG_KEY_FOO", "GIT_CONFIG_VALUE_FOO",
+      "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_NOSYSTEM", "MY_KEY_ID",
+      "SESSION_COOKIE", "SESSION_COOKIE_JAR", "PAPERCLIP_WORKSPACE_COOKIE_NAME", "MY_KEY_FILE", "PAPERCLIP_UNKNOWN",
+      "MY_PASSWORD_FILE", "MY_CREDENTIAL_FILE", "MY_TOKEN_CACHE",
+      "PORT", "HOST", "PAPERCLIP_BIND", "PAPERCLIP_BIND_HOST", "PAPERCLIP_PORT", "PAPERCLIP_WORKSPACE_API_KEY"]) {
+      expect(deploymentDescriptorSchema.safeParse({ ...base, extraEnv: [name] }).success).toBe(false);
+    }
+    const approved = Object.fromEntries([
+      "PAPERCLIP_SERVER_METRICS", "PAPERCLIP_GIT_RESTORE_POINTS_ENABLED", "PAPERCLIP_GIT_RESTORE_POINT_POLICY",
+      "PAPERCLIP_WORKSPACE_REAPER_COOLDOWN_DAYS", "PAPERCLIP_GIT_CACHE_EXPIRATION_ENABLED",
+      "PAPERCLIP_GIT_BASE_EXPIRATION_ENABLED", "PAPERCLIP_SKILL_VERSION_RETENTION_ENABLED",
+      "PAPERCLIP_NATIVE_HARNESS_BACKUP_EXPIRATION_ENABLED", "PAPERCLIP_TASK_DIRECTORY_RETENTION_ENABLED",
+      "HEARTBEAT_SCHEDULER_ENABLED", "PAPERCLIP_AUTH_RATE_LIMIT_ENABLED", "PAPERCLIP_ENABLE_COMPANY_DELETION",
+      "PAPERCLIP_LOG_LEVEL",
+      "PAPERCLIP_CHAT_WEBHOOK_PUBLIC_URL", "PAPERCLIP_HIDDEN_SETTINGS", "PAPERCLIP_SETTING_DEFAULTS",
+      "TRUST_PROXY", "GNUPGHOME", "EXTRA_NOTE",
+      "GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0",
+      "PAPERCLIP_SECRETS_AWS_DEPLOYMENT_ID", "PAPERCLIP_SECRETS_AWS_KMS_KEY_ID", "AWS_REGION",
+    ].map(key => [key, "fixture"]));
+    const ambientOnly = deploymentEnvironment(deploymentDescriptorSchema.parse(base), approved);
+    for (const key of Object.keys(approved)) expect(ambientOnly).not.toHaveProperty(key);
+    const descriptor = deploymentDescriptorSchema.parse({ ...base, extraEnv: Object.keys(approved) });
+    const env = deploymentEnvironment(descriptor, {
+      ...approved, PAPERCLIP_MANAGED_CONFIG: "ambient", PAPERCLIP_AGENT_JWT_SECRET: "ambient",
+      PAPERCLIP_WORKSPACE_API_KEY: "ambient", NODE_OPTIONS: "ambient", UNRELATED: "ambient",
+    });
+    expect(env).toMatchObject({ ...approved, PAPERCLIP_DECLARATIVE_MANAGED_CONFIG: raw });
+    expect(isCloudManagedInstance(env)).toBe(false);
+    expect(getManagedInstanceConfig(env)).toMatchObject({ features: { enableStatusCards: true }, plugins: { autoInstall: ["kubernetes"] } });
+    expect(managedPluginWorkerEnvGrant("paperclip.kubernetes-sandbox-provider", env)).toEqual(["FIXTURE_NOTE"]);
+    expect(managedPluginEnabledCompanies("paperclip.kubernetes-sandbox-provider", env)).toEqual([companyId]);
+    expect(Object.values(env)).not.toContain("ambient");
+    writeFileSync(managedConfigFile, "invalid, possibly sensitive contents");
+    expect(() => deploymentEnvironment(descriptor, {})).toThrow("does not match the managed config contract");
+  });
+  it("rejects app and migration connection credentials for embedded PostgreSQL", () => {
+    const home = mkdtempSync(join(tmpdir(), "paperclip-embedded-descriptor-")); dirs.push(home);
+    const configFile = join(home, "config.json"), file = join(home, "deployment.json");
+    writeFileSync(configFile, JSON.stringify({
+      $meta: { version: 1, updatedAt: new Date().toISOString(), source: "configure" },
+      database: { mode: "embedded-postgres" }, server: {}, logging: { mode: "file" }, telemetry: { enabled: false },
+    }));
+    const descriptor = { version: 1, home, instance: "one", configFile,
+      embedded: { user: "paperclip", database: "paperclip", passwordFile: join(home, "password") } };
+    for (const credential of ["database", "migration"]) {
+      writeFileSync(file, JSON.stringify({ ...descriptor, serverCredentials: { auth: join(home, "auth"), [credential]: join(home, credential) } }));
+      expect(() => loadDeploymentDescriptor(file)).toThrow("cannot declare external database or migration credentials");
+    }
   });
   it("pins the agent API URL from the descriptor and ignores the ambient one", () => {
     const d = mkdtempSync(join(tmpdir(), "paperclip-credential-")); dirs.push(d);
@@ -54,6 +229,38 @@ describe("declarative startup credentials", () => {
     expect(deploymentDescriptorSchema.safeParse({ ...descriptor, atlasExecutionPolicy: { admissions: [] } }).success).toBe(true);
     expect(deploymentDescriptorSchema.safeParse({ ...descriptor, executionProfile: "trusted-local" }).success).toBe(true);
     expect(deploymentDescriptorSchema.safeParse({ ...descriptor, executionProfile: "remote-only" }).success).toBe(true);
+  });
+
+  it("keeps the Atlas M3 signing key path in controller policy, not the child environment", () => {
+    const home = mkdtempSync(join(tmpdir(), "paperclip-m3-key-")); dirs.push(home);
+    const base = { version: 1 as const, home: "/var/lib/paperclip", instance: "one", configFile: "/config.json",
+      credentialFiles: {}, serverCredentials: {} };
+    const policy = { admissions: [], m3AdmissionPrivateKeyFile: join(home, "signing-key") };
+    const inherited = { PAPERCLIP_M3_ADMISSION_PRIVATE_KEY_FILE: "/run/paperclip/alternate-key" };
+    const descriptor = { ...base, executionProfile: "atlas-ssh" as const, atlasExecutionPolicy: policy };
+    for (const bad of ["relative.pem", "/nix/store/signing-key"]) {
+      expect(deploymentDescriptorSchema.safeParse({ ...descriptor, atlasExecutionPolicy: { ...policy, m3AdmissionPrivateKeyFile: bad } }).success)
+        .toBe(false);
+    }
+    const preflight = () => deploymentEnvironment(deploymentDescriptorSchema.parse(descriptor), inherited);
+    expect(preflight).toThrow("protected Ed25519 admission private key");
+    writeFileSync(policy.m3AdmissionPrivateKeyFile, "not a private key", { mode: 0o600 });
+    expect(preflight).toThrow("protected Ed25519 admission private key");
+    writeFileSync(policy.m3AdmissionPrivateKeyFile, privateKeyPem("x25519"));
+    expect(preflight).toThrow("protected Ed25519 admission private key");
+    writeFileSync(policy.m3AdmissionPrivateKeyFile, privateKeyPem("ed25519"));
+    chmodSync(policy.m3AdmissionPrivateKeyFile, 0o640);
+    expect(preflight).toThrow("protected Ed25519 admission private key");
+    chmodSync(policy.m3AdmissionPrivateKeyFile, 0o600);
+    try {
+      expect(preflight())
+        .not.toHaveProperty("PAPERCLIP_M3_ADMISSION_PRIVATE_KEY_FILE");
+      expect(atlasExecutionPolicy()?.m3AdmissionPrivateKeyFile).toBe(policy.m3AdmissionPrivateKeyFile);
+      deploymentEnvironment({ ...descriptor, atlasExecutionPolicy: { admissions: [] } }, inherited);
+      expect(atlasExecutionPolicy()?.m3AdmissionPrivateKeyFile).toBeUndefined();
+    } finally {
+      deploymentEnvironment(base, {});
+    }
   });
 
   it("admits only explicit, strictly pinned Atlas OpenCode bindings", () => {
@@ -136,14 +343,17 @@ describe("declarative startup credentials", () => {
       host: "127.0.0.1", port: 2222, username: "worker", privateKeyCredential: "worker",
       hostKey: `ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI${"A".repeat(43)}`,
     };
-    const accepts = (admissions: unknown[], credentialFiles = {}) =>
-      deploymentDescriptorSchema.safeParse({ ...descriptor, atlasExecutionPolicy: { admissions }, credentialFiles }).success;
+    const m3AdmissionPrivateKeyFile = "/run/paperclip/m3-signing-key";
+    const accepts = (admissions: unknown[], credentialFiles = {}, key: string | null = m3AdmissionPrivateKeyFile) =>
+      deploymentDescriptorSchema.safeParse({ ...descriptor, atlasExecutionPolicy: { admissions, m3AdmissionPrivateKeyFile: key ?? undefined }, credentialFiles }).success;
+    expect(accepts([m3], {}, null)).toBe(false);
+    expect(accepts([ssh], { worker: "/run/paperclip/key" }, null)).toBe(true);
     expect(accepts([m3])).toBe(true);
     expect(accepts([m3, ssh])).toBe(false);
     expect(accepts([m3, ssh], { worker: "/run/paperclip/key" })).toBe(true);
     expect(accepts([m3, { ...ssh, privateKeyCredential: undefined }], { worker: "/run/paperclip/key" })).toBe(false);
     const normalized = deploymentDescriptorSchema.parse({
-      ...descriptor, atlasExecutionPolicy: { admissions: [{ ...m3, options: { " fast ": " true ", thought_level: " high " } }] },
+      ...descriptor, atlasExecutionPolicy: { m3AdmissionPrivateKeyFile, admissions: [{ ...m3, options: { " fast ": " true ", thought_level: " high " } }] },
     }).atlasExecutionPolicy!.admissions[0];
     expect(normalized).toMatchObject({ options: { fast: true, thought_level: "high" } });
     for (const change of [
@@ -165,12 +375,13 @@ describe("declarative startup credentials", () => {
     writeFileSync(auth, "x".repeat(32), { mode: 0o600 });
     const base = { version: 1 as const, home, instance: "one", configFile: "/config.json", credentialFiles: {}, serverCredentials: { auth } };
     const descriptor = deploymentDescriptorSchema.parse({
-      ...base, executionProfile: "atlas-ssh", atlasExecutionPolicy: { admissions: [{
+      ...base, executionProfile: "atlas-ssh", atlasExecutionPolicy: { m3AdmissionPrivateKeyFile: join(home, "signing-key"), admissions: [{
         companyId: "01c386b4-02a5-4071-9e07-bea5d4f2824d", agentId: "978d03ab-e5da-44f8-9b88-2f614bf5f047",
         environmentId: "91b06dd5-36df-45f8-94aa-d63c03436aeb", adapterType: "t3code_local",
         command: "/opt/m3/bin/m3", baseDir: home, provider: "codex", model: "vendor/model", allowedWorkspaceRoots: [alias],
       }] },
     });
+    writeFileSync(join(home, "signing-key"), privateKeyPem("ed25519"), { mode: 0o600 });
     try {
       deploymentEnvironment(descriptor, {});
       const admission = atlasExecutionPolicy()?.admissions[0];

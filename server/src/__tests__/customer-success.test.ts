@@ -65,11 +65,12 @@ describe("customer-success read authority", () => {
       contentType: "application/octet-stream",
     }),
   };
+  const signingSecret = "inspection-local-fixture-signing-secret";
   beforeAll(async () => {
     directory = await mkdtemp(join(tmpdir(), "inspection-test-"));
     vi.stubEnv("PAPERCLIP_HOME", directory);
     vi.stubEnv("PAPERCLIP_INSTANCE_ID", "inspection-home");
-    vi.stubEnv("PAPERCLIP_AGENT_JWT_SECRET", "inspection-local-fixture");
+    vi.stubEnv("PAPERCLIP_AGENT_JWT_SECRET", signingSecret);
     vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY_FILE", join(directory, "master.key"));
     vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", "");
     database = await startEmbeddedPostgresTestDatabase("inspection-db-");
@@ -139,7 +140,7 @@ describe("customer-success read authority", () => {
   it("rejects legacy signatures, missing instance claims and foreign-instance derived tokens", async () => {
     const [header, payload] = bearer.split(".");
     const input = `${header}.${payload}`;
-    const legacy = `${input}.${createHmac("sha256", "inspection-local-fixture").update(input).digest("base64url")}`;
+    const legacy = `${input}.${createHmac("sha256", signingSecret).update(input).digest("base64url")}`;
     expect(verifyLocalAgentJwt(legacy)).not.toBeNull();
     expect(verifyLocalAgentJwt(legacy, { strictRunAuthority: true })).toBeNull();
     vi.stubEnv("PAPERCLIP_INSTANCE_ID", "development-clone");
