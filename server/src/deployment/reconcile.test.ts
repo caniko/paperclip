@@ -1135,8 +1135,10 @@ it("requires installed plugins and updates only declared non-secret settings for
       description: "Test fixture", author: "Fixture", categories: [], capabilities: [], entrypoints: { worker: "./worker.js" },
       instanceConfigSchema: { type: "object", properties: { mode: { type: "string" }, flags: { type: "array" },
         login: { type: "string", format: "secret-ref" },
-        nested: { type: "object", properties: { login: { type: "string", format: "secret-ref" }, label: { type: "string" } } },
-      }, required: ["mode"] } },
+        nested: { $ref: "#/definitions/settings" },
+        accounts: { type: "object", additionalProperties: { type: "string", format: "secret-ref" } },
+      }, definitions: { settings: { type: "object", properties: { login: { type: "string", format: "secret-ref" }, label: { type: "string" } } } },
+      required: ["mode"] } },
   }).returning();
   await expect(reconcile({ ...base, plugins: { example: { pluginKey, config: { mode: 42 } } } }, false))
     .rejects.toThrow("instanceConfigSchema");
@@ -1159,9 +1161,15 @@ it("requires installed plugins and updates only declared non-secret settings for
   await reconcile({ ...base, plugins: { example: { pluginKey, enabled: true } } });
   expect((await db.select().from(plugins).where(eq(plugins.id, installed.id)))[0].status).toBe("ready");
   const companyId = bindings["company/example"];
-  const nested = { login: randomUUID(), label: "operator-owned" };
-  await db.update(pluginConfig).set({ configJson: { ...plugin.config, nested } })
+  const nested = { login: { type: "secret_ref", secretId: randomUUID() }, label: "operator-owned" };
+  const accounts = { primary: { type: "secret_ref", secretId: randomUUID() } };
+  await db.update(pluginConfig).set({ configJson: { ...plugin.config, nested, accounts } })
     .where(and(eq(pluginConfig.pluginId, installed.id), eq(pluginConfig.companyId, companyId)));
+  const updatedMode = "updated-mode";
+  await reconcile({ ...base, plugins: { example: { pluginKey, config: { mode: updatedMode } } } });
+  const [updated] = await db.select().from(pluginConfig)
+    .where(and(eq(pluginConfig.pluginId, installed.id), eq(pluginConfig.companyId, companyId)));
+  expect(updated.configJson).toEqual({ ...plugin.config, mode: updatedMode, nested, accounts });
   const overwrite = { ...base, plugins: { example: { pluginKey, config: { nested: { label: "replacement" } } } } };
   for (const apply of [false, true]) {
     await expect(reconcile(overwrite, apply)).rejects.toThrow("cannot replace a value containing a runtime secret binding");

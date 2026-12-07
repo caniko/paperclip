@@ -44,6 +44,21 @@ describe("declarative plugin config arrays", () => {
 });
 
 describe("declarative plugin config references and dynamic properties", () => {
+  it.each([
+    { $ref: "#/definitions/bindings" },
+    { additionalProperties: reference },
+    { patternProperties: { "^slot": reference } },
+  ])("accepts an unrelated label update with an existing binding under %j", (accountSchema) => {
+    const schema = {
+      type: "object",
+      definitions: { bindings: { type: "object", allOf: [{ properties: { slot1: reference } }] } },
+      properties: { accounts: { type: "object", ...accountSchema }, label },
+    };
+    const existing = { accounts: { slot1: { type: "secret_ref", secretId } }, label: "old" };
+    validateDeclaredPluginConfig({ label: "new" }, schema, existing);
+    expect(existing).toEqual({ accounts: { slot1: { type: "secret_ref", secretId } }, label: "old" });
+  });
+
   it.each(["$defs", "definitions"])("protects a local reference through %s", (keyword) => {
     const schema = {
       type: "object",
@@ -107,5 +122,27 @@ describe("declarative plugin config references and dynamic properties", () => {
     const schema = { type: "object", properties: { account: { $ref } } };
     expect(() => validateDeclaredPluginConfig({ account: {} }, schema, undefined))
       .toThrow("requires resolvable local schema references");
+  });
+
+  it("resolves local refs against a nested $id schema resource root", () => {
+    const schema = {
+      type: "object",
+      definitions: { field: { type: "string" } },
+      properties: {
+        label,
+        child: {
+          $id: "https://example.test/child.json",
+          type: "object",
+          definitions: { field: reference },
+          properties: { signing: { $ref: "#/definitions/field" }, note: label },
+        },
+      },
+    };
+    const existing = { child: { signing: { type: "secret_ref", secretId }, note: "keep" } };
+    expect(() => validateDeclaredPluginConfig({ label: "updated" }, schema, existing)).not.toThrow();
+    expect(() => validateDeclaredPluginConfig({ child: { note: "override" } }, schema, { child: { signing: secretId } }))
+      .toThrow("cannot replace a value containing a runtime secret binding");
+    expect(() => validateDeclaredPluginConfig({ child: { signing: "opaque" } }, schema, undefined))
+      .toThrow("must not contain credentials");
   });
 });

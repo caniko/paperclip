@@ -169,6 +169,7 @@ const publicDeploymentErrors = {
   instanceMismatch: "Database belongs to another deployment instance",
   ownerMismatch: "Deployment owner changed; an explicit ownership handoff is required",
   migrationNamespaceMismatch: "The application and migration connections must resolve the same deployment schema and relations",
+  migrationJournalMismatch: "The database must have at most one migration journal, belonging to the deployment schema",
   shortAuth: "Authentication signing secret must contain at least 32 characters",
 } as const;
 

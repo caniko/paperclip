@@ -33,6 +33,7 @@ export {
 } from "./runner-goal.js";
 export type { IssueContextCompaction, IssueContextUsage } from "./issue-context-usage.js";
 export { ADAPTER_AUTH_MISSING_CHECK_CODE } from "./adapter-auth-check-code.js";
+export { MIN_AGENT_JWT_SIGNING_SECRET_LENGTH, parseAgentJwtSigningSecret } from "./agent-jwt-signing-secret.js";
 export {
   CONNECTION_INTENT_AGENT_GUIDANCE,
   CONNECTION_REQUEST_TOOL_DESCRIPTION,

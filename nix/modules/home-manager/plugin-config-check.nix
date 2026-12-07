@@ -21,8 +21,18 @@ lib: let
     ".*-----BEGIN ([A-Z ]+ )?PRIVATE KEY-----.*"
     "[Bb][Ee][Aa][Rr][Ee][Rr][[:space:]]+[^[:space:]].*"
   ];
+  hasNoPathValues = value:
+    if builtins.isPath value
+    then false
+    else if builtins.isList value
+    then lib.all hasNoPathValues value
+    else if builtins.isAttrs value
+    then lib.all hasNoPathValues (builtins.attrValues value)
+    else true;
   isNonSecret = isSecretKey: value:
-    if builtins.isString value
+    if builtins.isPath value
+    then false
+    else if builtins.isString value
     then
       builtins.match tokenPattern (lib.trim value) == null
       && builtins.match "[A-Za-z][A-Za-z0-9+.-]*://[^/[:space:]]*@.*" value == null
@@ -32,35 +42,51 @@ lib: let
     then (value.type or null) != "secret_ref" && lib.all (key: !isSecretKey key && isNonSecret isSecretKey value.${key}) (builtins.attrNames value)
     else true;
 
-  # Mirror SECRET_LIKE_CONFIG_KEY_PATTERN in server/src/services/managed-config.ts.
+  # Include both redaction keys and the server's SECRET_LIKE_CONFIG_KEY_PATTERN.
   isManagedSecretKey = key:
-    builtins.match ".*(api[-_]?key|token|secret|password|credential).*" (lib.toLower key) != null;
+    isCredentialKey key
+    || builtins.match ".*(api[-_]?key|token|secret|password|credential).*" (lib.toLower key) != null;
+  hasOnlyKeys = allowed: value:
+    lib.all (key: builtins.elem key allowed) (builtins.attrNames value);
   checkEnvironmentConfig = env: field:
     !(builtins.hasAttr field env)
     || (builtins.isAttrs env.${field} && isNonSecret isManagedSecretKey env.${field});
+  # Mirror SANDBOX_ENTRY_KEYS and PLUGIN_ENTRY_KEYS in server/src/services/managed-config.ts.
+  checkEnvironment = env:
+    builtins.isAttrs env
+    && (
+      let driver = env.driver or "sandbox";
+      in
+        if driver == "sandbox"
+        then hasOnlyKeys ["name" "description" "driver" "provider" "config"] env && checkEnvironmentConfig env "config"
+        else if driver == "plugin"
+        then hasOnlyKeys ["name" "description" "driver" "pluginKey" "driverKey" "driverConfig" "runnerLifecycleMode" "instanceDefault"] env
+          && checkEnvironmentConfig env "driverConfig"
+        else false
+    );
 in {
   inherit isCredentialKey;
-  checkManifest = manifest: let
-    plugins = manifest.plugins or null;
-  in
-    assert lib.assertMsg (plugins == null || (
-      builtins.isAttrs plugins
-      && lib.all (plugin: builtins.isAttrs plugin && isNonSecret isCredentialKey (plugin.config or null)) (builtins.attrValues plugins)
+  checkManifest = manifest:
+    assert lib.assertMsg (!(manifest ? plugins) || (
+      builtins.isAttrs manifest.plugins
+      && hasNoPathValues manifest.plugins
+      && lib.all (plugin:
+        builtins.isAttrs plugin
+        && hasOnlyKeys ["pluginKey" "enabled" "config"] plugin
+        && isNonSecret isCredentialKey (plugin.config or null))
+      (builtins.attrValues manifest.plugins)
     ))
-    "Paperclip declared plugins must be an attribute set of plugin objects with nonsecret configuration.";
+    "Paperclip declared plugins must be an attribute set of objects with only pluginKey, enabled, and nonsecret, path-free config fields.";
     manifest;
   checkManagedConfig = config:
     assert lib.assertMsg (config == null || (
       builtins.isAttrs config
+      && hasNoPathValues config
       && (!(config ? environments) || (
         builtins.isList config.environments
-        && lib.all (env:
-          builtins.isAttrs env
-          && checkEnvironmentConfig env "config"
-          && checkEnvironmentConfig env "driverConfig")
-        config.environments
+        && lib.all checkEnvironment config.environments
       ))
     ))
-    "Paperclip managedConfig must be an object with an optional environments list of objects; config and driverConfig must be nonsecret objects when present.";
+    "Paperclip managedConfig must be a path-free object with an optional environments list of sandbox or plugin objects containing only fields allowed for that driver; config and driverConfig must be nonsecret objects when present.";
     config;
 }

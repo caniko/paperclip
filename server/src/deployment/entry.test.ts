@@ -277,6 +277,58 @@ it("refuses a migration connection that resolves a foreign deployment before wri
   }
 }, 60_000);
 
+it.each([false, true])("refuses an off-path foreign journal with matching role search paths (multiple journals: %s)", async (multiple) => {
+  const db = createDb(database.connectionString);
+  const migration = new URL(database.connectionString);
+  migration.searchParams.set("search_path", "public");
+  const application = new URL(migration);
+  application.username = "journal_guard_app";
+  application.password = "fixture-journal-guard-password";
+  const appFile = join(root, "database");
+  const migrationFile = join(root, "migration");
+  const pendingFile = "0525_deployment_skill_preference_guard.sql";
+  const hash = createHash("sha256").update(readFileSync(
+    new URL(`../../../packages/db/src/migrations/${pendingFile}`, import.meta.url),
+  )).digest("hex");
+  const readForeignJournal = async () => ({
+    rows: [...await db.execute(sql`select * from foreign_journal.__drizzle_migrations order by id`)],
+    sequence: [...await db.execute(sql`select last_value, is_called from foreign_journal.__drizzle_migrations_id_seq`)],
+  });
+  await db.execute(sql`create role journal_guard_app login password 'fixture-journal-guard-password'`);
+  try {
+    await db.execute(sql`grant usage on schema public to journal_guard_app`);
+    await db.execute(sql`grant select on public.instance_settings, public.deployment_resources to journal_guard_app`);
+    await db.execute(sql`create schema foreign_journal`);
+    await db.execute(sql`alter table drizzle.__drizzle_migrations set schema foreign_journal`);
+    await db.execute(sql`delete from foreign_journal.__drizzle_migrations where hash = ${hash}`);
+    expect(await inspectMigrations(migration.toString())).toMatchObject({
+      status: "needsMigrations", pendingMigrations: expect.arrayContaining([pendingFile]),
+    });
+    if (multiple) {
+      await db.execute(sql`create table drizzle.__drizzle_migrations as select * from foreign_journal.__drizzle_migrations`);
+    }
+    const journal = await readForeignJournal();
+    writeFileSync(appFile, application.toString());
+    writeFileSync(migrationFile, migration.toString());
+
+    const offline = await command("apply");
+    expect(offline.code).toBe(1);
+    expect(offline.stderr).toContain("at most one migration journal, belonging to the deployment schema");
+    expect(await readForeignJournal()).toEqual(journal);
+  } finally {
+    writeFileSync(appFile, database.connectionString);
+    writeFileSync(migrationFile, database.connectionString);
+    if (await db.execute(sql`select to_regclass('foreign_journal.__drizzle_migrations') as journal`).then(rows => rows[0].journal)) {
+      await db.execute(sql`drop table if exists drizzle.__drizzle_migrations`);
+      await db.execute(sql`alter table foreign_journal.__drizzle_migrations set schema drizzle`);
+    }
+    await db.execute(sql`drop schema if exists foreign_journal`);
+    await db.execute(sql`drop owned by journal_guard_app`);
+    await db.execute(sql`drop role journal_guard_app`);
+    await applyPendingMigrations(database.connectionString);
+  }
+}, 60_000);
+
 it.each([
   ["plan", "v"],
   ["check", "plugins"],

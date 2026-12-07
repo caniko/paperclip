@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { resolvePaperclipConfigPath, resolvePaperclipEnvPath } from "./paths.js";
-import type { BindMode, DeploymentExposure, DeploymentMode } from "@paperclipai/shared";
+import { MIN_AGENT_JWT_SIGNING_SECRET_LENGTH, parseAgentJwtSigningSecret, type BindMode, type DeploymentExposure, type DeploymentMode } from "@paperclipai/shared";
 import { deploymentServerCredential } from "./deployment/runtime.js";
 
 import { parse as parseEnvFileContents } from "dotenv";
@@ -73,22 +73,27 @@ function resolveAgentJwtSecretStatus(
   status: "pass" | "warn";
   message: string;
 } {
+  const envValue = process.env.PAPERCLIP_AGENT_JWT_SECRET;
+  const authValue = process.env.BETTER_AUTH_SECRET;
+  if (deploymentServerCredential("agentJwt")) return { status: "pass", message: "set (runtime credential)" };
+  if (parseAgentJwtSigningSecret(envValue)) return { status: "pass", message: "set" };
   if (deploymentServerCredential("auth")) return { status: "pass", message: "set (runtime credential)" };
-  const envValue = process.env.PAPERCLIP_AGENT_JWT_SECRET?.trim();
-  if (envValue) {
-    return {
-      status: "pass",
-      message: "set",
-    };
-  }
+  if (parseAgentJwtSigningSecret(authValue)) return { status: "pass", message: "set (BETTER_AUTH_SECRET)" };
+
+  const tooShort = `must contain at least ${MIN_AGENT_JWT_SIGNING_SECRET_LENGTH} characters`;
+  if (envValue?.trim()) return { status: "warn", message: `PAPERCLIP_AGENT_JWT_SECRET ${tooShort}` };
+  if (authValue?.trim()) return { status: "warn", message: `BETTER_AUTH_SECRET ${tooShort}` };
 
   if (existsSync(envFilePath)) {
     const parsed = parseEnvFileContents(readFileSync(envFilePath, "utf-8"));
-    const fileValue = typeof parsed.PAPERCLIP_AGENT_JWT_SECRET === "string" ? parsed.PAPERCLIP_AGENT_JWT_SECRET.trim() : "";
-    if (fileValue) {
+    for (const key of ["PAPERCLIP_AGENT_JWT_SECRET", "BETTER_AUTH_SECRET"]) {
+      const fileValue = parsed[key];
+      if (!fileValue?.trim()) continue;
       return {
         status: "warn",
-        message: `found in ${envFilePath} but not loaded`,
+        message: parseAgentJwtSigningSecret(fileValue)
+          ? `found in ${envFilePath} but not loaded`
+          : `${key} in ${envFilePath} ${tooShort}`,
       };
     }
   }

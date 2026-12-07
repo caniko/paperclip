@@ -1452,11 +1452,12 @@ describe("worktree helpers", () => {
       const repoRoot = path.join(tempRoot, "repo");
       fs.mkdirSync(repoRoot, { recursive: true });
       process.chdir(repoRoot);
-      process.env.PAPERCLIP_AGENT_JWT_SECRET = "source-jwt-secret";
+      const jwtSecret = "source-jwt-secret-at-least-32-characters";
+      process.env.PAPERCLIP_AGENT_JWT_SECRET = jwtSecret;
       process.env.PAPERCLIP_TOOL_ACTION_SIGNING_SECRET = "source-signing-secret";
       await worktreeInitCommand({ empty: true, fromConfig: path.join(tempRoot, "missing.json"), home: path.join(tempRoot, "instances") });
       const env = fs.readFileSync(path.join(repoRoot, ".paperclip/.env"), "utf8");
-      expect(env).not.toContain("source-jwt-secret");
+      expect(env).not.toContain(jwtSecret);
       expect(env).not.toContain("source-signing-secret");
       expect(env).toContain("PAPERCLIP_AGENT_JWT_SECRET=");
       expect(fs.existsSync(path.join(repoRoot, ".paperclip/seed-manifest.json"))).toBe(false);
@@ -1482,7 +1483,8 @@ describe("worktree helpers", () => {
 
     try {
       fs.mkdirSync(repoRoot, { recursive: true });
-      process.env.PAPERCLIP_AGENT_JWT_SECRET = "worktree-shared-secret";
+      const jwtSecret = "worktree-shared-secret-at-least-32-characters";
+      process.env.PAPERCLIP_AGENT_JWT_SECRET = jwtSecret;
       process.env.PAPERCLIP_TOOL_ACTION_SIGNING_SECRET = "worktree-tool-action-secret";
       process.chdir(repoRoot);
 
@@ -1494,7 +1496,7 @@ describe("worktree helpers", () => {
 
       const envPath = path.join(repoRoot, ".paperclip", ".env");
       const envContents = fs.readFileSync(envPath, "utf8");
-      expect(envContents).toContain("PAPERCLIP_AGENT_JWT_SECRET=worktree-shared-secret");
+      expect(envContents).toContain(`PAPERCLIP_AGENT_JWT_SECRET=${jwtSecret}`);
       expect(envContents).toContain("PAPERCLIP_TOOL_ACTION_SIGNING_SECRET=worktree-tool-action-secret");
       expect(envContents).toContain("PAPERCLIP_WORKTREE_NAME=repo");
       expect(envContents).toMatch(/PAPERCLIP_WORKTREE_COLOR=\"#[0-9a-f]{6}\"/);

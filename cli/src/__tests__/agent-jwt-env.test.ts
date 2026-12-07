@@ -7,6 +7,7 @@ import {
   ensureToolActionSigningSecret,
   mergePaperclipEnvEntries,
   readAgentJwtSecretFromEnv,
+  readAgentJwtSecretFromEnvFile,
   readPaperclipEnvEntries,
   resolveAgentJwtEnvFile,
 } from "../config/env.js";
@@ -58,20 +59,38 @@ describe("agent jwt env helpers", () => {
   it("loads secret from .env next to explicit config path", () => {
     const configPath = tempConfigPath();
     const envPath = resolveAgentJwtEnvFile(configPath);
-    fs.writeFileSync(envPath, "PAPERCLIP_AGENT_JWT_SECRET=test-secret\n", { mode: 0o600 });
+    const secret = "s".repeat(32);
+    fs.writeFileSync(envPath, `PAPERCLIP_AGENT_JWT_SECRET=" ${secret} "\n`, { mode: 0o600 });
 
     const loaded = readAgentJwtSecretFromEnv(configPath);
-    expect(loaded).toBe("test-secret");
-    expect(process.env.PAPERCLIP_AGENT_JWT_SECRET).toBe("test-secret");
+    expect(loaded).toBe(secret);
+    expect(readAgentJwtSecretFromEnvFile(envPath)).toBe(secret);
   });
 
   it("doctor check passes when secret exists in adjacent .env", () => {
     const configPath = tempConfigPath();
     const envPath = resolveAgentJwtEnvFile(configPath);
-    fs.writeFileSync(envPath, "PAPERCLIP_AGENT_JWT_SECRET=check-secret\n", { mode: 0o600 });
+    fs.writeFileSync(envPath, `PAPERCLIP_AGENT_JWT_SECRET=${"s".repeat(32)}\n`, { mode: 0o600 });
 
     const result = agentJwtSecretCheck(configPath);
     expect(result.status).toBe("pass");
+  });
+
+  it("rejects a padded short key in the file and process, then repairs both", () => {
+    const configPath = tempConfigPath();
+    const envPath = resolveAgentJwtEnvFile(configPath);
+    fs.writeFileSync(envPath, `PAPERCLIP_AGENT_JWT_SECRET=" ${"s".repeat(31)} "\n`, { mode: 0o600 });
+
+    expect(readAgentJwtSecretFromEnvFile(envPath)).toBeNull();
+    expect(readAgentJwtSecretFromEnv(configPath)).toBeNull();
+    expect(agentJwtSecretCheck(configPath).status).toBe("fail");
+
+    const { secret, created } = ensureAgentJwtSecret(configPath);
+    expect(created).toBe(true);
+    expect(secret).toHaveLength(64);
+    expect(readAgentJwtSecretFromEnvFile(envPath)).toBe(secret);
+    expect(readAgentJwtSecretFromEnv(configPath)).toBe(secret);
+    expect(agentJwtSecretCheck(configPath).status).toBe("pass");
   });
 
   it("quotes hash-prefixed env values so dotenv round-trips them", () => {

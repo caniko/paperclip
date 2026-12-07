@@ -11,6 +11,7 @@
 import Ajv, { type ErrorObject } from "ajv";
 import addFormats from "ajv-formats";
 import { envBindingSecretRefSchema, type JsonSchema } from "@paperclipai/shared";
+import { isSchemaObject, resolveLocalSchemaRef } from "./json-schema-secret-refs.js";
 
 export interface ConfigValidationResult {
   valid: boolean;
@@ -21,44 +22,70 @@ export interface ConfigValidationResult {
  * Secret-ref fields are declared `type: "string"`, but the settings form and the
  * plugin secrets API store the `{ type: "secret_ref", secretId, version }` binding
  * object there. Validate the binding's secret id in its place so the schema
- * checks the field without rejecting the only shape the secrets handler accepts.
- * The walk follows object properties, array items and schema combinators, and
- * accepts a binding only when the secrets handler's own parser accepts it.
+ * checks the field without rejecting the binding object. The parser is the
+ * same one used by the secrets handler.
  */
-function secretRefsAsIds(value: unknown, schema: unknown): unknown {
-  if (!schema || typeof schema !== "object" || Array.isArray(schema)) return value;
-  const node = schema as Record<string, unknown>;
+function secretRefsAsIds(
+  value: unknown, schema: unknown, root: JsonSchema, refs?: Set<Record<string, unknown>>,
+): unknown {
+  if (value === null || typeof value !== "object" || !isSchemaObject(schema)) return value;
+  const resourceRoot = typeof schema.$id === "string" && schema.$id.trim().length > 0 ? schema : root;
 
-  if (node.format === "secret-ref") {
+  if (schema.format === "secret-ref") {
     const binding = envBindingSecretRefSchema.safeParse(value);
     if (binding.success) return binding.data.secretId;
   }
 
-  let result = value;
+  let result: unknown = value;
+  if (Object.hasOwn(schema, "$ref")) {
+    const target = resolveLocalSchemaRef(resourceRoot, schema.$ref);
+    if (isSchemaObject(target) && !refs?.has(target)) {
+      // Only guard reference cycles at the same value; child values can
+      // legitimately reuse a recursive schema.
+      const active = refs ?? new Set();
+      active.add(target);
+      try { result = secretRefsAsIds(result, target, resourceRoot, active); }
+      finally { active.delete(target); }
+    }
+  }
   for (const keyword of ["allOf", "anyOf", "oneOf"] as const) {
-    const branches = node[keyword];
+    const branches = schema[keyword];
     if (!Array.isArray(branches)) continue;
-    for (const branch of branches) result = secretRefsAsIds(result, branch);
+    for (const branch of branches) result = secretRefsAsIds(result, branch, resourceRoot, refs);
   }
 
   if (Array.isArray(result)) {
-    const items = node.items;
-    if (items && typeof items === "object") {
-      const itemSchemaAt = (index: number) => (Array.isArray(items) ? items[index] : items);
-      result = result.map((item, index) => secretRefsAsIds(item, itemSchemaAt(index)));
+    const tuple = Array.isArray(schema.prefixItems) ? schema.prefixItems : Array.isArray(schema.items) ? schema.items : undefined;
+    const rest = Array.isArray(schema.items) ? schema.additionalItems : schema.items;
+    if (!tuple && !isSchemaObject(rest)) return result;
+    let updated: unknown[] | undefined;
+    for (const [index, item] of result.entries()) {
+      const normalized = secretRefsAsIds(item, tuple && index < tuple.length ? tuple[index] : rest, resourceRoot);
+      if (normalized !== item) (updated ??= [...result])[index] = normalized;
     }
-    return result;
+    return updated ?? result;
   }
 
-  const properties = node.properties;
-  if (result && typeof result === "object" && properties && typeof properties === "object") {
-    const record = { ...(result as Record<string, unknown>) };
-    for (const [key, propertySchema] of Object.entries(properties as Record<string, unknown>)) {
-      if (key in record) record[key] = secretRefsAsIds(record[key], propertySchema);
+  if (!isSchemaObject(result)) return result;
+  const properties = schema.properties;
+  const patterns = isSchemaObject(schema.patternProperties)
+    ? Object.entries(schema.patternProperties).map(([pattern, child]) => [new RegExp(pattern, "u"), child] as const)
+    : [];
+  if (!isSchemaObject(properties) && !patterns.length && !isSchemaObject(schema.additionalProperties)) return result;
+  let updated: Record<string, unknown> | undefined;
+  for (const [key, value] of Object.entries(result)) {
+    const named = isSchemaObject(properties) && Object.hasOwn(properties, key);
+    let normalized = named ? secretRefsAsIds(value, properties[key], resourceRoot) : value;
+    let matched = false;
+    for (const [pattern, child] of patterns) {
+      if (!pattern.test(key)) continue;
+      matched = true;
+      normalized = secretRefsAsIds(normalized, child, resourceRoot);
     }
-    result = record;
+    if (!named && !matched) normalized = secretRefsAsIds(value, schema.additionalProperties, resourceRoot);
+    if (normalized !== value) (updated ??= { ...result })[key] = normalized;
   }
-  return result;
+  return updated ?? result;
 }
 
 /**
@@ -83,7 +110,7 @@ export function validateInstanceConfig(
   // hint only — UUID validation happens in the secrets handler at resolve time.
   ajv.addFormat("secret-ref", { validate: () => true });
   const validate = ajv.compile(schema);
-  const valid = validate(secretRefsAsIds(configJson, schema));
+  const valid = validate(secretRefsAsIds(configJson, schema, schema));
 
   if (valid) {
     return { valid: true };

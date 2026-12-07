@@ -87,6 +87,36 @@ describe("validateInstanceConfig secret-ref array items", () => {
       errors: [{ field: "/accounts/0/name", message: "must be string" }],
     });
   });
+
+  it("normalizes explicit tuple slots and additional items, but not ordinary string slots", () => {
+    const reference = { type: "string", format: "secret-ref" };
+    const schema = { type: "object", properties: {
+      keys: { type: "array", items: [{ type: "string" }, reference], additionalItems: reference },
+    } };
+    expect(validateInstanceConfig({ keys: ["primary", binding, binding] }, schema)).toEqual({ valid: true });
+    expect(validateInstanceConfig({ keys: [binding, binding, binding] }, schema)).toMatchObject({
+      valid: false, errors: [{ field: "/keys/0", message: "must be string" }],
+    });
+  });
+  it("normalizes object bindings resolved against a nested $id schema resource root", () => {
+    const nestedSchema = {
+      type: "object",
+      definitions: { field: { type: "string" } },
+      properties: {
+        child: {
+          $id: "https://example.test/nested-validator.json",
+          type: "object",
+          definitions: { field: { type: "string", format: "secret-ref" } },
+          properties: { signing: { $ref: "#/definitions/field" }, note: { type: "string" } },
+        },
+      },
+    };
+    expect(validateInstanceConfig({ child: { signing: binding, note: "ok" } }, nestedSchema)).toEqual({ valid: true });
+    expect(validateInstanceConfig({ child: { signing: { type: "secret_ref", secretId: "bad" }, note: "ok" } }, nestedSchema)).toMatchObject({
+      valid: false,
+      errors: [{ field: "/child/signing", message: "must be string" }],
+    });
+  });
 });
 
 describe("validateInstanceConfig secret-ref parsing matches the secrets handler", () => {

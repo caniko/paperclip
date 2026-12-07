@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { randomBytes } from "node:crypto";
 import { config as loadDotenv, parse as parseEnvFileContents } from "dotenv";
+import { parseAgentJwtSigningSecret } from "@paperclipai/shared";
 import { updateEnvFileContents, writeEnvFileAtomicallyIfChanged } from "@paperclipai/shared/env-file";
 import { resolveConfigPath } from "./store.js";
 
@@ -63,8 +64,7 @@ export function loadAgentJwtEnvFile(filePath = resolveEnvFilePath()): void {
 
 export function readAgentJwtSecretFromEnv(configPath?: string): string | null {
   loadAgentJwtEnvFile(resolveEnvFilePath(configPath));
-  const raw = process.env[JWT_SECRET_ENV_KEY];
-  return isNonEmpty(raw) ? raw!.trim() : null;
+  return parseAgentJwtSigningSecret(process.env[JWT_SECRET_ENV_KEY]) ?? null;
 }
 
 export function readAgentJwtSecretFromEnvFile(filePath = resolveEnvFilePath()): string | null {
@@ -72,8 +72,7 @@ export function readAgentJwtSecretFromEnvFile(filePath = resolveEnvFilePath()): 
 
   const raw = fs.readFileSync(filePath, "utf-8");
   const values = parseEnvFile(raw);
-  const value = values[JWT_SECRET_ENV_KEY];
-  return isNonEmpty(value) ? value!.trim() : null;
+  return parseAgentJwtSigningSecret(values[JWT_SECRET_ENV_KEY]) ?? null;
 }
 
 export function ensureAgentJwtSecret(configPath?: string): { secret: string; created: boolean } {
@@ -90,6 +89,8 @@ export function ensureAgentJwtSecret(configPath?: string): { secret: string; cre
   if (!existingFile) {
     writeAgentJwtEnv(secret, envFilePath);
   }
+  // dotenv will not replace a short value already loaded into this process.
+  if (process.env[JWT_SECRET_ENV_KEY] !== undefined) process.env[JWT_SECRET_ENV_KEY] = secret;
 
   return { secret, created };
 }

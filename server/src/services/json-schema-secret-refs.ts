@@ -30,6 +30,26 @@ export function parseSecretRefBindingObject(value: unknown): SecretRefBindingObj
   return null;
 }
 
+export function isSchemaObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+export function resolveLocalSchemaRef(root: Record<string, unknown>, ref: unknown) {
+  if (typeof ref !== "string" || !ref.startsWith("#")) return undefined;
+  let pointer: string;
+  try { pointer = decodeURIComponent(ref.slice(1)); }
+  catch { return undefined; }
+  if (pointer === "") return root;
+  if (!pointer.startsWith("/") || /~(?![01])/.test(pointer)) return undefined;
+  let target: unknown = root;
+  for (const token of pointer.slice(1).split("/")) {
+    const key = token.replaceAll("~1", "/").replaceAll("~0", "~");
+    if (!target || typeof target !== "object" || !Object.hasOwn(target, key)) return undefined;
+    target = (target as Record<string, unknown>)[key];
+  }
+  return typeof target === "boolean" || isSchemaObject(target) ? target : undefined;
+}
+
 export function collectSecretRefPaths(
   schema: Record<string, unknown> | null | undefined,
 ): Set<string> {

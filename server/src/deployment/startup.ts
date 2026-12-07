@@ -32,23 +32,41 @@ export async function assertDeploymentDatabaseBeforeMigrations(
   };
   await assertSameDeploymentDatabase(appUrl, migrationUrl);
   const app = await check(appUrl);
-  if (appUrl !== migrationUrl && app !== await check(migrationUrl)) {
+  if (appUrl !== migrationUrl && JSON.stringify(app) !== JSON.stringify(await check(migrationUrl))) {
     throw new DeploymentPolicyError("migrationNamespaceMismatch");
   }
+  if (!app.journalMatches) throw new DeploymentPolicyError("migrationJournalMismatch");
 }
 
 async function checkDeploymentNamespace(db: Db, instance: string, owner: string) {
-  // The migrator discovers journal tables through the catalogs (preferring
-  // drizzle, then public), even if the app role has no USAGE on that schema.
-  const [tables] = await db.execute<{ identity: string | null; ledger: string | null; namespace: string }>(sql`
-    select to_regclass('instance_settings')::oid::text as identity,
-           to_regclass('deployment_resources')::oid::text as ledger,
-           jsonb_build_array(current_schema(), current_schemas(false),
-             to_regclass('companies')::oid, to_regclass('__drizzle_migrations')::oid,
-             (select array_agg(c.oid order by c.oid)
-                from pg_class c
-               where c.relname = '__drizzle_migrations' and c.relkind = 'r')
-           )::text as namespace
+  // The migrator discovers journals database-wide, even when the app role
+  // cannot use the journal schema. Refuse layouts where discovery can select
+  // a table outside the deployment namespace.
+  const [tables] = await db.execute<{
+    identity: string | null; ledger: string | null; namespace: string; journalMatches: boolean;
+  }>(sql`
+    with deployment as (
+      select current_schema() as schema, to_regclass('instance_settings') as identity,
+             to_regclass('deployment_resources') as ledger, to_regclass('companies') as companies
+    ), journals as (
+      select c.oid, c.relowner, n.nspname as schema
+        from pg_class c join pg_namespace n on n.oid = c.relnamespace
+       where c.relname = '__drizzle_migrations' and c.relkind = 'r'
+    )
+    select identity::oid::text, ledger::oid::text,
+           jsonb_build_array(schema, current_schemas(false), companies::oid,
+             to_regclass('__drizzle_migrations')::oid, (select array_agg(oid order by oid) from journals)
+           )::text as namespace,
+           (select count(*) <= 1 and coalesce(bool_and(
+             coalesce((j.schema = d.schema or (j.schema = 'drizzle' and d.schema = 'public'))
+               and (d.companies is not null or d.identity is not null or d.ledger is not null)
+               and not exists (
+                 select 1 from pg_class c join pg_namespace n on n.oid = c.relnamespace
+                  where c.oid in (d.identity, d.ledger, d.companies)
+                    and (n.nspname <> d.schema or c.relowner <> j.relowner)
+               ), false)
+           ), true) from journals j) as "journalMatches"
+      from deployment d
   `);
   if (tables.identity !== null) {
     const [identity] = await db.select({ general: instanceSettings.general }).from(instanceSettings)
@@ -60,7 +78,7 @@ async function checkDeploymentNamespace(db: Db, instance: string, owner: string)
       .where(ne(deploymentResources.owner, owner)).limit(1);
     if (foreign) throw new DeploymentPolicyError("ownerMismatch");
   }
-  return JSON.stringify(tables);
+  return tables;
 }
 
 export async function reconcileDeploymentOnStartup(db: Db, config: Config, bundles: BundledPluginStartup) {

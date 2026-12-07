@@ -47,7 +47,7 @@
     plugins.autoInstall = ["sandbox-provider" "plugin-driver"];
     environments = [
       {name = "sbx"; provider = "sandbox-provider"; config = {region = "test";};}
-      {name = "plug"; driver = "plugin"; pluginKey = "p"; driverKey = "d"; driverConfig = {nested = [{region = "test";}];};}
+      {name = "plug"; driver = "plugin"; pluginKey = "p"; driverKey = "d"; driverConfig = {nested = [{region = "test";}];}; runnerLifecycleMode = "warm"; instanceDefault = true;}
     ];
   };
   settingDefaults = {"issues.displayMode" = "list with spaces";};
@@ -232,7 +232,8 @@
     {settings = {bind = "custom"; host = "2001:db8::1"; port = 3101;}; expected = "http://[2001:db8::1]:3101"; listener = "2001:db8::1";}
     {settings = {bind = "custom"; host = "  [2001:db8::1]  ";}; expected = "http://[2001:db8::1]:3100"; listener = "2001:db8::1";}
     {settings = {bind = "custom"; host = "  0.0.0.0  ";}; expected = "http://127.0.0.1:3100"; listener = "0.0.0.0";}
-    {settings = {bind = "custom"; host = "::";}; expected = "http://127.0.0.1:3100"; listener = "::";}
+    {settings = {bind = "custom"; host = "::";}; expected = "http://[::1]:3100"; listener = "::";}
+    {settings = {bind = "custom"; host = " [::] ";}; expected = "http://[::1]:3100"; listener = "::";}
     {settings = {bind = "lan"; host = "192.0.2.1";}; expected = "http://127.0.0.1:3100";}
     {settings = {bind = "custom"; host = "192.0.2.1"; localApiUrl = "http://localhost:3200/";}; expected = "http://localhost:3200/";}
   ];
@@ -310,23 +311,38 @@ assert lib.assertMsg (lib.all (config: rejectsManifest (pluginManifest config)) 
   {nested = [{login = {type = "secret_ref"; secretId = "00000000-0000-0000-0000-000000000001";};}];}
   {nested = [{login = "  gho_0123456789abcdef  ";}];}
   {nested = [{endpoint = "https://operator:fixture@example.test/";}];}
+  {nested = [{fixturePath = ./home-manager-wiring.nix;}];}
 ]) "A Paperclip Home Manager manifest serialized plugin credentials";
 assert lib.assertMsg (lib.all (plugins: rejectsManifest ((pluginManifest pluginConfig) // {inherit plugins;})) [
+  null
   [{config.accessToken = "not-for-store";}]
   {example = "not-a-plugin-object";}
+  {example = {pluginKey = "fixture.deployment-plugin"; apiKey = "not-for-store";};}
+  {example = {pluginKey = ./home-manager-wiring.nix;};}
 ]) "A Paperclip Home Manager manifest serialized malformed plugins";
 assert lib.assertMsg (lib.all rejectsManagedEnvironments [
-  [{name = "sbx"; config.apiKey = "not-for-store";}]
+  [{name = "sbx"; provider = "sandbox-provider"; config.apiKey = "not-for-store";}]
+  [{name = "sbx"; provider = "sandbox-provider"; config.authorization = "opaque-value";}]
+  [{name = "sbx"; provider = "sandbox-provider"; config.fixturePath = ./home-manager-wiring.nix;}]
+  [{name = "sbx"; provider = "sandbox-provider"; apiKey = "not-for-store";}]
+  [{name = "plug"; driver = "plugin"; pluginKey = "p"; driverKey = "d"; secret = "not-for-store";}]
+  [{name = "plug"; driver = "plugin"; pluginKey = "p"; driverKey = "d"; driverConfig.fixturePath = ./home-manager-wiring.nix;}]
+  [{name = "sbx"; provider = "sandbox-provider"; driverConfig.region = "test";}]
+  [{name = "plug"; driver = "plugin"; pluginKey = "p"; driverKey = "d"; config.region = "test";}]
+  [{name = "sbx"; provider = "sandbox-provider"; driver = null;}]
   [{name = "plug"; driver = "plugin"; pluginKey = "p"; driverKey = "d"; driverConfig.accessToken = "not-for-store";}]
+  [{name = "plug"; driver = "plugin"; pluginKey = "p"; driverKey = "d"; driverConfig.authorization = "opaque-value";}]
+  [{name = "plug"; driver = "plugin"; pluginKey = "p"; driverKey = "d"; driverConfig.cookie = "opaque-value";}]
   [{config.nested = [[{refreshTokenLimit = 5;}]];}]
   [{config.nested = [[ "  gho_0123456789abcdef  " ]];}]
-  [{driverConfig.login.type = "secret_ref";}]
+  [{driver = "plugin"; driverConfig.login.type = "secret_ref";}]
   [{config = [];}]
-  [{driverConfig = null;}]
+  [{driver = "plugin"; driverConfig = null;}]
   ["not-an-environment-object"]
   {example.config.apiKey = "not-for-store";}
   null
 ]) "Paperclip serialized malformed managed environments or credentials";
+assert lib.assertMsg (rejectsService {managedConfig = managedConfig // {catalogVersion = ./home-manager-wiring.nix;};}) "Paperclip serialized a path leaf in managedConfig";
 assert lib.assertMsg (lib.all (rejectsValue ["secrets" "provider"]) ["vault" "gcp_secret_manager"]) "Paperclip accepted an unsupported secret provider";
 assert lib.assertMsg (!(serviceOptions ? logging) && !(serviceOptions ? updates)) "Paperclip exposes inert logging or updates options";
 assert lib.assertMsg (!(backupOptions ? retentionDays)) "Paperclip exposes the legacy backup retentionDays option";

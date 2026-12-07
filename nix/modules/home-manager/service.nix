@@ -33,8 +33,10 @@
     else trimmedHost;
   defaultLocalApiUrl = let
     host =
-      if cfg.bind != "custom" || lib.elem listenHost ["0.0.0.0" "::"]
+      if cfg.bind != "custom" || listenHost == "0.0.0.0"
       then "127.0.0.1"
+      else if listenHost == "::"
+      then "[::1]"
       else if lib.hasInfix ":" listenHost
       then "[${listenHost}]"
       else listenHost;
