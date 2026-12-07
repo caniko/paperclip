@@ -39,7 +39,10 @@ const root = mkdtempSync(join(tmpdir(), "paperclip-deployment-entry-"));
 const descriptorFile = join(root, "deployment.json");
 const managedConfigFile = join(root, "managed.json");
 const workerConfigReceipt = join(root, "worker-config.json");
-const bundle = bundledImageFixture({}, {
+const bundle = bundledImageFixture({
+  capabilities: ["issues.read", "database.namespace.migrate", "database.namespace.read", "database.namespace.write"],
+  database: { migrationsDir: "migrations" },
+}, {
   workerPrelude: 'import { writeFileSync } from "node:fs";',
   onConfigChanged: `writeFileSync(${JSON.stringify(workerConfigReceipt)}, JSON.stringify(request.params));`,
 });

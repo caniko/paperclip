@@ -92,7 +92,7 @@ async function loadSkillMarkdown(fields: DeploymentManifest["skills"][string]["f
 
 export async function reconcileDeployment(db: Db, raw: unknown, options: {
   apply: boolean; descriptor: DeploymentDescriptor; config: Config; singleOwner: boolean;
-  provisionBundledPlugins?: (tx: Db) => Promise<void>;
+  provisionBundledPlugins?: () => Promise<void>;
 }) {
   let stage = "manifest";
   try {
@@ -134,6 +134,34 @@ export async function reconcileDeployment(db: Db, raw: unknown, options: {
    // Keep execution-service imports out of read-only commands, and outside the
    // transaction's advisory lock when apply does need them.
    const services = options.apply ? await import("./mutation-services.js") : undefined;
+   if (options.apply && options.provisionBundledPlugins) {
+     // Verify instance identity, single-owner ledger, and encryption key before
+     // provisioning bundled plugins, then release the transaction so plugin DDL
+     // migrations can run without starving a 1-connection pool or split migrationDb.
+     await db.transaction(async (transaction) => {
+       const tx = transaction as unknown as Db;
+       await tx.execute(sql`set transaction read only`);
+       await tx.execute(sql`select pg_advisory_xact_lock(1735289201)`);
+       const [identity] = await tx.select().from(instanceSettings).where(eq(instanceSettings.singletonKey, "deployment"));
+       assertDeploymentIdentity(identity?.general, options.descriptor.instance, options.singleOwner ? m.owner : undefined);
+       stage = "encryption-check";
+       const encrypted = await tx.select({ material: companySecretVersions.material }).from(companySecretVersions)
+         .innerJoin(companySecrets, eq(companySecretVersions.secretId, companySecrets.id))
+         .where(eq(companySecrets.provider, "local_encrypted"));
+       const keyFile = options.descriptor.serverCredentials.encryption ?? options.config.secretsMasterKeyFilePath;
+       if (encrypted.length || options.descriptor.serverCredentials.encryption || existsSync(keyFile)) {
+         verifyLocalEncryptedMaterials(readCredential(keyFile), encrypted.map((v) => v.material));
+       }
+       stage = "operator-preflight";
+       if (options.singleOwner) {
+         const ledger = await tx.select({ owner: deploymentResources.owner }).from(deploymentResources);
+         if (ledger.some((binding) => binding.owner !== m.owner)) {
+           throw new DeploymentPolicyError("ownerMismatch");
+         }
+       }
+     });
+     await options.provisionBundledPlugins();
+   }
    const result = await db.transaction(async (transaction) => {
     const tx = transaction as unknown as Db;
     if (!options.apply) await tx.execute(sql`set transaction read only`);
@@ -156,8 +184,6 @@ export async function reconcileDeployment(db: Db, raw: unknown, options: {
     if (options.singleOwner && ledger.some((binding) => binding.owner !== m.owner)) {
       throw new DeploymentPolicyError("ownerMismatch");
     }
-    // Provision only after identifying the database under the reconciliation lock.
-    await options.provisionBundledPlugins?.(tx);
     const owned = ledger.filter((b) => b.owner === m.owner);
     if (options.apply && (Object.keys(m.projectWorkspaces).length || owned.some((b) => b.kind === "workspace"))) {
       await tx.execute(sql`lock table project_workspaces in share row exclusive mode`);
