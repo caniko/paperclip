@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   ensureAgentJwtSecret,
   ensureToolActionSigningSecret,
+  invalidateLoadedPaperclipEnvFile,
   loadPaperclipEnvFile,
   mergePaperclipEnvEntries,
   readAgentJwtSecretFromEnv,
@@ -176,6 +177,19 @@ describe("agent jwt env helpers", () => {
     expect(regenerated.secret).not.toBe(populatedKey);
     expect(readAgentJwtSecretFromEnvFile(resolveAgentJwtEnvFile(populated))).toBe(regenerated.secret);
     expect(process.env.PAPERCLIP_AGENT_JWT_SECRET).toBe(regenerated.secret);
+
+    // If an operator overrides process.env from file-loaded A to B before
+    // invalidation/replacement, restoring A later in the same process must
+    // remain an explicit operator override and must not be discarded for B.
+    const overrideKey = "o".repeat(32);
+    const keyA = regenerated.secret;
+    process.env.PAPERCLIP_AGENT_JWT_SECRET = overrideKey;
+    invalidateLoadedPaperclipEnvFile(resolveAgentJwtEnvFile(populated));
+    fs.writeFileSync(resolveAgentJwtEnvFile(populated), `PAPERCLIP_AGENT_JWT_SECRET=${overrideKey}\n`, { mode: 0o600 });
+    expect(ensureAgentJwtSecret(populated)).toEqual({ secret: overrideKey, created: false });
+    process.env.PAPERCLIP_AGENT_JWT_SECRET = keyA;
+    expect(readAgentJwtSecretFromEnv(populated)).toBe(keyA);
+    expect(process.env.PAPERCLIP_AGENT_JWT_SECRET).toBe(keyA);
   });
 
   it("quotes hash-prefixed env values so dotenv round-trips them", () => {

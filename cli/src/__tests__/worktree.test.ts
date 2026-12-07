@@ -1549,6 +1549,25 @@ describe("worktree helpers", () => {
       const reinitEnv = fs.readFileSync(envPath, "utf8");
       expect(reinitEnv).toMatch(/PAPERCLIP_AGENT_JWT_SECRET=[0-9a-f]{64}/);
       expect(reinitEnv).not.toContain(priorTargetKey!);
+
+      // Overriding a file-loaded key A to B before --force must clear A's
+      // provenance so restoring A later in the same process stays an override.
+      const reinitKey = reinitEnv.match(/PAPERCLIP_AGENT_JWT_SECRET=([0-9a-f]{64})/)?.[1]!;
+      const overrideKey = "explicit-override-key-at-least-32-characters";
+      delete process.env.PAPERCLIP_AGENT_JWT_SECRET;
+      loadPaperclipEnvFile(path.join(repoRoot, ".paperclip", "config.json"));
+      expect(process.env.PAPERCLIP_AGENT_JWT_SECRET).toBe(reinitKey);
+      process.env.PAPERCLIP_AGENT_JWT_SECRET = overrideKey;
+      await worktreeInitCommand({
+        seed: false,
+        force: true,
+        fromConfig: path.join(sourceDir, "config.json"),
+        home: path.join(tempRoot, ".paperclip-worktrees-override"),
+      });
+      expect(fs.readFileSync(envPath, "utf8")).toContain(`PAPERCLIP_AGENT_JWT_SECRET=${overrideKey}`);
+      process.env.PAPERCLIP_AGENT_JWT_SECRET = reinitKey;
+      loadPaperclipEnvFile(path.join(repoRoot, ".paperclip", "config.json"));
+      expect(process.env.PAPERCLIP_AGENT_JWT_SECRET).toBe(reinitKey);
     } finally {
       process.chdir(originalCwd);
       if (originalJwtSecret === undefined) {

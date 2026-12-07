@@ -58,21 +58,20 @@ export function loadPaperclipEnvFile(configPath?: string): void {
 export function invalidateLoadedPaperclipEnvFile(filePath = resolveEnvFilePath()): void {
   const resolved = path.resolve(filePath);
   loadedEnvFiles.delete(resolved);
-  if (
-    fileLoadedJwt !== null
-    && fileLoadedJwt.filePath === resolved
-    && process.env[JWT_SECRET_ENV_KEY] === fileLoadedJwt.secret
-  ) {
-    delete process.env[JWT_SECRET_ENV_KEY];
+  if (fileLoadedJwt !== null && fileLoadedJwt.filePath === resolved) {
+    if (process.env[JWT_SECRET_ENV_KEY] === fileLoadedJwt.secret) {
+      delete process.env[JWT_SECRET_ENV_KEY];
+    }
     fileLoadedJwt = null;
   }
 }
 
 export function loadAgentJwtEnvFile(filePath = resolveEnvFilePath()): void {
   const resolvedFilePath = path.resolve(filePath);
-  const ownsProcessJwt =
-    fileLoadedJwt !== null
-    && process.env[JWT_SECRET_ENV_KEY] === fileLoadedJwt.secret;
+  if (fileLoadedJwt !== null && process.env[JWT_SECRET_ENV_KEY] !== fileLoadedJwt.secret) {
+    fileLoadedJwt = null;
+  }
+  const ownsProcessJwt = fileLoadedJwt !== null;
 
   if (ownsProcessJwt && fileLoadedJwt!.filePath !== resolvedFilePath) {
     delete process.env[JWT_SECRET_ENV_KEY];
@@ -119,7 +118,10 @@ export function loadAgentJwtEnvFile(filePath = resolveEnvFilePath()): void {
 
 export function readOperatorAgentJwtSecretFromEnv(): string | null {
   const current = process.env[JWT_SECRET_ENV_KEY];
-  if (fileLoadedJwt !== null && current === fileLoadedJwt.secret) return null;
+  if (fileLoadedJwt !== null) {
+    if (current === fileLoadedJwt.secret) return null;
+    fileLoadedJwt = null;
+  }
   return parseAgentJwtSigningSecret(current) ?? null;
 }
 

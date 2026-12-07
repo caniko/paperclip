@@ -320,5 +320,32 @@ describe("declarative plugin config references and dynamic properties", () => {
       unionDepSchema,
       { trigger: true, mode: "secret", value: secretId },
     )).toThrow("cannot replace a value containing a runtime secret binding");
+
+    // Stored secret_ref bindings are projected to secretId by the validator,
+    // so a discriminator matching secretId must keep the secret branch eligible.
+    const bindingDiscriminatorSchema = {
+      type: "object",
+      oneOf: [
+        {
+          properties: {
+            selector: { type: "string", format: "secret-ref", const: secretId },
+            value: reference,
+          },
+          required: ["selector", "value"],
+        },
+        {
+          properties: {
+            selector: { type: "string", const: "plain-selector" },
+            value: { type: "string" },
+          },
+          required: ["selector", "value"],
+        },
+      ],
+    };
+    expect(() => validateDeclaredPluginConfig(
+      { value: "literal-secret" },
+      bindingDiscriminatorSchema,
+      { selector: { type: "secret_ref", secretId }, value: "other-secret-id" },
+    )).toThrow("must not contain credentials");
   });
 });
