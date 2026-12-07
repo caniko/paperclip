@@ -68,7 +68,7 @@ import {
   prepareEmbeddedPostgresNativeRuntime,
 } from "@paperclipai/db";
 import type { Command } from "commander";
-import { ensureAgentJwtSecret, ensureToolActionSigningSecret, loadPaperclipEnvFile, mergePaperclipEnvEntries, readOperatorAgentJwtSecretFromEnv, readPaperclipEnvEntries, resolvePaperclipEnvFile } from "../config/env.js";
+import { ensureAgentJwtSecret, ensureToolActionSigningSecret, invalidateLoadedPaperclipEnvFile, loadPaperclipEnvFile, mergePaperclipEnvEntries, readOperatorAgentJwtSecretFromEnv, readPaperclipEnvEntries, resolvePaperclipEnvFile } from "../config/env.js";
 import { expandHomePrefix } from "../config/home.js";
 import type { PaperclipConfig } from "../config/schema.js";
 import { readConfig, resolveConfigPath, writeConfig } from "../config/store.js";
@@ -2443,6 +2443,7 @@ async function runWorktreeInit(opts: WorktreeInitOptions): Promise<void> {
     // checkout, and a recursive rmSync here would nuke them all.
     rmSync(paths.configPath, { force: true });
     rmSync(paths.envPath, { force: true });
+    invalidateLoadedPaperclipEnvFile(paths.envPath);
     const seedMarkers = resolveWorktreeSeedMarkerPaths(paths.configPath);
     rmSync(seedMarkers.manifest, { force: true });
     rmSync(seedMarkers.pending, { force: true });

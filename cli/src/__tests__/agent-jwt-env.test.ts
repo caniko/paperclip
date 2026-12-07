@@ -165,6 +165,17 @@ describe("agent jwt env helpers", () => {
     expect(process.env.PAPERCLIP_AGENT_JWT_SECRET).toBe(populatedKey);
     expect(readAgentJwtSecretFromEnv(missing)).toBeNull();
     expect(process.env.PAPERCLIP_AGENT_JWT_SECRET).toBeUndefined();
+
+    // Replacing or deleting the same-path .env invalidates the file-owned
+    // process key so ensureAgentJwtSecret generates and persists a new key.
+    loadPaperclipEnvFile(populated);
+    expect(process.env.PAPERCLIP_AGENT_JWT_SECRET).toBe(populatedKey);
+    fs.writeFileSync(resolveAgentJwtEnvFile(populated), "PAPERCLIP_HOST=127.0.0.1\n", { mode: 0o600 });
+    const regenerated = ensureAgentJwtSecret(populated);
+    expect(regenerated.created).toBe(true);
+    expect(regenerated.secret).not.toBe(populatedKey);
+    expect(readAgentJwtSecretFromEnvFile(resolveAgentJwtEnvFile(populated))).toBe(regenerated.secret);
+    expect(process.env.PAPERCLIP_AGENT_JWT_SECRET).toBe(regenerated.secret);
   });
 
   it("quotes hash-prefixed env values so dotenv round-trips them", () => {

@@ -55,36 +55,64 @@ export function loadPaperclipEnvFile(configPath?: string): void {
   loadAgentJwtEnvFile(resolveEnvFilePath(configPath));
 }
 
-export function loadAgentJwtEnvFile(filePath = resolveEnvFilePath()): void {
-  const switchingTrackedFile =
+export function invalidateLoadedPaperclipEnvFile(filePath = resolveEnvFilePath()): void {
+  const resolved = path.resolve(filePath);
+  loadedEnvFiles.delete(resolved);
+  if (
     fileLoadedJwt !== null
+    && fileLoadedJwt.filePath === resolved
     && process.env[JWT_SECRET_ENV_KEY] === fileLoadedJwt.secret
-    && fileLoadedJwt.filePath !== filePath;
+  ) {
+    delete process.env[JWT_SECRET_ENV_KEY];
+    fileLoadedJwt = null;
+  }
+}
 
-  if (switchingTrackedFile) {
+export function loadAgentJwtEnvFile(filePath = resolveEnvFilePath()): void {
+  const resolvedFilePath = path.resolve(filePath);
+  const ownsProcessJwt =
+    fileLoadedJwt !== null
+    && process.env[JWT_SECRET_ENV_KEY] === fileLoadedJwt.secret;
+
+  if (ownsProcessJwt && fileLoadedJwt!.filePath !== resolvedFilePath) {
     delete process.env[JWT_SECRET_ENV_KEY];
     fileLoadedJwt = null;
   }
 
-  if (!fs.existsSync(filePath)) return;
+  if (!fs.existsSync(resolvedFilePath)) {
+    loadedEnvFiles.delete(resolvedFilePath);
+    if (ownsProcessJwt && fileLoadedJwt?.filePath === resolvedFilePath) {
+      delete process.env[JWT_SECRET_ENV_KEY];
+      fileLoadedJwt = null;
+    }
+    return;
+  }
 
-  if (!loadedEnvFiles.has(filePath)) {
-    loadedEnvFiles.add(filePath);
+  if (ownsProcessJwt && fileLoadedJwt?.filePath === resolvedFilePath) {
+    const diskValue = parseEnvFile(fs.readFileSync(resolvedFilePath, "utf-8"))[JWT_SECRET_ENV_KEY];
+    if (diskValue !== fileLoadedJwt.secret) {
+      delete process.env[JWT_SECRET_ENV_KEY];
+      fileLoadedJwt = null;
+    }
+  }
+
+  if (!loadedEnvFiles.has(resolvedFilePath)) {
+    loadedEnvFiles.add(resolvedFilePath);
     const hadJwtBeforeLoad = process.env[JWT_SECRET_ENV_KEY] !== undefined;
-    loadDotenv({ path: filePath, override: false, quiet: true });
+    loadDotenv({ path: resolvedFilePath, override: false, quiet: true });
     if (!hadJwtBeforeLoad && process.env[JWT_SECRET_ENV_KEY] !== undefined) {
-      fileLoadedJwt = { filePath, secret: process.env[JWT_SECRET_ENV_KEY]! };
+      fileLoadedJwt = { filePath: resolvedFilePath, secret: process.env[JWT_SECRET_ENV_KEY]! };
     }
     return;
   }
 
   if (process.env[JWT_SECRET_ENV_KEY] === undefined) {
-    const raw = fs.readFileSync(filePath, "utf-8");
+    const raw = fs.readFileSync(resolvedFilePath, "utf-8");
     const values = parseEnvFile(raw);
     const fileValue = values[JWT_SECRET_ENV_KEY];
     if (fileValue !== undefined) {
       process.env[JWT_SECRET_ENV_KEY] = fileValue;
-      fileLoadedJwt = { filePath, secret: fileValue };
+      fileLoadedJwt = { filePath: resolvedFilePath, secret: fileValue };
     }
   }
 }

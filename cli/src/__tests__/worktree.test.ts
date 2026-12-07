@@ -1532,6 +1532,23 @@ describe("worktree helpers", () => {
       const isolatedEnv = fs.readFileSync(envPath, "utf8");
       expect(isolatedEnv).not.toContain(otherKey);
       expect(isolatedEnv).toMatch(/PAPERCLIP_AGENT_JWT_SECRET=[0-9a-f]{64}/);
+
+      // A key preloaded from the target worktree's own .env must be invalidated
+      // when --force replaces that .env, generating and persisting a fresh key.
+      const priorTargetKey = isolatedEnv.match(/PAPERCLIP_AGENT_JWT_SECRET=([0-9a-f]{64})/)?.[1];
+      expect(priorTargetKey).toBeTruthy();
+      delete process.env.PAPERCLIP_AGENT_JWT_SECRET;
+      loadPaperclipEnvFile(path.join(repoRoot, ".paperclip", "config.json"));
+      expect(process.env.PAPERCLIP_AGENT_JWT_SECRET).toBe(priorTargetKey);
+      await worktreeInitCommand({
+        seed: false,
+        force: true,
+        fromConfig: path.join(sourceDir, "config.json"),
+        home: path.join(tempRoot, ".paperclip-worktrees-reinit"),
+      });
+      const reinitEnv = fs.readFileSync(envPath, "utf8");
+      expect(reinitEnv).toMatch(/PAPERCLIP_AGENT_JWT_SECRET=[0-9a-f]{64}/);
+      expect(reinitEnv).not.toContain(priorTargetKey!);
     } finally {
       process.chdir(originalCwd);
       if (originalJwtSecret === undefined) {

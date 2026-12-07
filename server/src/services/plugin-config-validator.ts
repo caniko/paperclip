@@ -98,7 +98,7 @@ function rewriteSecretRefSchema(
   const hasId = isSchemaResourceId(node.$id);
   const activeRoot = hasId ? node : resourceRoot;
   const activeUri = hasId
-    ? resolveUri(resourceUri, (node.$id as string).trim()).split("#")[0]!
+    ? (resolveUri(resourceUri, (node.$id as string).trim()).split("#")[0]! || resourceUri)
     : resourceUri;
   const activePointer = hasId ? "#" : pointer;
   const childPointer = (segment: string) =>
@@ -182,10 +182,10 @@ export function validateInstanceConfig(
 ): ConfigValidationResult {
   const originalAjv = createConfiguredAjv();
   const resolveUri = (base: string, relative: string): string => originalAjv.opts.uriResolver.resolve(base, relative);
-  const rootId = isSchemaResourceId(schema.$id) ? schema.$id.trim().split("#")[0]! : null;
-  const rootUri = rootId ?? "https://paperclip.invalid/instance-config-root.json";
-  if (rootId !== null) originalAjv.addSchema(schema);
-  else originalAjv.addSchema(schema, rootUri);
+  const rawRootId = isSchemaResourceId(schema.$id) ? schema.$id.trim() : null;
+  const canonicalRootId = rawRootId !== null ? resolveUri("", rawRootId).split("#")[0]! : null;
+  const rootUri = canonicalRootId || "https://paperclip.invalid/instance-config-root.json";
+  originalAjv.addSchema(schema, rootUri);
 
   const ajv = createConfiguredAjv();
   ajv.addKeyword({
@@ -218,7 +218,7 @@ export function validateInstanceConfig(
     },
   });
   const validate = ajv.compile(
-    rewriteSecretRefSchema(schema, schema, rootId !== null ? "" : rootUri, "#", resolveUri) as JsonSchema,
+    rewriteSecretRefSchema(schema, schema, canonicalRootId ? "" : rootUri, "#", resolveUri) as JsonSchema,
   );
   const valid = validate(configJson);
 

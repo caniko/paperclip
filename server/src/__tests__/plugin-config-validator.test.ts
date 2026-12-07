@@ -258,6 +258,24 @@ describe("validateInstanceConfig secret-ref array items", () => {
     } as unknown as JsonSchema;
     expect(validateInstanceConfig({ child: { signing: binding } }, relativeRoot)).toEqual({ valid: true });
     expect(validateInstanceConfig({ child: { signing: { type: "secret_ref", secretId: "bad" } } }, relativeRoot).valid).toBe(false);
+
+    // Non-canonical relative root $id ("./dir/root.json") must resolve both
+    // root-level and nested secret fields without MissingRefError.
+    const dotRelativeRoot = {
+      $id: "./dir/root.json",
+      definitions: { rootSecret: { type: "string", format: "secret-ref" } },
+      type: "object",
+      properties: {
+        token: { $ref: "#/definitions/rootSecret" },
+        child: {
+          $id: "sub.json",
+          type: "object",
+          properties: { signing: { $ref: "root.json#/definitions/rootSecret" } },
+        },
+      },
+    } as unknown as JsonSchema;
+    expect(validateInstanceConfig({ token: binding, child: { signing: binding } }, dotRelativeRoot)).toEqual({ valid: true });
+    expect(validateInstanceConfig({ token: { type: "secret_ref", secretId: "bad" } }, dotRelativeRoot).valid).toBe(false);
   });
 });
 

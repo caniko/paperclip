@@ -29,12 +29,28 @@ lib: let
     else if builtins.isAttrs value
     then lib.all hasNoPathValues (builtins.attrValues value)
     else true;
+  # Match ECMAScript String.prototype.trim() boundary characters (ASCII whitespace + Unicode White_Space/LineTerminator/BOM).
+  ecmascriptWhitespace = builtins.fromJSON ''[
+    " ", "\t", "\n", "\r", "\u000b", "\u000c", "\u00a0", "\ufeff",
+    "\u1680", "\u2000", "\u2001", "\u2002", "\u2003", "\u2004", "\u2005",
+    "\u2006", "\u2007", "\u2008", "\u2009", "\u200a", "\u2028", "\u2029",
+    "\u202f", "\u205f", "\u3000"
+  ]'';
+  trimStart = value: let
+    ws = lib.findFirst (c: lib.hasPrefix c value) null ecmascriptWhitespace;
+  in
+    if ws == null then value else trimStart (lib.removePrefix ws value);
+  trimEnd = value: let
+    ws = lib.findFirst (c: lib.hasSuffix c value) null ecmascriptWhitespace;
+  in
+    if ws == null then value else trimEnd (lib.removeSuffix ws value);
+  trimEcmascript = value: trimEnd (trimStart value);
   isNonSecret = isSecretKey: value:
     if builtins.isPath value
     then false
     else if builtins.isString value
     then let
-      trimmed = lib.trim value;
+      trimmed = trimEcmascript value;
     in
       builtins.match tokenPattern trimmed == null
       && builtins.match "[A-Za-z][A-Za-z0-9+.-]*://[^/[:space:]]*@.*" trimmed == null
@@ -50,20 +66,11 @@ lib: let
     || builtins.match ".*(api[-_]?key|token|secret|password|credential).*" (lib.toLower key) != null;
   hasOnlyKeys = allowed: value:
     lib.all (key: builtins.elem key allowed) (builtins.attrNames value);
-  # Match ECMAScript String.prototype.trim() boundary characters (ASCII whitespace + Unicode White_Space/LineTerminator/BOM).
-  ecmascriptWhitespace = builtins.fromJSON ''[
-    " ", "\t", "\n", "\r", "\u000b", "\u000c", "\u00a0", "\ufeff",
-    "\u1680", "\u2000", "\u2001", "\u2002", "\u2003", "\u2004", "\u2005",
-    "\u2006", "\u2007", "\u2008", "\u2009", "\u200a", "\u2028", "\u2029",
-    "\u202f", "\u205f", "\u3000"
-  ]'';
-  hasBoundaryWhitespace = value:
-    lib.any (ws: lib.hasPrefix ws value || lib.hasSuffix ws value) ecmascriptWhitespace;
   isRequiredTrimmedSafeString = isSecretKey: attrs: field:
     builtins.hasAttr field attrs
     && builtins.isString attrs.${field}
     && attrs.${field} != ""
-    && !hasBoundaryWhitespace attrs.${field}
+    && trimEcmascript attrs.${field} == attrs.${field}
     && isNonSecret isSecretKey attrs.${field};
   isOptionalSafeString = isSecretKey: attrs: field:
     !(builtins.hasAttr field attrs)
@@ -104,7 +111,7 @@ in {
       && lib.all (plugin:
         builtins.isAttrs plugin
         && hasOnlyKeys ["pluginKey" "enabled" "config"] plugin
-        && (plugin ? pluginKey && builtins.isString plugin.pluginKey && isNonSecret isCredentialKey plugin.pluginKey)
+        && (plugin ? pluginKey && builtins.isString plugin.pluginKey && trimEcmascript plugin.pluginKey != "" && isNonSecret isCredentialKey plugin.pluginKey)
         && isOptionalBool plugin "enabled"
         && (!(plugin ? config) || (builtins.isAttrs plugin.config && isNonSecret isCredentialKey plugin.config)))
       (builtins.attrValues manifest.plugins)

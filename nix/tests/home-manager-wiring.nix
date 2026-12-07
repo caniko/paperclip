@@ -320,12 +320,18 @@ assert lib.assertMsg (lib.all (plugins: rejectsManifest ((pluginManifest pluginC
   {example = {pluginKey = "fixture.deployment-plugin"; apiKey = "not-for-store";};}
   {example = {pluginKey = ./home-manager-wiring.nix;};}
   {example = {pluginKey = "fixture.deployment-plugin"; enabled = {token = "not-for-store";};};}
+  {example = {pluginKey = "";};}
+  {example = {pluginKey = "   ";};}
+  {example = {pluginKey = builtins.fromJSON ''"\ufeff\u00a0"'';};}
+  {example = {pluginKey = builtins.fromJSON ''"\ufeffgho_0123456789abcdef"'';};}
+  {example = {pluginKey = builtins.fromJSON ''"\ufeffhttps://operator:fixture@example.test/"'';};}
   {example = {pluginKey = "gho_0123456789abcdef";};}
   {"gho_0123456789abcdef" = {pluginKey = "fixture.deployment-plugin";};}
   {apiKey = {pluginKey = "fixture.deployment-plugin";};}
   {example = {pluginKey = "fixture.deployment-plugin"; config = "not-an-attrset";};}
 ]) "A Paperclip Home Manager manifest serialized malformed plugins";
 assert lib.assertMsg (!(rejectsManifest ((pluginManifest pluginConfig) // {plugins.example.pluginKey = " fixture.deployment-plugin ";}))) "Paperclip rejected surrounding whitespace on manifest pluginKey";
+assert lib.assertMsg (!(rejectsManifest ((pluginManifest pluginConfig) // {plugins.example.pluginKey = builtins.fromJSON ''"\ufefffixture.deployment-plugin"'';}))) "Paperclip rejected BOM-padded ordinary manifest pluginKey";
 assert lib.assertMsg (lib.all rejectsManagedEnvironments [
   [{name = "sbx"; provider = "sandbox-provider"; config.apiKey = "not-for-store";}]
   [{name = "sbx"; provider = "sandbox-provider"; config.authorization = "opaque-value";}]

@@ -103,7 +103,7 @@ function containsSchemaSecretField(
   for (const keyword of ["allOf", "anyOf", "oneOf"] as const) {
     const branches = schema[keyword];
     if (Array.isArray(branches) && branches.some(branch => {
-      if (keyword !== "allOf" && branchExcludedByDiscriminant(resourceRoot, branch, value)) return false;
+      if (keyword !== "allOf" && branchExcludedByDiscriminant(resourceRoot, branch, triggerContext ?? value)) return false;
       return containsSchemaSecretField(resourceRoot, branch, value, existing, replaced, refs, triggerContext);
     })) return true;
   }

@@ -289,5 +289,36 @@ describe("declarative plugin config references and dynamic properties", () => {
       .toThrow("cannot replace a value containing a runtime secret binding");
     expect(() => validateDeclaredPluginConfig({ label: "updated" }, schema, { useAuth: true, depSecret: { type: "secret_ref", secretId } }))
       .not.toThrow();
+
+    // When a stored object supplies both the trigger and a non-secret union
+    // discriminant, a value-only patch must exclude the secret branch using
+    // the merged context while still scanning only the patched keys.
+    const unionDepSchema = {
+      type: "object",
+      properties: { trigger: { type: "boolean" }, mode: { type: "string" }, value: { type: "string" } },
+      dependencies: {
+        trigger: {
+          oneOf: [
+            { properties: { mode: { const: "plain" }, value: { type: "string" } }, required: ["mode", "value"] },
+            { properties: { mode: { const: "secret" }, value: reference }, required: ["mode", "value"] },
+          ],
+        },
+      },
+    };
+    expect(() => validateDeclaredPluginConfig(
+      { value: "ordinary-text" },
+      unionDepSchema,
+      { trigger: true, mode: "plain", value: "previous" },
+    )).not.toThrow();
+    expect(() => validateDeclaredPluginConfig(
+      { value: "literal-secret" },
+      unionDepSchema,
+      { trigger: true, mode: "secret", value: secretId },
+    )).toThrow("must not contain credentials");
+    expect(() => validateDeclaredPluginConfig(
+      { mode: "plain", value: "ordinary-text" },
+      unionDepSchema,
+      { trigger: true, mode: "secret", value: secretId },
+    )).toThrow("cannot replace a value containing a runtime secret binding");
   });
 });
