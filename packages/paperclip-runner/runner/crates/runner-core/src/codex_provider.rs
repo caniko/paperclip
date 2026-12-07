@@ -5329,6 +5329,8 @@ done
             externally_sandboxed: false,
             read_only: false,
             include_skill_instructions: None,
+            command_environment: None,
+            instruction_working_copy_root: None,
             conversation_mode: None,
         };
         let mut started = CodexProvider::start(&config, None).unwrap();
