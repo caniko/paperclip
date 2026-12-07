@@ -173,4 +173,54 @@ describe("declarative plugin config references and dynamic properties", () => {
     expect(() => validateDeclaredPluginConfig({ alias: { signing: "opaque" } }, schema, undefined))
       .toThrow("must not contain credentials");
   });
+
+  it("preserves the enclosing resource root across Draft-07 fragment-only $id anchors", () => {
+    const schema = {
+      type: "object",
+      definitions: { field: reference },
+      properties: {
+        label,
+        section: {
+          $id: "#section",
+          type: "object",
+          properties: { signing: { $ref: "#/definitions/field" }, note: label },
+        },
+        alias: { $ref: "#/properties/section" },
+      },
+    };
+    const existing = { section: { signing: { type: "secret_ref", secretId }, note: "keep" } };
+    expect(() => validateDeclaredPluginConfig({ label: "updated" }, schema, existing)).not.toThrow();
+    expect(() => validateDeclaredPluginConfig({ alias: { note: "override" } }, schema, { alias: { signing: secretId } }))
+      .toThrow("cannot replace a value containing a runtime secret binding");
+    expect(() => validateDeclaredPluginConfig({ section: { signing: "opaque" } }, schema, undefined))
+      .toThrow("must not contain credentials");
+  });
+
+  it.each(["oneOf", "anyOf"] as const)("applies branch-local discriminant exclusion for %s while staying conservative on ambiguous or existing secret branches", (keyword) => {
+    const schema = {
+      type: "object",
+      definitions: {
+        plainVariant: {
+          type: "object",
+          properties: { mode: { const: "plain" }, value: { type: "string" } },
+          required: ["mode", "value"],
+          additionalProperties: false,
+        },
+        secretVariant: {
+          type: "object",
+          properties: { mode: { const: "secret" }, value: reference },
+          required: ["mode", "value"],
+          additionalProperties: false,
+        },
+      },
+      [keyword]: [{ $ref: "#/definitions/plainVariant" }, { $ref: "#/definitions/secretVariant" }],
+    };
+    expect(() => validateDeclaredPluginConfig({ mode: "plain", value: "ordinary-text" }, schema, undefined)).not.toThrow();
+    expect(() => validateDeclaredPluginConfig({ mode: "secret", value: "literal-secret" }, schema, undefined))
+      .toThrow("must not contain credentials");
+    expect(() => validateDeclaredPluginConfig({ value: "ambiguous-literal" }, schema, undefined))
+      .toThrow("must not contain credentials");
+    expect(() => validateDeclaredPluginConfig({ mode: "plain", value: "ordinary-text" }, schema, { mode: "secret", value: secretId }))
+      .toThrow("cannot replace a value containing a runtime secret binding");
+  });
 });

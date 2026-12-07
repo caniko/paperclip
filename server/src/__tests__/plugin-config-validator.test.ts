@@ -118,7 +118,7 @@ describe("validateInstanceConfig secret-ref array items", () => {
     });
   });
 
-  it("keeps secret_ref binding acceptance branch-local across mode-discriminated oneOf/anyOf refs", () => {
+  it.each(["oneOf", "anyOf"] as const)("keeps secret_ref binding acceptance branch-local across mode-discriminated %s refs", (keyword) => {
     const discriminated = {
       type: "object",
       definitions: {
@@ -135,11 +135,27 @@ describe("validateInstanceConfig secret-ref array items", () => {
           additionalProperties: false,
         },
       },
-      oneOf: [{ $ref: "#/definitions/plainVariant" }, { $ref: "#/definitions/secretVariant" }],
+      [keyword]: [{ $ref: "#/definitions/plainVariant" }, { $ref: "#/definitions/secretVariant" }],
     } as unknown as JsonSchema;
     expect(validateInstanceConfig({ mode: "secret", value: binding }, discriminated)).toEqual({ valid: true });
     expect(validateInstanceConfig({ mode: "plain", value: "ordinary-text" }, discriminated)).toEqual({ valid: true });
     expect(validateInstanceConfig({ mode: "plain", value: binding }, discriminated).valid).toBe(false);
+  });
+
+  it("preserves the enclosing resource root for Draft-07 fragment-only $id anchors", () => {
+    const anchored = {
+      type: "object",
+      definitions: { field: { type: "string", format: "secret-ref" } },
+      properties: {
+        section: {
+          $id: "#section",
+          type: "object",
+          properties: { signing: { $ref: "#/definitions/field" }, note: { type: "string" } },
+        },
+      },
+    } as unknown as JsonSchema;
+    expect(validateInstanceConfig({ section: { signing: binding, note: "ok" } }, anchored)).toEqual({ valid: true });
+    expect(validateInstanceConfig({ section: { signing: { type: "secret_ref", secretId: "bad" }, note: "ok" } }, anchored).valid).toBe(false);
   });
 
   it("normalizes bindings when a pointer crosses an intermediate $id schema resource", () => {
@@ -159,6 +175,34 @@ describe("validateInstanceConfig secret-ref array items", () => {
       },
     } as unknown as JsonSchema;
     expect(validateInstanceConfig({ alias: { signing: binding, note: "ok" } }, crossing)).toEqual({ valid: true });
+  });
+
+  it("supports secret fields named default, local refs inside secret fields, and parent type + allOf conjunctions", () => {
+    const complex = {
+      $id: "https://example.test/complex-secret.json",
+      type: "object",
+      definitions: {
+        nonEmptyString: { type: "string", minLength: 1 },
+        secretMarker: { format: "secret-ref" },
+      },
+      properties: {
+        default: { type: "string", format: "secret-ref" },
+        refInsideSecret: { format: "secret-ref", allOf: [{ $ref: "#/definitions/nonEmptyString" }] },
+        parentTypeWithAllOf: { type: "string", allOf: [{ $ref: "#/definitions/secretMarker" }] },
+      },
+      additionalProperties: false,
+    } as unknown as JsonSchema;
+    expect(validateInstanceConfig({
+      default: binding,
+      refInsideSecret: binding,
+      parentTypeWithAllOf: binding,
+    }, complex)).toEqual({ valid: true });
+    expect(validateInstanceConfig({
+      default: { type: "secret_ref", secretId: "bad" },
+    }, complex).valid).toBe(false);
+    expect(validateInstanceConfig({
+      parentTypeWithAllOf: { type: "secret_ref", secretId: "bad" },
+    }, complex).valid).toBe(false);
   });
 });
 

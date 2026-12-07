@@ -1,6 +1,6 @@
 import { looksLikeCredentialToken, type JsonSchema } from "@paperclipai/shared";
 import { SECRET_PAYLOAD_KEY_RE } from "../redaction.js";
-import { isSchemaObject, parseSecretRefBindingObject, resolveLocalSchemaRef } from "../services/json-schema-secret-refs.js";
+import { isSchemaObject, isSchemaResourceId, parseSecretRefBindingObject, resolveLocalSchemaRef } from "../services/json-schema-secret-refs.js";
 import { validateInstanceConfig } from "../services/plugin-config-validator.js";
 
 export class MissingDeploymentPluginError extends Error {
@@ -33,12 +33,41 @@ function containsRuntimeSecretBinding(value: unknown): boolean {
   return Object.values(value).some(containsRuntimeSecretBinding);
 }
 
+function branchExcludedByDiscriminant(
+  root: JsonSchema, schema: unknown, value: unknown, seen = new Set<JsonSchema>(),
+): boolean {
+  if (!isSchemaObject(schema) || !isSchemaObject(value) || seen.has(schema)) return false;
+  seen.add(schema);
+  try {
+    const resourceRoot = isSchemaResourceId(schema.$id) ? schema : root;
+    if (Object.hasOwn(schema, "$ref")) {
+      const resolved = resolveLocalSchemaRef(resourceRoot, schema.$ref);
+      if (resolved && isSchemaObject(resolved.target) && branchExcludedByDiscriminant(resolved.resourceRoot, resolved.target, value, seen)) {
+        return true;
+      }
+    }
+    if (Array.isArray(schema.allOf) && schema.allOf.some((branch) => branchExcludedByDiscriminant(resourceRoot, branch, value, seen))) {
+      return true;
+    }
+    if (isSchemaObject(schema.properties)) {
+      for (const [key, propSchema] of Object.entries(schema.properties)) {
+        if (!Object.hasOwn(value, key) || !isSchemaObject(propSchema)) continue;
+        if (Object.hasOwn(propSchema, "const") && propSchema.const !== value[key]) return true;
+        if (Array.isArray(propSchema.enum) && !propSchema.enum.includes(value[key])) return true;
+      }
+    }
+    return false;
+  } finally {
+    seen.delete(schema);
+  }
+}
+
 function containsSchemaSecretField(
   root: JsonSchema, schema: unknown, value: unknown, existing = false,
   replaced?: Record<string, unknown>, refs?: Set<JsonSchema>,
 ): boolean {
   if (value === undefined || (existing && value === null) || !isSchemaObject(schema)) return false;
-  const resourceRoot = typeof schema.$id === "string" && schema.$id.trim().length > 0 ? schema : root;
+  const resourceRoot = isSchemaResourceId(schema.$id) ? schema : root;
   if (schema.format === "secret-ref") return true;
   if (Object.hasOwn(schema, "$ref")) {
     const resolved = resolveLocalSchemaRef(resourceRoot, schema.$ref);
@@ -58,8 +87,10 @@ function containsSchemaSecretField(
   }
   for (const keyword of ["allOf", "anyOf", "oneOf"] as const) {
     const branches = schema[keyword];
-    if (Array.isArray(branches) && branches.some(branch =>
-      containsSchemaSecretField(resourceRoot, branch, value, existing, replaced, refs))) return true;
+    if (Array.isArray(branches) && branches.some(branch => {
+      if (keyword !== "allOf" && branchExcludedByDiscriminant(resourceRoot, branch, value)) return false;
+      return containsSchemaSecretField(resourceRoot, branch, value, existing, replaced, refs);
+    })) return true;
   }
   if (Array.isArray(value)) {
     const tuple = Array.isArray(schema.prefixItems) ? schema.prefixItems : Array.isArray(schema.items) ? schema.items : undefined;

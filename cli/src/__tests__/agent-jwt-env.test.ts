@@ -107,6 +107,26 @@ describe("agent jwt env helpers", () => {
     expect(agentJwtSecretCheck(configPath).status).toBe("pass");
   });
 
+  it("does not reuse a process-local repair from one config when ensuring another config, while keeping operator overrides", () => {
+    const configA = tempConfigPath();
+    const configB = tempConfigPath();
+    const configC = tempConfigPath();
+    const first = ensureAgentJwtSecret(configA);
+    expect(first.created).toBe(true);
+    expect(readAgentJwtSecretFromEnv(configA)).toBe(first.secret);
+    expect(readAgentJwtSecretFromEnv(configB)).toBeNull();
+
+    const second = ensureAgentJwtSecret(configB);
+    expect(second.created).toBe(true);
+    expect(second.secret).not.toBe(first.secret);
+    expect(readAgentJwtSecretFromEnvFile(resolveAgentJwtEnvFile(configB))).toBe(second.secret);
+    expect(agentJwtSecretCheck(configB).status).toBe("pass");
+
+    const operatorOverride = "o".repeat(32);
+    process.env.PAPERCLIP_AGENT_JWT_SECRET = operatorOverride;
+    expect(ensureAgentJwtSecret(configC)).toEqual({ secret: operatorOverride, created: false });
+  });
+
   it("quotes hash-prefixed env values so dotenv round-trips them", () => {
     const configPath = tempConfigPath();
     const envPath = resolveAgentJwtEnvFile(configPath);

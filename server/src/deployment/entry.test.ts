@@ -340,11 +340,13 @@ it("refuses a non-public deployment namespace and a partitioned migration journa
   try {
     await db.execute(sql`create table isolated_ns.companies (id uuid primary key)`);
     await db.execute(sql`alter table drizzle.__drizzle_migrations set schema isolated_ns`);
+    const isolatedBefore = [...await db.execute(sql`select * from isolated_ns.__drizzle_migrations order by id`)];
     writeFileSync(appFile, nonPublic.toString());
     writeFileSync(migrationFile, nonPublic.toString());
     const failed = await command("apply");
     expect(failed.code).toBe(1);
     expect(failed.stderr).toContain("at most one migration journal, belonging to the deployment schema");
+    expect([...await db.execute(sql`select * from isolated_ns.__drizzle_migrations order by id`)]).toEqual(isolatedBefore);
   } finally {
     writeFileSync(appFile, database.connectionString);
     writeFileSync(migrationFile, database.connectionString);
@@ -361,12 +363,39 @@ it("refuses a non-public deployment namespace and a partitioned migration journa
     const partitioned = await command("apply");
     expect(partitioned.code).toBe(1);
     expect(partitioned.stderr).toContain("at most one migration journal, belonging to the deployment schema");
+    expect((await db.execute(sql`
+      select relkind from pg_class c join pg_namespace n on n.oid = c.relnamespace
+       where n.nspname = 'drizzle' and c.relname = '__drizzle_migrations'
+    `))[0]?.relkind).toBe("p");
   } finally {
     await db.execute(sql`drop table if exists drizzle.__drizzle_migrations`);
     await db.execute(sql`create table drizzle.__drizzle_migrations (id serial primary key, hash text not null, created_at bigint)`);
     for (const row of savedRows) {
       await db.execute(sql`insert into drizzle.__drizzle_migrations (hash, created_at) values (${row.hash}, ${row.created_at})`);
     }
+  }
+
+  await ensurePostgresDatabase(database.connectionString, "no_journal_off_schema");
+  const offSchemaUrl = new URL(database.connectionString);
+  offSchemaUrl.pathname = "/no_journal_off_schema";
+  offSchemaUrl.searchParams.set("search_path", "public, fallback_ns");
+  const offDb = createDb(offSchemaUrl.toString());
+  try {
+    await offDb.execute(sql`create schema fallback_ns`);
+    await offDb.execute(sql`create table fallback_ns.companies (id uuid primary key)`);
+    writeFileSync(appFile, offSchemaUrl.toString());
+    writeFileSync(migrationFile, offSchemaUrl.toString());
+    const rejected = await command("apply");
+    expect(rejected.code).toBe(1);
+    expect(rejected.stderr).toContain("at most one migration journal, belonging to the deployment schema");
+    expect((await offDb.execute(sql`
+      select count(*)::int as count from pg_class where relname = '__drizzle_migrations'
+    `))[0]?.count).toBe(0);
+  } finally {
+    writeFileSync(appFile, database.connectionString);
+    writeFileSync(migrationFile, database.connectionString);
+    await offDb.$client.end({ timeout: 5 });
+    await db.execute(sql`drop database if exists no_journal_off_schema`);
   }
 }, 60_000);
 

@@ -57,13 +57,19 @@ async function checkDeploymentNamespace(db: Db, instance: string, owner: string)
            jsonb_build_array(schema, current_schemas(false), companies::oid,
              to_regclass('__drizzle_migrations')::oid, (select array_agg(oid order by oid) from journals)
            )::text as namespace,
-           coalesce(d.schema = 'public', false) and (select count(*) <= 1 and coalesce(bool_and(
+           coalesce(d.schema = 'public', false)
+           and not exists (
+             select 1 from pg_class c join pg_namespace n on n.oid = c.relnamespace
+              where c.oid in (d.identity, d.ledger, d.companies)
+                and n.nspname <> d.schema
+           )
+           and (select count(*) <= 1 and coalesce(bool_and(
              coalesce(j.relkind = 'r' and j.schema in ('public', 'drizzle')
                and (d.companies is not null or d.identity is not null or d.ledger is not null)
                and not exists (
                  select 1 from pg_class c join pg_namespace n on n.oid = c.relnamespace
                   where c.oid in (d.identity, d.ledger, d.companies)
-                    and (n.nspname <> d.schema or c.relowner <> j.relowner)
+                    and c.relowner <> j.relowner
                ), false)
            ), true) from journals j) as "journalMatches"
       from deployment d

@@ -33,9 +33,11 @@ lib: let
     if builtins.isPath value
     then false
     else if builtins.isString value
-    then
-      builtins.match tokenPattern (lib.trim value) == null
-      && builtins.match "[A-Za-z][A-Za-z0-9+.-]*://[^/[:space:]]*@.*" value == null
+    then let
+      trimmed = lib.trim value;
+    in
+      builtins.match tokenPattern trimmed == null
+      && builtins.match "[A-Za-z][A-Za-z0-9+.-]*://[^/[:space:]]*@.*" trimmed == null
     else if builtins.isList value
     then lib.all (isNonSecret isSecretKey) value
     else if builtins.isAttrs value
@@ -48,6 +50,11 @@ lib: let
     || builtins.match ".*(api[-_]?key|token|secret|password|credential).*" (lib.toLower key) != null;
   hasOnlyKeys = allowed: value:
     lib.all (key: builtins.elem key allowed) (builtins.attrNames value);
+  isRequiredSafeString = isSecretKey: attrs: field:
+    builtins.hasAttr field attrs
+    && builtins.isString attrs.${field}
+    && lib.trim attrs.${field} != ""
+    && isNonSecret isSecretKey attrs.${field};
   isOptionalSafeString = isSecretKey: attrs: field:
     !(builtins.hasAttr field attrs)
     || (builtins.isString attrs.${field} && isNonSecret isSecretKey attrs.${field});
@@ -65,12 +72,14 @@ lib: let
         if driver == "sandbox"
         then
           hasOnlyKeys ["name" "description" "driver" "provider" "config"] env
-          && lib.all (isOptionalSafeString isManagedSecretKey env) ["name" "description" "driver" "provider"]
+          && lib.all (isRequiredSafeString isManagedSecretKey env) ["name" "provider"]
+          && lib.all (isOptionalSafeString isManagedSecretKey env) ["description" "driver"]
           && checkEnvironmentConfig env "config"
         else if driver == "plugin"
         then
           hasOnlyKeys ["name" "description" "driver" "pluginKey" "driverKey" "driverConfig" "runnerLifecycleMode" "instanceDefault"] env
-          && lib.all (isOptionalSafeString isManagedSecretKey env) ["name" "description" "driver" "pluginKey" "driverKey" "runnerLifecycleMode"]
+          && lib.all (isRequiredSafeString isManagedSecretKey env) ["name" "pluginKey" "driverKey"]
+          && lib.all (isOptionalSafeString isManagedSecretKey env) ["description" "driver" "runnerLifecycleMode"]
           && isOptionalBool env "instanceDefault"
           && checkEnvironmentConfig env "driverConfig"
         else false
@@ -81,15 +90,16 @@ in {
     assert lib.assertMsg (!(manifest ? plugins) || (
       builtins.isAttrs manifest.plugins
       && hasNoPathValues manifest.plugins
+      && lib.all (alias: !isCredentialKey alias && isNonSecret isCredentialKey alias) (builtins.attrNames manifest.plugins)
       && lib.all (plugin:
         builtins.isAttrs plugin
         && hasOnlyKeys ["pluginKey" "enabled" "config"] plugin
-        && (plugin ? pluginKey && builtins.isString plugin.pluginKey && isNonSecret isCredentialKey plugin.pluginKey)
+        && isRequiredSafeString isCredentialKey plugin "pluginKey"
         && isOptionalBool plugin "enabled"
         && (!(plugin ? config) || (builtins.isAttrs plugin.config && isNonSecret isCredentialKey plugin.config)))
       (builtins.attrValues manifest.plugins)
     ))
-    "Paperclip declared plugins must be an attribute set of objects with only string pluginKey, optional bool enabled, and optional nonsecret, path-free config fields.";
+    "Paperclip declared plugins must be an attribute set with nonsecret aliases and objects with only string pluginKey, optional bool enabled, and optional nonsecret, path-free config fields.";
     manifest;
   checkManagedConfig = config:
     assert lib.assertMsg (config == null || (

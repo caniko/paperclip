@@ -34,6 +34,17 @@ export function isSchemaObject(value: unknown): value is Record<string, unknown>
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
+/**
+ * In Draft-07+, a fragment-only `$id` (e.g. `#section`) declares a location-
+ * independent anchor inside the enclosing schema resource rather than a new
+ * JSON Pointer document root.
+ */
+export function isSchemaResourceId(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  const trimmed = value.trim();
+  return trimmed.length > 0 && !trimmed.startsWith("#");
+}
+
 export type ResolvedLocalSchemaRef = {
   target: boolean | Record<string, unknown>;
   resourceRoot: Record<string, unknown>;
@@ -54,7 +65,7 @@ export function resolveLocalSchemaRef(
     const key = token.replaceAll("~1", "/").replaceAll("~0", "~");
     if (!target || typeof target !== "object" || !Object.hasOwn(target, key)) return undefined;
     target = (target as Record<string, unknown>)[key];
-    if (isSchemaObject(target) && typeof target.$id === "string" && target.$id.trim().length > 0) {
+    if (isSchemaObject(target) && isSchemaResourceId(target.$id)) {
       resourceRoot = target;
     }
   }
