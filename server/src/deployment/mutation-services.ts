@@ -14,3 +14,4 @@ export { logActivity } from "../services/activity-log.js";
 export { managedSkillContent } from "../services/managed-skill-content.js";
 export { skillSnapshotHash } from "../services/skill-snapshot.js";
 export { pluginRegistryService } from "../services/plugin-registry.js";
+export { pluginLifecycleManager } from "../services/plugin-lifecycle.js";

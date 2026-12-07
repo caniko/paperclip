@@ -6,16 +6,21 @@
 }: let
   cfg = config.programs.paperclip;
   runtimePath = lib.types.strMatching "^/[^[:space:]]+$";
-  wrapperArgs = lib.concatStringsSep " " (lib.mapAttrsToList
-    (name: value: "--set ${name} ${lib.escapeShellArg value}")
-    (lib.filterAttrs (_: value: value != null) {
+  wrapperEnv = flag: vars: lib.mapAttrsToList
+    (name: value: "${flag} ${name} ${lib.escapeShellArg value}")
+    (lib.filterAttrs (_: value: value != null) vars);
+  wrapperArgs = lib.concatStringsSep " " (
+    wrapperEnv "--set" {
       PAPERCLIP_API_URL = cfg.apiUrl;
       PAPERCLIP_COMPANY_ID = cfg.companyId;
       PAPERCLIP_API_KEY_FILE = cfg.apiKeyFile;
+    }
+    ++ wrapperEnv "--set-default" {
       PAPERCLIP_PROFILE = cfg.profile;
       PAPERCLIP_CONTEXT = cfg.context;
       PAPERCLIP_AUTH_STORE = cfg.authStore;
-    }));
+    }
+  );
   client = pkgs.runCommand "paperclip-client" {nativeBuildInputs = [pkgs.makeWrapper];} ''
     mkdir -p "$out/bin"
     bin=${cfg.package}/bin

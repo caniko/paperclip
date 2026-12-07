@@ -7,7 +7,7 @@ import { distributionBundleDigest, readDistributionPluginCatalog } from "../../s
 import { derivePluginDatabaseNamespace } from "../../services/plugin-database.js";
 import { createBundledPluginPackageResolver } from "../../services/bundled-plugin-package.js";
 
-export function bundledImageFixture(manifestOverrides: Partial<PaperclipPluginManifestV1> = {}, options: { workerPrelude?: string; workerCredentialEnv?: string[] } = {}) {
+export function bundledImageFixture(manifestOverrides: Partial<PaperclipPluginManifestV1> = {}, options: { workerPrelude?: string; workerCredentialEnv?: string[]; onConfigChanged?: string } = {}) {
   const root = realpathSync(mkdtempSync(path.join(os.tmpdir(), "bundled-image-")));
   const packageRoot = path.join(root, "distribution", "fixture");
   const manifest: PaperclipPluginManifestV1 = {
@@ -30,7 +30,10 @@ else {
     const request = JSON.parse(line);
     let result = {};
     if (request.method === "initialize") result = { ok: true, supportedMethods: ["configChanged", "health"] };
-    if (request.method === "configChanged") configs[request.params.companyId] = request.params.config;
+    if (request.method === "configChanged") {
+      configs[request.params.companyId] = request.params.config;
+      ${options.onConfigChanged ?? ""}
+    }
     if (request.method === "health") result = { status: "ok", details: { source: import.meta.url, configs } };
     process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: request.id, result }) + "\\n");
     if (request.method === "shutdown") setImmediate(() => process.exit(0));

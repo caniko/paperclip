@@ -53,6 +53,12 @@ import {
 export type ManagedConfigEnv = Record<string, string | undefined>;
 
 export const MANAGED_CONFIG_ENV_KEY = "PAPERCLIP_MANAGED_CONFIG";
+const DECLARATIVE_MANAGED_CONFIG_ENV_KEY = "PAPERCLIP_DECLARATIVE_MANAGED_CONFIG";
+
+function managedConfigInput(env: ManagedConfigEnv) {
+  if (env[MANAGED_CONFIG_ENV_KEY] !== undefined) return env[MANAGED_CONFIG_ENV_KEY];
+  return env.PAPERCLIP_DECLARATIVE === "true" ? env[DECLARATIVE_MANAGED_CONFIG_ENV_KEY] : undefined;
+}
 export const SUPPORTED_MANAGED_CONFIG_VERSION = 1;
 
 export interface ManagedInstanceConfig {
@@ -411,7 +417,7 @@ function parseManagedEnvironmentsSection(
  * to start (fail closed).
  */
 export function parseManagedConfigEnv(env: ManagedConfigEnv): ManagedInstanceConfig | null {
-  const raw = env[MANAGED_CONFIG_ENV_KEY];
+  const raw = managedConfigInput(env);
   if (raw === undefined) return null;
   if (raw.trim().length === 0) {
     fail(
@@ -612,7 +618,7 @@ let cache: { raw: string | undefined; config: ManagedInstanceConfig | null } | n
 export function getManagedInstanceConfig(
   env: ManagedConfigEnv = process.env,
 ): ManagedInstanceConfig | null {
-  const raw = env[MANAGED_CONFIG_ENV_KEY];
+  const raw = managedConfigInput(env);
   if (cache && cache.raw === raw) return cache.config;
   const config = parseManagedConfigEnv(env);
   cache = { raw, config };

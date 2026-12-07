@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { startupDiagnostic } from "./startup-diagnostic.js";
 import { MissingDeploymentPluginError } from "./plugin-config.js";
+import { DeploymentPolicyError } from "./runtime.js";
 
 describe("declarative startup diagnostics", () => {
   it("reports a nested SQLSTATE without printing credential, query or filesystem material", () => {
@@ -29,7 +30,14 @@ describe("declarative startup diagnostics", () => {
 
   it("prints the bundled installation remedy without logging the declared plugin key", () => {
     const result = startupDiagnostic(new MissingDeploymentPluginError("fixture-private-value"), "serve");
-    expect(result).toContain("PAPERCLIP_MANAGED_CONFIG.plugins.autoInstall");
+    expect(result).toContain("managed config's plugins.autoInstall");
     expect(result).not.toContain("fixture-private-value");
+  });
+
+  it("reports an archived adoption refusal without leaking the underlying path", () => {
+    const error = new Error("/private/manifest.json", { cause: new DeploymentPolicyError("archivedSchedule") });
+    expect(startupDiagnostic(error, "command")).toBe(
+      "Paperclip declarative startup failed (phase=command): Cannot reconcile an archived schedule trigger; restore it before declaring it",
+    );
   });
 });

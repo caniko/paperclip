@@ -482,6 +482,12 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     if (fromExtraArgs.length > 0) return fromExtraArgs;
     return asStringArray(config.args);
   })();
+  const skipPermissions = atlas
+    ? atlas.dangerouslySkipPermissions === true
+    : asBoolean(config.dangerouslySkipPermissions, true);
+  if (!skipPermissions && extraArgs.some(arg => /^(?:--approval-mode|--yolo|-y|--dangerously-skip-permissions)(?:=|$)/.test(arg))) {
+    throw new Error("Gemini permission overrides are incompatible with dangerouslySkipPermissions=false");
+  }
   const instructionsFilePath = atlas ? atlas.instructionsFilePath ?? "" : asString(config.instructionsFilePath, "").trim();
   const instructionsDir = instructionsFilePath ? `${path.dirname(instructionsFilePath)}/` : "";
   let instructionsPrefix = "";
@@ -702,9 +708,10 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     const commandNotes = (() => {
       const notes: string[] = isAgy
         ? ["Prompt is passed to agy via --input-format stream-json on stdin for non-interactive execution."]
-        : ["Prompt is passed to Gemini via --prompt for non-interactive execution.", "Added --approval-mode yolo for unattended execution."];
-      if (isAgy && (atlas ? atlas.dangerouslySkipPermissions === true : asBoolean(config.dangerouslySkipPermissions, true))) {
-        notes.push("Added --dangerously-skip-permissions for unattended execution.");
+        : ["Prompt is passed to Gemini via --prompt for non-interactive execution."];
+      if (skipPermissions && (isAgy || !atlas)) {
+        notes.push(isAgy ? "Added --dangerously-skip-permissions for unattended execution."
+          : "Added --approval-mode yolo for unattended execution.");
       }
       notes.push("Set headless terminal/browser env so Gemini fails fast instead of opening interactive auth or color prompts.");
       if (executionTargetIsRemote) {
@@ -785,7 +792,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           args.push("--model", resolved.model);
           if (resolved.effort) args.push("--effort", resolved.effort);
         }
-        if (asBoolean(config.dangerouslySkipPermissions, true)) {
+        if (skipPermissions) {
           args.push("--dangerously-skip-permissions");
         }
         if (sandbox) args.push("--sandbox");
@@ -795,7 +802,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       const args = ["--output-format", "stream-json"];
       if (resumeSessionId) args.push("--resume", resumeSessionId);
       if (model && model !== DEFAULT_GEMINI_LOCAL_MODEL) args.push("--model", model);
-      args.push("--approval-mode", "yolo");
+      args.push("--approval-mode", skipPermissions ? "yolo" : "default");
       if (sandbox) {
         args.push("--sandbox");
       } else {

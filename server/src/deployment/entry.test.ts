@@ -6,7 +6,7 @@ import { createServer } from "node:net";
 import { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import { randomUUID } from "node:crypto";
-import { afterAll, beforeAll, expect, it } from "vitest";
+import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import {
   agents,
   authUsers,
@@ -27,9 +27,19 @@ import {
 import { eq, sql } from "drizzle-orm";
 import { paperclipConfigSchema } from "@paperclipai/shared";
 import { secretService } from "../services/secrets.js";
+import { bundledImageFixture } from "../__tests__/helpers/bundled-image-fixture.js";
+import { loadConfig } from "../config.js";
+import { prepareBundledPluginStartup } from "../app.js";
+import { reconcileDeploymentOnStartup } from "./startup.js";
 
 const root = mkdtempSync(join(tmpdir(), "paperclip-deployment-entry-"));
 const descriptorFile = join(root, "deployment.json");
+const managedConfigFile = join(root, "managed.json");
+const workerConfigReceipt = join(root, "worker-config.json");
+const bundle = bundledImageFixture({}, {
+  workerPrelude: 'import { writeFileSync } from "node:fs";',
+  onConfigChanged: `writeFileSync(${JSON.stringify(workerConfigReceipt)}, JSON.stringify(request.params));`,
+});
 let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
 let adoptedCompanyId: string;
 let port: number;
@@ -49,7 +59,7 @@ const launch = (command: string) =>
       descriptorFile,
       command,
     ],
-    { env: { ...process.env, UNRELATED_TEST_SECRET: "must-not-reach-server" }, stdio: ["ignore", "pipe", "pipe"] },
+    { env: { ...process.env, PAPERCLIP_BUNDLED_PLUGIN_ROOT: bundle.root, UNRELATED_TEST_SECRET: "must-not-reach-server" }, stdio: ["ignore", "pipe", "pipe"] },
   );
 async function command(name: string) {
   const started = performance.now();
@@ -101,6 +111,10 @@ beforeAll(async () => {
     telemetry: { enabled: false },
   });
   writeFileSync(join(root, "config.json"), JSON.stringify(config));
+  writeFileSync(managedConfigFile, JSON.stringify({
+    v: 1, mode: "cloud", catalogVersion: "fixture",
+    features: { enableStatusCards: true }, plugins: { autoInstall: ["fixture"] },
+  }));
   writeFileSync(
     join(root, "manifest.json"),
     JSON.stringify({
@@ -145,6 +159,8 @@ beforeAll(async () => {
       instance: "entry",
       configFile: join(root, "config.json"),
       manifestFile: join(root, "manifest.json"),
+      managedConfigFile,
+      extraEnv: ["PAPERCLIP_BUNDLED_PLUGIN_ROOT"],
       serverCredentials: { auth: join(root, "auth"), database: join(root, "database"), migration: join(root, "migration") },
       credentialFiles: { bridge: join(root, "bridge"), gateway: join(root, "gateway") },
       bootstrap: { email: "operator@example.test", name: "Entry operator", passwordFile: join(root, "password") },
@@ -154,13 +170,29 @@ beforeAll(async () => {
 afterAll(async () => {
   await stop();
   await database?.cleanup();
+  rmSync(bundle.root, { recursive: true, force: true });
   rmSync(root, { recursive: true, force: true });
 });
 
 it("runs the real launcher, authenticates, plans read-only and fences online apply", async () => {
   const db = createDb(database.connectionString);
-  const initialPlan = await command("plan");
-  expect(initialPlan.code, initialPlan.stderr).toBe(0);
+  const application = new URL(database.connectionString);
+  application.username = "declarative_observer";
+  application.password = "fixture-observer-password";
+  await db.execute(sql`create role declarative_observer login password 'fixture-observer-password'`);
+  await db.execute(sql`grant usage on schema public to declarative_observer`);
+  await db.execute(sql`grant select on all tables in schema public to declarative_observer`);
+  const credentialFile = join(root, "database");
+  let initialPlan: Awaited<ReturnType<typeof command>>;
+  try {
+    writeFileSync(credentialFile, application.toString());
+    initialPlan = await command("plan");
+    expect(initialPlan.code, initialPlan.stderr).toBe(0);
+    const check = await command("check");
+    expect(check.code, check.stderr).toBe(2);
+  } finally {
+    writeFileSync(credentialFile, database.connectionString);
+  }
   expect(JSON.parse(initialPlan.stdout).differences).toContainEqual(
     expect.objectContaining({
       kind: "company",
@@ -170,6 +202,11 @@ it("runs the real launcher, authenticates, plans read-only and fences online app
   );
   expect(await db.select().from(authUsers)).toHaveLength(0);
   expect(await db.select().from(companyMemberships)).toHaveLength(0);
+  const manifestFile = join(root, "manifest.json");
+  const originalManifest = readFileSync(manifestFile, "utf8");
+  writeFileSync(manifestFile, JSON.stringify({ ...JSON.parse(originalManifest),
+    plugins: { fixture: { pluginKey: bundle.manifest.id, enabled: true, config: { fixtureValue: "from-declaration" } } },
+  }));
   child = launch("serve");
   child.stdout!.on("data", (chunk) => {
     output += chunk;
@@ -204,6 +241,11 @@ it("runs the real launcher, authenticates, plans read-only and fences online app
     .getSetCookie()
     .map((value) => value.split(";")[0])
     .join("; ");
+  const experimental = await fetch(`http://localhost:${port}/api/instance/settings/experimental`, { headers: { cookie } });
+  expect(experimental.status).toBe(200);
+  expect(await experimental.json()).toMatchObject({ enableStatusCards: true });
+  await expect.poll(() => existsSync(workerConfigReceipt), { timeout: 10000 }).toBe(true);
+  expect(JSON.parse(readFileSync(workerConfigReceipt, "utf8"))).toMatchObject({ config: { fixtureValue: "from-declaration" } });
   const listed = await fetch(`http://localhost:${port}/api/companies?scope=accessible`, { headers: { cookie } });
   expect(listed.status).toBe(200);
   expect(((await listed.json()) as { id: string }[]).map((company) => company.id).sort()).toEqual(
@@ -263,6 +305,7 @@ it("runs the real launcher, authenticates, plans read-only and fences online app
   expect(output).toContain("set (runtime credential)");
   await stop();
   expect((await command("apply")).code).toBe(0);
+  writeFileSync(manifestFile, originalManifest);
 }, 240000);
 
 it("refuses HTTP port collisions instead of silently moving the instance", async () => {
@@ -600,6 +643,8 @@ it("preserves embedded controller identity, login and encrypted credentials acro
     instance: "embedded",
     configFile: files[1],
     manifestFile: files[2],
+    managedConfigFile,
+    extraEnv: ["PAPERCLIP_BUNDLED_PLUGIN_ROOT"],
     executionProfile: "trusted-local",
     serverCredentials: { auth: join(root, "auth"), encryption: key },
     credentialFiles: { fixture: join(root, "gateway") },
@@ -677,6 +722,9 @@ it("preserves embedded controller identity, login and encrypted credentials acro
       .getSetCookie()
       .map((value) => value.split(";")[0])
       .join("; ");
+    const experimental = await fetch(`http://localhost:${port}/api/instance/settings/experimental`, { headers: { cookie } });
+    expect(experimental.status).toBe(200);
+    expect(await experimental.json()).toMatchObject({ enableStatusCards: true });
     const bindingsFile = join(root, "instances/embedded/deployment-bindings.json");
     const bindings = JSON.parse(readFileSync(bindingsFile, "utf8")).bindings;
     const db = createDb(connectionString);
@@ -684,6 +732,19 @@ it("preserves embedded controller identity, login and encrypted credentials acro
     const secrets = await db.select().from(companySecretVersions);
     expect(users).toHaveLength(1);
     expect(secrets).toHaveLength(1);
+    const config = loadConfig(paperclipConfigSchema.parse(JSON.parse(readFileSync(files[1], "utf8"))));
+    const bundles = prepareBundledPluginStartup(db, { managedPluginAutoInstall: ["fixture"], bundledPluginCatalogRoot: bundle.root });
+    vi.stubEnv("PAPERCLIP_DEPLOYMENT_FILE", descriptorFile);
+    try {
+      expect((await reconcileDeploymentOnStartup(db, config, bundles)).encryptionKeyDurable).toBe(true);
+      writeFileSync(descriptorFile, JSON.stringify({
+        ...descriptor, serverCredentials: { auth: descriptor.serverCredentials.auth },
+      }));
+      expect((await reconcileDeploymentOnStartup(db, config, bundles)).encryptionKeyDurable).toBe(false);
+    } finally {
+      vi.unstubAllEnvs();
+      writeFileSync(descriptorFile, JSON.stringify(descriptor));
+    }
     const backup = await runDatabaseBackup({
       connectionString,
       backupDir: join(root, "backups"),

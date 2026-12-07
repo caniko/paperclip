@@ -75,7 +75,6 @@ const schemas: Record<string, z.ZodType> = {
   codex_local: z.object({
     engine: z.literal("cli"),
     dangerouslyBypassApprovalsAndSandbox: z.boolean(),
-    useHostAuth: z.boolean().optional(),
     command: text.optional(), model: text.optional(), modelReasoningEffort: text.optional(),
     cwd: text.optional(), extraArgs: z.array(z.string()).optional(),
     env: env.optional(), timeoutSec: duration.optional(), graceSec: duration.optional(),
@@ -117,10 +116,18 @@ const schemas: Record<string, z.ZodType> = {
 
 export function validateDeclaredAdapterConfig(
   type: string, config: Record<string, unknown>, credentials: Record<string, string>,
+  { atlasGemini = false }: { atlasGemini?: boolean } = {},
 ): void {
   const schema = Object.hasOwn(schemas, type) ? schemas[type] : undefined;
   if (!schema) throw new Error("Adapter has no native deployment configuration contract");
   if (!schema.safeParse(config).success) throw new Error("Invalid declared adapter configuration");
+  if (type === "gemini_local" && (atlasGemini
+    ? Object.hasOwn(config, "dangerouslySkipPermissions")
+    : typeof config.dangerouslySkipPermissions !== "boolean")) {
+    throw new Error(atlasGemini
+      ? "Pinned Atlas Gemini takes its permission policy from the admission"
+      : "Declared Gemini requires an explicit dangerouslySkipPermissions boolean");
+  }
   for (const field of Object.keys(credentials)) {
     if (type === "hermes_gateway" && field === "apiKey") continue;
     if ((type === "opencode_local" && config.standalone === true)

@@ -40,6 +40,7 @@ import {
   costEvents,
   documents,
   issueAttachments,
+  deploymentResources,
   issueDocuments,
   issues,
   issueThreadInteractions,
@@ -3285,8 +3286,12 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       }
 
       await removeRuntimeSkillCache(resolveManagedSkillsRoot(companyId), skill.id, async () => {
-        await fs.rm(resolveRuntimeSkillMaterializedPath(companyId, skill), { recursive: true, force: true });
         await db.transaction(async tx => {
+          await tx.execute(sql`select pg_advisory_xact_lock(1735289201)`);
+          const [binding] = await tx.select({ id: deploymentResources.resourceId }).from(deploymentResources)
+            .where(and(eq(deploymentResources.kind, "skill"), eq(deploymentResources.resourceId, skill.id))).limit(1);
+          if (binding) return;
+          await fs.rm(resolveRuntimeSkillMaterializedPath(companyId, skill), { recursive: true, force: true });
           await notifyDeliveryWork(tx, DELIVERY_QUEUES.skillPackages);
           await notifySkillVersionRetention(tx, companyId);
           await tx.delete(companySkills).where(eq(companySkills.id, skill.id));
@@ -7522,6 +7527,14 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       }
       try {
         return await db.transaction(async tx => {
+          // Serialize with deployment adoption/release before touching skill content.
+          if (initial.length) {
+            await tx.execute(sql`select pg_advisory_xact_lock(1735289201)`);
+            const [binding] = await tx.select({ id: deploymentResources.resourceId }).from(deploymentResources)
+              .where(and(eq(deploymentResources.kind, "skill"),
+                inArray(deploymentResources.resourceId, initial.map(skill => skill.id)))).limit(1);
+            if (binding) throw conflict("Declaratively owned skills cannot be deleted; remove the declaration first");
+          }
           await notifyDeliveryWork(tx, DELIVERY_QUEUES.skillPackages);
           if (initial.length) await notifySkillVersionRetention(tx, companyId);
           await beforeDelete?.(tx);

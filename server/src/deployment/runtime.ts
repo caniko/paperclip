@@ -2,7 +2,7 @@ import { readFileSync, realpathSync, statSync } from "node:fs";
 import { isAbsolute, normalize } from "node:path";
 import { z } from "zod";
 import { readT3Options, T3_OPTIONS_INVALID } from "@paperclipai/adapter-t3code-local/options";
-import { paperclipConfigSchema, deploymentManifestSchema } from "@paperclipai/shared";
+import { paperclipConfigSchema, deploymentManifestSchema, instanceGeneralSettingsSchema } from "@paperclipai/shared";
 import { SECRET_PAYLOAD_KEY_RE } from "../redaction.js";
 import { readDeploymentCredential as readCredential } from "./credentials.js";
 export { readDeploymentCredential as readCredential } from "./credentials.js";
@@ -77,21 +77,25 @@ const atlasExecutionPolicySchema = z.object({
   admissions: z.array(atlasAdmissionSchema),
   m3AdmissionPrivateKeyFile: runtimeFile.optional(),
 }).strict()
-  .refine(({ admissions }) => new Set(admissions.map(({ agentId }) => agentId)).size === admissions.length);
+  .refine(({ admissions }) => new Set(admissions.map(({ agentId }) => agentId)).size === admissions.length)
+  .refine(({ admissions, m3AdmissionPrivateKeyFile }) => m3AdmissionPrivateKeyFile !== undefined
+    || !admissions.some(isAtlasT3CodeAdmission), {
+      path: ["m3AdmissionPrivateKeyFile"], error: "Pinned M3 admissions require m3AdmissionPrivateKeyFile",
+    });
 
 const inheritedEnvironment = [
-  "PATH", "HOME", "LOGNAME", "LANG", "LC_ALL", "TZ", "TMPDIR", "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME",
-  "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "LD_LIBRARY_PATH", "SSL_CERT_FILE",
-  "NIX_SSL_CERT_FILE", "TRUST_PROXY", "GNUPGHOME", "PAPERCLIP_SERVER_METRICS",
-  "PAPERCLIP_GIT_RESTORE_POINTS_ENABLED", "PAPERCLIP_AUTH_RATE_LIMIT_ENABLED",
-  "PAPERCLIP_ENABLE_COMPANY_DELETION", "PAPERCLIP_CHAT_WEBHOOK_PUBLIC_URL",
-  "PAPERCLIP_HIDDEN_SETTINGS", "PAPERCLIP_SETTING_DEFAULTS",
+  "PATH", "HOME", "LANG", "LC_ALL", "TZ", "TMPDIR", "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME",
+  "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "LD_LIBRARY_PATH", "SSL_CERT_FILE", "NIX_SSL_CERT_FILE",
 ];
-const operationalEnvironment = /^(?:PAPERCLIP_(?:GIT_RESTORE_POINT|WORKSPACE|GIT_CACHE_EXPIRATION|GIT_BASE_EXPIRATION|SKILL_VERSION_RETENTION|NATIVE_HARNESS_BACKUP_EXPIRATION|TASK_DIRECTORY)|HEARTBEAT_SCHEDULER|GIT_CONFIG)_[A-Z0-9_]+$/;
-const secretEnvironment = (name: string) => SECRET_PAYLOAD_KEY_RE.test(name.replace(/[_-](?:FILE|PATH)$/i, ""));
+const explicitOperationalEnvironment = /^(?:PAPERCLIP_(?:SERVER_METRICS|AUTH_RATE_LIMIT_ENABLED|ENABLE_COMPANY_DELETION|CHAT_WEBHOOK_PUBLIC_URL|HIDDEN_SETTINGS|SETTING_DEFAULTS|BUNDLED_PLUGIN_ROOT)|(?:PAPERCLIP_(?:GIT_RESTORE_POINTS?|WORKSPACE|GIT_CACHE_EXPIRATION|GIT_BASE_EXPIRATION|SKILL_VERSION|NATIVE_HARNESS_BACKUP|TASK_DIRECTORY)|HEARTBEAT_SCHEDULER|GIT_CONFIG)_[A-Z0-9_]+)$/;
+const nonSecretAwsEnvironment = ["PAPERCLIP_SECRETS_AWS_DEPLOYMENT_ID", "PAPERCLIP_SECRETS_AWS_KMS_KEY_ID", "AWS_REGION"];
+const reservedEnvironment = /^(?:PORT$|HOST$|PAPERCLIP_BIND|PAPERCLIP_PORT$|PAPERCLIP_(?:DECLARATIVE_)?MANAGED_CONFIG$|DATABASE_URL|BETTER_AUTH_|AWS_(?:ACCESS_KEY_ID|SECRET_ACCESS_KEY|SESSION_TOKEN)(?:_|$))/i;
+const secretEnvironment = (name: string) => SECRET_PAYLOAD_KEY_RE.test(name.replace(/[_-](?:FILE|PATH)$/i, ""))
+  || /(?:^|_)(?:PASSWORD|PASSWD|SECRET|TOKEN|CREDENTIALS?|API_KEY|PRIVATE_KEY|JWT)(?:_|$)/i.test(name);
 const explicitEnvironmentName = z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/).refine(name =>
-  !secretEnvironment(name) && (inheritedEnvironment.includes(name) || operationalEnvironment.test(name)
-    || !/^(?:PAPERCLIP_|DATABASE_|BETTER_AUTH_|NODE_|LD_|DYLD_|BASH_ENV$|ENV$|BASH_FUNC_)/i.test(name)),
+  !reservedEnvironment.test(name) && (nonSecretAwsEnvironment.includes(name) || (!secretEnvironment(name)
+    && (inheritedEnvironment.includes(name) || explicitOperationalEnvironment.test(name)
+      || !/^(?:PAPERCLIP_|DATABASE_|NODE_|LD_|DYLD_|BASH_ENV$|ENV$|BASH_FUNC_)/i.test(name)))),
   "Extra environment must not declare credentials or reserved runtime variables");
 
 export const deploymentDescriptorSchema = z.object({
@@ -105,6 +109,7 @@ export const deploymentDescriptorSchema = z.object({
   managedConfigFile: z.string().min(1).optional(),
   manifestFile: z.string().optional(),
   extraEnv: z.array(explicitEnvironmentName).optional(),
+  backupRetention: instanceGeneralSettingsSchema.shape.backupRetention.removeDefault().strict().optional(),
   credentialFiles: z.record(credentialName, runtimeFile).default({}),
   serverCredentials: z.object({
     auth: runtimeFile.optional(),
@@ -144,6 +149,18 @@ export class UnqualifiedRemoteExecutionError extends Error {
   }
 }
 
+const publicDeploymentErrors = {
+  archivedSchedule: "Cannot reconcile an archived schedule trigger; restore it before declaring it",
+  pinnedAtlasSkills: "Declared skills are unsupported for pinned Atlas agents",
+  missingM3SigningKey: "Pinned M3 admissions require m3AdmissionPrivateKeyFile",
+} as const;
+
+export class DeploymentPolicyError extends Error {
+  constructor(readonly policy: keyof typeof publicDeploymentErrors) {
+    super(publicDeploymentErrors[policy]);
+  }
+}
+
 let serverCredentials: Partial<Record<"auth" | "oidc" | "database" | "migration", string>> = {};
 export function deploymentServerCredential(name: keyof typeof serverCredentials) {
   return process.env.PAPERCLIP_DECLARATIVE === "true" ? serverCredentials[name] : undefined;
@@ -176,7 +193,14 @@ export function validateDeploymentConfig(raw: unknown) {
 
 export function loadDeploymentDescriptor(file: string): DeploymentDescriptor {
   const parsed = deploymentDescriptorSchema.safeParse(readJson(file));
-  if (!parsed.success) throw new Error("Invalid deployment descriptor");
+  if (!parsed.success) {
+    if (parsed.error.issues.some(issue => issue.path.length === 2
+      && issue.path[0] === "atlasExecutionPolicy" && issue.path[1] === "m3AdmissionPrivateKeyFile" && issue.code === "custom"
+      && issue.message === publicDeploymentErrors.missingM3SigningKey)) {
+      throw new DeploymentPolicyError("missingM3SigningKey");
+    }
+    throw new Error("Invalid deployment descriptor");
+  }
   const descriptor = parsed.data;
   if (descriptor.executionProfile === "remote-only") throw new UnqualifiedRemoteExecutionError();
   const config = validateDeploymentConfig(readJson(descriptor.configFile));
@@ -196,6 +220,9 @@ export function loadDeploymentDescriptor(file: string): DeploymentDescriptor {
   if (config.database.mode === "embedded-postgres" && !descriptor.embedded) {
     throw new Error("Embedded deployment requires a database identity and password file");
   }
+  if (config.database.mode === "embedded-postgres" && (descriptor.serverCredentials.database || descriptor.serverCredentials.migration)) {
+    throw new Error("Embedded deployment cannot declare external database or migration credentials");
+  }
   return descriptor;
 }
 
@@ -212,10 +239,9 @@ export function embeddedDeploymentIdentity() {
 
 export function deploymentEnvironment(d: DeploymentDescriptor, inherited: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
-  const extra = new Set(d.extraEnv);
-  for (const [key, value] of Object.entries(inherited)) {
-    if (value !== undefined && (inheritedEnvironment.includes(key)
-      || (!secretEnvironment(key) && (operationalEnvironment.test(key) || extra.has(key))))) env[key] = value;
+  for (const key of inheritedEnvironment) if (inherited[key] !== undefined) env[key] = inherited[key];
+  for (const name of d.extraEnv ?? []) {
+    if (explicitEnvironmentName.safeParse(name).success && inherited[name] !== undefined) env[name] = inherited[name];
   }
   Object.assign(env, {
     NODE_ENV: "production", PAPERCLIP_HOME: d.home, PAPERCLIP_INSTANCE_ID: d.instance,
@@ -227,7 +253,7 @@ export function deploymentEnvironment(d: DeploymentDescriptor, inherited: NodeJS
     try {
       const managedConfig = readFileSync(d.managedConfigFile, "utf8");
       JSON.parse(managedConfig);
-      env.PAPERCLIP_MANAGED_CONFIG = managedConfig;
+      env.PAPERCLIP_DECLARATIVE_MANAGED_CONFIG = managedConfig;
     } catch {
       throw new Error("Cannot read deployment managed config JSON");
     }

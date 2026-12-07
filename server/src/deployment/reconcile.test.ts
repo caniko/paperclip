@@ -23,6 +23,8 @@ import { resourceLifecycleEvents } from "@paperclipai/db";
 import { createAgentLifecycle } from "../services/agent-lifecycle.js";
 import { budgetService } from "../services/budgets.js";
 import * as liveEvents from "../services/live-events.js";
+import { companySkillService } from "../services/company-skills.js";
+import { instanceSettingsService } from "../services/instance-settings.js";
 
 let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
 let db: ReturnType<typeof createDb>;
@@ -601,6 +603,7 @@ it("adopts an existing routine schedule without creating a second active trigger
   await expect(reconcile({ ...adopted, routines: { daily: {
     ...adopted.routines.daily, schedule: { ...adopted.routines.daily.schedule, adopt: otherSchedule.id },
   } } })).rejects.toThrow("Adopted schedule must belong to the declared routine");
+  await db.update(routineTriggers).set({ enabled: false }).where(eq(routineTriggers.id, scheduleId));
   const withSchedule = { ...adopted, routines: { daily: {
     ...adopted.routines.daily, schedule: { ...adopted.routines.daily.schedule, adopt: scheduleId },
   } } };
@@ -608,7 +611,17 @@ it("adopts an existing routine schedule without creating a second active trigger
   expect(result.bindings["routine/daily"]).toBe(routineId);
   expect(result.bindings["schedule/daily"]).toBe(scheduleId);
   expect(await db.select().from(routineTriggers).where(eq(routineTriggers.routineId, routineId))).toHaveLength(1);
+  expect((await db.select().from(routineTriggers).where(eq(routineTriggers.id, scheduleId)))[0]?.enabled).toBe(false);
   expect((await reconcile(withSchedule, false)).differences).toEqual([]);
+  await db.update(routineTriggers).set({ archived: true }).where(eq(routineTriggers.id, scheduleId));
+  const archived = { ...withSchedule, routines: { daily: { ...withSchedule.routines.daily,
+    schedule: { ...withSchedule.routines.daily.schedule, enabled: true },
+  } } };
+  for (const apply of [false, true]) {
+    await expect(reconcile(archived, apply)).rejects.toThrow("Cannot reconcile an archived schedule trigger");
+  }
+  expect((await db.select().from(routineTriggers).where(eq(routineTriggers.id, scheduleId)))[0])
+    .toMatchObject({ archived: true, enabled: false });
 });
 
 it("restores ownership, stable IDs, encrypted credentials and schema guards from a logical backup", async () => {
@@ -640,7 +653,7 @@ function useDeploymentFile(d: DeploymentDescriptor) {
 }
 
 const sshEnvironment = (credential = "executor", name = "SSH Atlas") => ({ credential, fields: { name, driver: "ssh",
-  config: { host: "atlas", port: 1337, username: "can", remoteWorkspacePath: "/work", knownHosts: "atlas ssh-ed25519 AAAA", strictHostKeyChecking: true } } });
+  config: { host: "atlas", port: 1337, username: "can", remoteWorkspacePath: "/work", knownHosts: "atlas ssh-ed25519 AAAA", strictHostKeyChecking: true, useHostAuth: true } } });
 
 it("reconciles protected SSH environments at instance level with a credential-file key", async () => {
   writeFileSync(join(root, "executor"), "fixture-only-ssh-private-key", { mode: 0o600 });
@@ -669,7 +682,7 @@ it("reconciles protected SSH environments at instance level with a credential-fi
   // The key serves a run in any company, including one that never held a secret.
   for (const runCompany of [first.bindings["company/example"], randomUUID(), null]) {
     expect(await resolveEnvironmentDriverConfigForRuntime(db, runCompany, environment))
-      .toMatchObject({ driver: "ssh", config: { privateKey: "fixture-only-ssh-private-key" } });
+      .toMatchObject({ driver: "ssh", config: { privateKey: "fixture-only-ssh-private-key", useHostAuth: true } });
   }
   expect((await db.select().from(companySecrets).where(eq(companySecrets.name, "deployment.ssh-execution.environment-atlas.privateKey")))).toEqual([]);
   expect((await run(declaration)).differences).toEqual([]);
@@ -684,6 +697,23 @@ it("reconciles protected SSH environments at instance level with a credential-fi
   await expect(run(moved)).rejects.toThrow("Environment placement changes require an explicit ownership handoff");
   await expect(run({ ...declaration, environments: {}, agents: {} })).rejects.toThrow("Environment removal requires an explicit ownership handoff");
   expect((await run(declaration, false)).differences).toEqual([]);
+  const withoutHostAuth = structuredClone(declaration);
+  withoutHostAuth.environments.atlas.fields.config.useHostAuth = false;
+  await run(withoutHostAuth);
+  expect((await environmentService(db).getById(environmentId))?.config).toMatchObject({ useHostAuth: false });
+
+  const pins: DeploymentDescriptor = { ...sshDescriptor, executionProfile: "atlas-ssh", atlasExecutionPolicy: { admissions: [{
+    adapterType: "opencode_local", companyId: first.bindings["company/example"], agentId: agent.id, environmentId,
+    command: "/bin/opencode", model: "openai/gpt-5.4", variant: "high", standalone: true,
+    workspaceClass: "copy-scratch", sshExecutable: "/bin/ssh", host: "127.0.0.1", port: 1337,
+    username: "can", hostKey: `ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI${"A".repeat(43)}`,
+    privateKeyCredential: "executor", remoteWorkspacePath: "/work",
+  }] } };
+  const withSkills = { ...withoutHostAuth, agents: { worker: { ...declaration.agents.worker, skills: [] } } };
+  for (const apply of [false, true]) {
+    await expect(reconcileDeployment(db, withSkills, { descriptor: pins, config, apply, singleOwner: false }))
+      .rejects.toThrow("Declared skills are unsupported for pinned Atlas agents");
+  }
 });
 
 it("migrates company-bound environment bindings in place and keeps environments when the company is removed", async () => {
@@ -841,6 +871,12 @@ it("pauses and resumes routines without overriding explicitly disabled triggers"
   await reconcile(desired(true));
   await check("active", true);
   expect((await reconcile(desired(true), false)).differences).toEqual([]);
+  await reconcile(desired(true, false));
+  await reconcile({ ...declaration, routines: {} });
+  await check("paused", false);
+  await reconcile(desired(true, false));
+  await check("active", false);
+  expect((await reconcile(desired(true, false), false)).differences).toEqual([]);
 });
 
 it("publishes skill versions and reconciles native agent preferences without deleting skills on omission", async () => {
@@ -878,15 +914,26 @@ it("publishes skill versions and reconciles native agent preferences without del
   expect(updated.currentVersionId).not.toBe(local.currentVersionId);
   const [version] = await db.select().from(companySkillVersions).where(eq(companySkillVersions.id, updated.currentVersionId!));
   expect(version.fileInventory).toEqual([{ path: "SKILL.md", kind: "skill", content: "# Updated from file\n" }]);
+  await reconcile({ ...declaration, agents: { worker: { ...base.agents.worker, skills: ["local"] } } });
+  const skills = companySkillService(db);
+  await expect(skills.deleteSkill(inline.companyId, inline.id)).rejects.toThrow("Declaratively owned skills cannot be deleted");
+  await reconcile(declaration);
   const omitted = { ...base, agents: { worker: { ...base.agents.worker, fields: {
     ...base.agents.worker.fields, adapterConfig: { command: "/bin/true" },
   } } } };
+  expect((await reconcile(omitted, false)).differences).toContainEqual(
+    { kind: "skill", key: "inline", action: "release", fields: [] },
+  );
   await reconcile(omitted);
   expect(await readSkills()).toEqual([local.key, inline.key]);
   expect(await readSkill(local.id)).toMatchObject({ currentVersionId: updated.currentVersionId });
   await reconcile({ ...omitted, agents: { worker: { ...omitted.agents.worker, skills: [] } } });
   expect(await readSkills()).toEqual([]);
   expect(await readSkill(inline.id)).toBeDefined();
+  expect((await skills.deleteSkill(inline.companyId, inline.id))?.id).toBe(inline.id);
+  expect(await readSkill(inline.id)).toBeUndefined();
+  await reconcile(omitted);
+  expect((await reconcile(omitted, false)).differences).toEqual([]);
 });
 
 it("requires explicit skill adoption and rejects invalid sources and foreign-company bindings", async () => {
@@ -937,7 +984,7 @@ it("requires installed plugins and updates only declared non-secret settings for
   const pluginKey = "fixture.deployment-plugin";
   const plugin = { pluginKey, enabled: false, config: { mode: "fixture-mode", flags: [true, null] } };
   const desired = { ...base, plugins: { example: plugin } };
-  await expect(reconcile(desired)).rejects.toThrow("PAPERCLIP_MANAGED_CONFIG.plugins.autoInstall");
+  await expect(reconcile(desired)).rejects.toThrow("managed config's plugins.autoInstall");
   expect(await db.select().from(companies).where(eq(companies.name, "Plugin settings"))).toEqual([]);
   await expect(reconcile({ ...base, plugins: { example: { ...plugin, config: { nested: [{ accessToken: "not-for-store" }] } } } }, false))
     .rejects.toThrow("must not contain credentials");
@@ -946,7 +993,9 @@ it("requires installed plugins and updates only declared non-secret settings for
     manifestJson: { id: pluginKey, apiVersion: 1, version: "1.0.0", displayName: "Deployment fixture",
       description: "Test fixture", author: "Fixture", categories: [], capabilities: [], entrypoints: { worker: "./worker.js" },
       instanceConfigSchema: { type: "object", properties: { mode: { type: "string" }, flags: { type: "array" },
-        login: { type: "string", format: "secret-ref" } }, required: ["mode"] } },
+        login: { type: "string", format: "secret-ref" },
+        nested: { type: "object", properties: { login: { type: "string", format: "secret-ref" }, label: { type: "string" } } },
+      }, required: ["mode"] } },
   }).returning();
   await expect(reconcile({ ...base, plugins: { example: { pluginKey, config: { mode: 42 } } } }, false))
     .rejects.toThrow("instanceConfigSchema");
@@ -968,4 +1017,47 @@ it("requires installed plugins and updates only declared non-secret settings for
   expect((await reconcile(desired)).differences).toEqual([]);
   await reconcile({ ...base, plugins: { example: { pluginKey, enabled: true } } });
   expect((await db.select().from(plugins).where(eq(plugins.id, installed.id)))[0].status).toBe("ready");
+  const companyId = bindings["company/example"];
+  const nested = { login: randomUUID(), label: "operator-owned" };
+  await db.update(pluginConfig).set({ configJson: { ...plugin.config, nested } })
+    .where(and(eq(pluginConfig.pluginId, installed.id), eq(pluginConfig.companyId, companyId)));
+  const overwrite = { ...base, plugins: { example: { pluginKey, config: { nested: { label: "replacement" } } } } };
+  for (const apply of [false, true]) {
+    await expect(reconcile(overwrite, apply)).rejects.toThrow("cannot replace a value containing a runtime secret binding");
+  }
+  await db.update(plugins).set({ status: "upgrade_pending" }).where(eq(plugins.id, installed.id));
+  for (const enabled of [false, true]) {
+    const desired = { ...base, plugins: { example: { pluginKey, enabled, config: { mode: `pending-${enabled}` } } } };
+    expect((await reconcile(desired, false)).differences).toEqual([
+      { kind: "plugin", key: "example", action: "update", fields: ["config"] },
+    ]);
+    await reconcile(desired);
+    expect((await db.select().from(plugins).where(eq(plugins.id, installed.id)))[0]?.status).toBe("upgrade_pending");
+  }
+  expect((await db.select().from(pluginConfig)
+    .where(and(eq(pluginConfig.pluginId, installed.id), eq(pluginConfig.companyId, companyId))))[0]?.configJson)
+    .toMatchObject({ nested });
+  await db.update(plugins).set({ status: "installed" }).where(eq(plugins.id, installed.id));
+  const resume = { ...base, plugins: { example: { pluginKey, enabled: true, config: { mode: "after-interruption" } } } };
+  expect((await reconcile(resume, false)).differences).toEqual([
+    { kind: "plugin", key: "example", action: "update", fields: ["enabled", "config"] },
+  ]);
+  await reconcile(resume);
+  expect((await db.select().from(plugins).where(eq(plugins.id, installed.id)))[0]?.status).toBe("ready");
+  expect((await reconcile(resume, false)).differences).toEqual([]);
+});
+
+it("persists the backup policy read by the backup worker without changing other general settings", async () => {
+  const service = instanceSettingsService(db);
+  const before = await service.getGeneral();
+  const backupRetention = { dailyDays: 14, weeklyWeeks: 4, monthlyMonths: 6 } as const;
+  const run = (apply: boolean) => reconcileDeployment(db, { version: 1, owner: "retention-fixture", companies: {} },
+    { descriptor: { ...descriptor, backupRetention }, config, apply, singleOwner: false });
+  expect((await run(false)).differences).toContainEqual({
+    kind: "instance", key: descriptor.instance, action: "update", fields: ["backupRetention"],
+  });
+  expect(await service.getGeneral()).toEqual(before);
+  await run(true);
+  expect(await service.getGeneral()).toEqual({ ...before, backupRetention });
+  expect((await run(false)).differences).toEqual([]);
 });

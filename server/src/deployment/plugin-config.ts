@@ -1,10 +1,10 @@
 import { looksLikeCredentialToken, type JsonSchema } from "@paperclipai/shared";
 import { SECRET_PAYLOAD_KEY_RE } from "../redaction.js";
-import { collectSecretRefPaths, readConfigValueAtPath } from "../services/json-schema-secret-refs.js";
+import { collectSecretRefPaths, parseSecretRefBindingObject, readConfigValueAtPath } from "../services/json-schema-secret-refs.js";
 import { validateInstanceConfig } from "../services/plugin-config-validator.js";
 
 export class MissingDeploymentPluginError extends Error {
-  static readonly remedy = "Install the plugin first (for bundled plugins, use PAPERCLIP_MANAGED_CONFIG.plugins.autoInstall), then retry.";
+  static readonly remedy = "Install the plugin first, or list the bundle in the managed config's plugins.autoInstall and start the server, then retry.";
 
   constructor(pluginKey: string) {
     super(`Declared plugin ${JSON.stringify(pluginKey)} is not installed. ${MissingDeploymentPluginError.remedy}`);
@@ -27,15 +27,30 @@ export function assertNonSecretPluginConfig(value: unknown): void {
   throw new Error("Declared plugin configuration must not contain credentials");
 }
 
+function containsRuntimeSecretBinding(value: unknown): boolean {
+  if (!value || typeof value !== "object") return false;
+  if (parseSecretRefBindingObject(value)) return true;
+  return Object.values(value).some(containsRuntimeSecretBinding);
+}
+
 export function validateDeclaredPluginConfig(
-  config: Record<string, unknown>, schema: JsonSchema, existing: Record<string, unknown> | undefined,
+  config: Record<string, unknown>, schema: JsonSchema | null | undefined, existing: Record<string, unknown> | undefined,
 ): void {
+  for (const field of Object.keys(config)) {
+    if (containsRuntimeSecretBinding(config[field])) throw new Error("Declared plugin configuration must not contain credentials");
+    if (containsRuntimeSecretBinding(existing?.[field])) {
+      throw new Error("Declared plugin configuration cannot replace a value containing a runtime secret binding");
+    }
+  }
   for (const path of collectSecretRefPaths(schema)) {
     if (readConfigValueAtPath(config, path) !== undefined) {
       throw new Error("Declared plugin configuration must not contain credentials");
     }
+    if (existing && Object.hasOwn(config, path.split(".", 1)[0]) && readConfigValueAtPath(existing, path) != null) {
+      throw new Error("Declared plugin configuration cannot replace a value containing a runtime secret binding");
+    }
   }
-  if (!validateInstanceConfig({ ...existing, ...config }, schema).valid) {
+  if (schema && !validateInstanceConfig({ ...existing, ...config }, schema).valid) {
     throw new Error("Declared plugin configuration does not match the installed plugin's instanceConfigSchema");
   }
 }

@@ -39,7 +39,7 @@ export async function deploymentCommand(command: "plan" | "apply" | "check", des
     await assertSameDeploymentDatabase(url, migrationUrl);
     await assertDeploymentSchemaCompatible(migrationUrl);
     if (apply) await applyPendingMigrations(migrationUrl);
-    else if ((await inspectMigrations(url)).status !== "upToDate") {
+    else if ((await inspectMigrations(migrationUrl)).status !== "upToDate") {
       throw new Error("Database requires migrations; plan and check never migrate");
     }
     db = createDb(url);

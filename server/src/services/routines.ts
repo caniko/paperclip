@@ -2947,7 +2947,7 @@ export function routineService(
           .update(routineTriggers)
           .set({
             label: patch.label === undefined ? existing.label : patch.label,
-            enabled: patch.enabled ?? existing.enabled,
+            enabled: patch.enabled,
             ...(patch.setupPending !== undefined ? { setupPending: patch.setupPending } : {}),
             ...(plan.restoredDelivery ? { lastWebhookDelivery: plan.restoredDelivery.value } : {}),
             ...(patch.archived !== undefined ? { archived: patch.archived } : {}),

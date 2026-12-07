@@ -93,6 +93,7 @@ export const deploymentManifestSchema = z.object({
           username: z.string().trim().min(1),
           remoteWorkspacePath: z.string().refine(p => p.startsWith("/") && !p.includes("\0")),
           knownHosts: z.string().trim().min(1), strictHostKeyChecking: z.literal(true),
+          useHostAuth: z.boolean().optional(),
           workspaceRealizationMode: z.enum(["copy", "in_place"]).optional(),
           filesystemOwnership: filesystemOwnershipSchema.optional(),
           capacity: environmentCapacitySchema.optional(),
