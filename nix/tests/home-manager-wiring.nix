@@ -231,6 +231,7 @@ assert lib.assertMsg (rejectsService {extraEnv."9BAD-NAME" = "invalid";}) "Paper
 assert lib.assertMsg (lib.all (name: rejectsService {extraEnv.${name} = "invalid";}) [
   "PORT"
   "PAPERCLIP_DECLARATIVE_MANAGED_CONFIG"
+  "PAPERCLIP_MIGRATION_PROMPT"
   "DATABASE_MIGRATION_URL"
   "AWS_SECRET_ACCESS_KEY"
   "AWS_SESSION_TOKEN"
@@ -246,11 +247,13 @@ assert lib.assertMsg (lib.all (path: rejectsValue path (-1)) [
   ["workspaceMaintenance" "compactionDelayHours"]
   ["retention" "skillVersionKeep"]
   ["gitRestorePoints" "terminalDelayDays"]
+  ["gitRestorePoints" "idleDays"]
 ]) "Paperclip accepted a negative maintenance, retention, or restore point value";
+assert lib.assertMsg (activates (home {services.paperclip.gitRestorePoints.idleDays = 0;})) "Paperclip rejected gitRestorePoints.idleDays = 0";
+assert lib.assertMsg (rejectsValue ["database" "backup" "intervalMinutes"] 10081) "Paperclip accepted database.backup.intervalMinutes above 10080";
 assert lib.assertMsg (lib.all (path: rejectsValue path 0) [
   ["database" "backup" "intervalMinutes"]
   ["gitRestorePoints" "retentionDays"]
-  ["gitRestorePoints" "idleDays"]
   ["retention" "skillVersionGraceMinutes"]
   ["retention" "nativeHarnessBackupDays"]
   ["retention" "taskDirectoryOrphanGraceDays"]

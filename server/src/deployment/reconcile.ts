@@ -20,7 +20,7 @@ import { stableJson } from "../services/managed-resource-drift.js";
 import { validateDeclaredAdapterConfig } from "./adapter-config.js";
 import { validateCron } from "../services/cron.js";
 import { bootstrapOperator } from "./bootstrap.js";
-import { DeploymentPolicyError, readCredential, type DeploymentDescriptor } from "./runtime.js";
+import { assertDeploymentIdentity, DeploymentPolicyError, readCredential, type DeploymentDescriptor } from "./runtime.js";
 import type { Config } from "../config.js";
 import { verifyLocalEncryptedMaterials } from "../secrets/local-encrypted-provider.js";
 import { mergeProjectWorkspaceRuntimeConfig } from "../services/project-workspace-runtime-config.js";
@@ -92,6 +92,7 @@ async function loadSkillMarkdown(fields: DeploymentManifest["skills"][string]["f
 
 export async function reconcileDeployment(db: Db, raw: unknown, options: {
   apply: boolean; descriptor: DeploymentDescriptor; config: Config; singleOwner: boolean;
+  provisionBundledPlugins?: () => Promise<void>;
 }) {
   let stage = "manifest";
   try {
@@ -139,10 +140,7 @@ export async function reconcileDeployment(db: Db, raw: unknown, options: {
     await tx.execute(sql`select pg_advisory_xact_lock(1735289201)`);
     if (options.apply) await tx.execute(sql`select set_config('paperclip.deployment_apply', 'on', true)`);
     const [identity] = await tx.select().from(instanceSettings).where(eq(instanceSettings.singletonKey, "deployment"));
-    if (identity && identity.general.instance !== options.descriptor.instance) throw new Error("Database belongs to another deployment instance");
-    if (options.singleOwner && identity?.general.owner && identity.general.owner !== m.owner) {
-      throw new Error("Deployment owner changed; an explicit ownership handoff is required");
-    }
+    assertDeploymentIdentity(identity?.general, options.descriptor.instance, options.singleOwner ? m.owner : undefined);
     stage = "encryption-check";
     // Validate historical and unmanaged local secrets too: the instance key is
     // shared, and a no-op declaration must not mask a broken restore/rotation.
@@ -156,8 +154,10 @@ export async function reconcileDeployment(db: Db, raw: unknown, options: {
     stage = "operator-preflight";
     const ledger = await tx.select().from(deploymentResources);
     if (options.singleOwner && ledger.some((binding) => binding.owner !== m.owner)) {
-      throw new Error("Deployment owner changed; an explicit ownership handoff is required");
+      throw new DeploymentPolicyError("ownerMismatch");
     }
+    // Provision only after identifying the database under the reconciliation lock.
+    await options.provisionBundledPlugins?.();
     const owned = ledger.filter((b) => b.owner === m.owner);
     if (options.apply && (Object.keys(m.projectWorkspaces).length || owned.some((b) => b.kind === "workspace"))) {
       await tx.execute(sql`lock table project_workspaces in share row exclusive mode`);
@@ -436,12 +436,9 @@ export async function reconcileDeployment(db: Db, raw: unknown, options: {
       const [installed] = await (options.apply ? query.for("update") : query);
       if (!installed || installed.status === "uninstalled") throw new MissingDeploymentPluginError(declaration.pluginKey);
       const { enabled, config } = declaration;
-      const transition = enabled === false && installed.status === "ready" ? "disable"
+      const transition = enabled === false && (installed.status === "ready" || installed.status === "error") ? "disable"
         : enabled === true && (installed.status === "installed" || installed.status === "disabled" || installed.status === "error") ? "load"
         : undefined;
-      if (enabled === false && installed.status === "error") {
-        throw new Error("Cannot disable an errored plugin; recover it or uninstall it first");
-      }
       const changed = transition ? ["enabled"] : [];
       const configCompanies: string[] = [];
       if (config !== undefined) {

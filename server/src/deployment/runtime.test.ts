@@ -1,3 +1,5 @@
+import { spawnSync } from "node:child_process";
+import { generateKeyPairSync } from "node:crypto";
 import { mkdirSync, mkdtempSync, realpathSync, writeFileSync, rmSync, symlinkSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -12,6 +14,11 @@ import { createLocalAgentJwt, verifyLocalAgentJwt } from "../agent-auth-jwt.js";
 
 const dirs: string[] = [];
 afterEach(() => dirs.splice(0).forEach((d) => rmSync(d, { recursive: true, force: true })));
+
+function privateKeyPem(type: "ed25519" | "x25519") {
+  const { privateKey } = type === "ed25519" ? generateKeyPairSync("ed25519") : generateKeyPairSync("x25519");
+  return privateKey.export({ type: "pkcs8", format: "pem" });
+}
 describe("declarative startup credentials", () => {
   it("reads multiline credentials literally without executing or exposing them", () => {
     const d = mkdtempSync(join(tmpdir(), "paperclip-credential-")); dirs.push(d);
@@ -61,23 +68,47 @@ describe("declarative startup credentials", () => {
       DATABASE_MIGRATION_URL: "disposable-migration-credential-fixture-at-least-32",
       PAPERCLIP_DECISION_SIGNING_SECRET: "disposable-decisionSigning-credential-fixture-at-least-32",
       PAPERCLIP_TOOL_ACTION_SIGNING_SECRET: "disposable-toolActionSigning-credential-fixture-at-least-32",
-      PAPERCLIP_AGENT_JWT_SECRET: "disposable-agentJwt-credential-fixture-at-least-32",
     });
+    expect(env).not.toHaveProperty("PAPERCLIP_AGENT_JWT_SECRET");
     chmodSync(serverCredentials.agentJwt, 0o644);
     expect(() => deploymentEnvironment(descriptor, {})).toThrow("publicly readable");
+  });
+
+  it("rejects a JWT secret shorter than 32 characters after trimming", () => {
+    const home = mkdtempSync(join(tmpdir(), "paperclip-jwt-preflight-")); dirs.push(home);
+    const agentJwt = join(home, "jwt");
+    const descriptor = { version: 1 as const, home, instance: "one", configFile: "/config.json",
+      credentialFiles: {}, serverCredentials: { agentJwt } };
+    writeFileSync(agentJwt, `  ${"a".repeat(31)}\n`, { mode: 0o600 });
+    expect(() => deploymentEnvironment(descriptor, {})).toThrow("Agent JWT signing secret must contain at least 32 characters");
+    writeFileSync(agentJwt, `  ${"a".repeat(32)}\n`);
+    expect(() => deploymentEnvironment(descriptor, {})).not.toThrow();
+  });
+
+  it("signs with the trimmed controller-only JWT secret without exposing it to a child", () => {
+    const home = mkdtempSync(join(tmpdir(), "paperclip-jwt-isolation-")); dirs.push(home);
+    const agentJwt = join(home, "jwt"), auth = join(home, "auth");
+    const secret = "dedicated-agent-jwt-secret-fixture";
+    writeFileSync(agentJwt, `  ${secret}\n`, { mode: 0o600 });
+    writeFileSync(auth, "authentication-secret-distinct-from-jwt", { mode: 0o600 });
+    const env = deploymentEnvironment({ version: 1, home, instance: "one", configFile: "/config.json",
+      credentialFiles: {}, serverCredentials: { agentJwt, auth } }, { PAPERCLIP_AGENT_JWT_SECRET: "ambient" });
+    const child = spawnSync(process.execPath, ["-e", "process.stdout.write(JSON.stringify(process.env))"],
+      { env, encoding: "utf8" });
+    expect(child.status).toBe(0);
+    expect(JSON.parse(child.stdout)).not.toHaveProperty("PAPERCLIP_AGENT_JWT_SECRET");
+    expect(child.stdout).not.toContain(secret);
     const tokenInputs = ["agent", "company", "codex_local", "run"] as const;
     try {
       vi.stubEnv("PAPERCLIP_DECLARATIVE", "true");
-      vi.stubEnv("BETTER_AUTH_SECRET", env.BETTER_AUTH_SECRET);
-      vi.stubEnv("PAPERCLIP_AGENT_JWT_SECRET", env.PAPERCLIP_AGENT_JWT_SECRET);
+      vi.stubEnv("BETTER_AUTH_SECRET", "ambient-auth-secret");
+      vi.stubEnv("PAPERCLIP_AGENT_JWT_SECRET", undefined);
       const dedicated = createLocalAgentJwt(...tokenInputs)!;
       expect(verifyLocalAgentJwt(dedicated)).toMatchObject({ sub: "agent" });
-      vi.stubEnv("PAPERCLIP_AGENT_JWT_SECRET", undefined);
+      vi.stubEnv("PAPERCLIP_DECLARATIVE", undefined);
       expect(verifyLocalAgentJwt(dedicated)).toBeNull();
-      const fallback = createLocalAgentJwt(...tokenInputs)!;
-      expect(verifyLocalAgentJwt(fallback)).toMatchObject({ sub: "agent" });
-      vi.stubEnv("PAPERCLIP_AGENT_JWT_SECRET", "");
-      expect(createLocalAgentJwt(...tokenInputs)).toBeNull();
+      vi.stubEnv("PAPERCLIP_AGENT_JWT_SECRET", secret);
+      expect(verifyLocalAgentJwt(dedicated)).toMatchObject({ sub: "agent" });
     } finally {
       vi.unstubAllEnvs();
     }
@@ -96,6 +127,7 @@ describe("declarative startup credentials", () => {
     for (const name of ["NODE_OPTIONS", "PAPERCLIP_MANAGED_CONFIG", "PAPERCLIP_DECLARATIVE_MANAGED_CONFIG",
       "PAPERCLIP_AGENT_JWT_SECRET", "MY_API_KEY_FILE", "LOGIN_SECRET_CUSTOM_SUFFIX", "AWS_SECRET_ACCESS_KEY",
       "AWS_ACCESS_KEY_ID", "AWS_SESSION_TOKEN", "DATABASE_URL", "DATABASE_URL_READONLY", "BETTER_AUTH_TRUSTED_ORIGINS",
+      "S3_ACCESS_KEY_ID", "GIT_CONFIG_ACCESS_KEYS", "ACCESS_KEY",
       "PORT", "HOST", "PAPERCLIP_BIND", "PAPERCLIP_BIND_HOST", "PAPERCLIP_PORT", "PAPERCLIP_WORKSPACE_API_KEY"]) {
       expect(deploymentDescriptorSchema.safeParse({ ...base, extraEnv: [name] }).success).toBe(false);
     }
@@ -167,17 +199,28 @@ describe("declarative startup credentials", () => {
   });
 
   it("keeps the Atlas M3 signing key path in controller policy, not the child environment", () => {
+    const home = mkdtempSync(join(tmpdir(), "paperclip-m3-key-")); dirs.push(home);
     const base = { version: 1 as const, home: "/var/lib/paperclip", instance: "one", configFile: "/config.json",
       credentialFiles: {}, serverCredentials: {} };
-    const policy = { admissions: [], m3AdmissionPrivateKeyFile: "/run/paperclip/m3-signing-key" };
+    const policy = { admissions: [], m3AdmissionPrivateKeyFile: join(home, "signing-key") };
     const inherited = { PAPERCLIP_M3_ADMISSION_PRIVATE_KEY_FILE: "/run/paperclip/alternate-key" };
     const descriptor = { ...base, executionProfile: "atlas-ssh" as const, atlasExecutionPolicy: policy };
     for (const bad of ["relative.pem", "/nix/store/signing-key"]) {
       expect(deploymentDescriptorSchema.safeParse({ ...descriptor, atlasExecutionPolicy: { ...policy, m3AdmissionPrivateKeyFile: bad } }).success)
         .toBe(false);
     }
+    const preflight = () => deploymentEnvironment(deploymentDescriptorSchema.parse(descriptor), inherited);
+    expect(preflight).toThrow("protected Ed25519 admission private key");
+    writeFileSync(policy.m3AdmissionPrivateKeyFile, "not a private key", { mode: 0o600 });
+    expect(preflight).toThrow("protected Ed25519 admission private key");
+    writeFileSync(policy.m3AdmissionPrivateKeyFile, privateKeyPem("x25519"));
+    expect(preflight).toThrow("protected Ed25519 admission private key");
+    writeFileSync(policy.m3AdmissionPrivateKeyFile, privateKeyPem("ed25519"));
+    chmodSync(policy.m3AdmissionPrivateKeyFile, 0o640);
+    expect(preflight).toThrow("protected Ed25519 admission private key");
+    chmodSync(policy.m3AdmissionPrivateKeyFile, 0o600);
     try {
-      expect(deploymentEnvironment(deploymentDescriptorSchema.parse(descriptor), inherited))
+      expect(preflight())
         .not.toHaveProperty("PAPERCLIP_M3_ADMISSION_PRIVATE_KEY_FILE");
       expect(atlasExecutionPolicy()?.m3AdmissionPrivateKeyFile).toBe(policy.m3AdmissionPrivateKeyFile);
       deploymentEnvironment({ ...descriptor, atlasExecutionPolicy: { admissions: [] } }, inherited);
@@ -305,6 +348,7 @@ describe("declarative startup credentials", () => {
         command: "/opt/m3/bin/m3", baseDir: home, provider: "codex", model: "vendor/model", allowedWorkspaceRoots: [alias],
       }] },
     });
+    writeFileSync(join(home, "signing-key"), privateKeyPem("ed25519"), { mode: 0o600 });
     try {
       deploymentEnvironment(descriptor, {});
       const admission = atlasExecutionPolicy()?.admissions[0];

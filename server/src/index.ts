@@ -102,7 +102,7 @@ import { embeddedPostgresOwnerPort } from "./embedded-postgres-owner.js";
 import { deliverExecutionStatuses } from "./services/execution-status-delivery.js";
 import { registerNativeRestartRecheck } from "./services/recovery/ownership-registry.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "./services/execution-recovery-resolution.js";
-import { reconcileDeploymentOnStartup } from "./deployment/startup.js";
+import { assertDeploymentDatabaseBeforeMigrations, reconcileDeploymentOnStartup } from "./deployment/startup.js";
 import { atlasExecutionPolicy, embeddedDeploymentIdentity } from "./deployment/runtime.js";
 import { acquireDeploymentLease, assertDeploymentSchemaCompatible, assertSameDeploymentDatabase } from "@paperclipai/db";
 import { deliverPendingPauseResumes } from "./services/issue-tree-resume.js";
@@ -549,6 +549,9 @@ async function startServerWithDatabaseTeardown(
       await releaseDeploymentLease?.(); releaseDeploymentLease = undefined;
       if (embeddedPostgresStartedByThisProcess) await (embeddedPostgresSupervisor?.shutdown() ?? embeddedPostgres?.stop());
     };
+    const preflightDb = createDb(url);
+    try { await assertDeploymentDatabaseBeforeMigrations(preflightDb); }
+    finally { await endDatabaseClient(preflightDb, 5); }
   };
   let startupDbInfo:
     | { mode: "external-postgres"; connectionString: string }

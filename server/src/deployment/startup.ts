@@ -1,20 +1,49 @@
 import { mkdir, open, rename, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
-import type { Db } from "@paperclipai/db";
+import { deploymentResources, instanceSettings, type Db } from "@paperclipai/db";
+import { deploymentManifestSchema } from "@paperclipai/shared";
+import { eq, ne, sql } from "drizzle-orm";
 import type { Config } from "../config.js";
 import type { BundledPluginStartup } from "../app.js";
-import { loadDeploymentDescriptor, readJson } from "./runtime.js";
+import { assertDeploymentIdentity, DeploymentPolicyError, loadDeploymentDescriptor, readJson } from "./runtime.js";
 
-export async function reconcileDeploymentOnStartup(db: Db, config: Config, bundles: BundledPluginStartup) {
+function readStartupDeclaration() {
   const file = process.env.PAPERCLIP_DEPLOYMENT_FILE;
   if (!file) throw new Error("Declarative startup requires a deployment descriptor");
-  const { reconcileDeployment } = await import("./reconcile.js");
   const descriptor = loadDeploymentDescriptor(file);
   const manifest = descriptor.manifestFile ? readJson(descriptor.manifestFile)
     : { version: 1, owner: descriptor.instance, companies: {} };
-  await bundles.ensureManifests();
-  const result = await reconcileDeployment(db, manifest, { apply: true, descriptor, config, singleOwner: true });
+  return { descriptor, manifest };
+}
+
+/** Under the startup lease, refuse a foreign database even if it would otherwise be migrated. */
+export async function assertDeploymentDatabaseBeforeMigrations(db: Db) {
+  const { descriptor, manifest } = readStartupDeclaration();
+  const { owner } = deploymentManifestSchema.parse(manifest);
+  const [tables] = await db.execute<{ identity: boolean; ledger: boolean }>(sql`
+    select to_regclass('instance_settings') is not null as identity,
+           to_regclass('deployment_resources') is not null as ledger
+  `);
+  if (tables?.identity) {
+    const [identity] = await db.select({ general: instanceSettings.general }).from(instanceSettings)
+      .where(eq(instanceSettings.singletonKey, "deployment"));
+    assertDeploymentIdentity(identity?.general, descriptor.instance, owner);
+  }
+  if (tables?.ledger) {
+    const [foreign] = await db.select({ owner: deploymentResources.owner }).from(deploymentResources)
+      .where(ne(deploymentResources.owner, owner)).limit(1);
+    if (foreign) throw new DeploymentPolicyError("ownerMismatch");
+  }
+}
+
+export async function reconcileDeploymentOnStartup(db: Db, config: Config, bundles: BundledPluginStartup) {
+  const { reconcileDeployment } = await import("./reconcile.js");
+  const { descriptor, manifest } = readStartupDeclaration();
+  const result = await reconcileDeployment(db, manifest, {
+    apply: true, descriptor, config, singleOwner: true,
+    provisionBundledPlugins: () => bundles.ensureManifests(),
+  });
   await publishDeploymentBindings(descriptor, result);
   // Reconciliation has verified the explicitly provisioned key against the
   // local encrypted materials. A generated fallback is not a durability signal.

@@ -1025,6 +1025,14 @@ it("requires installed plugins and updates only declared non-secret settings for
   for (const apply of [false, true]) {
     await expect(reconcile(overwrite, apply)).rejects.toThrow("cannot replace a value containing a runtime secret binding");
   }
+  await db.update(plugins).set({ status: "error", lastError: "fixture worker failed" }).where(eq(plugins.id, installed.id));
+  const disableErrored = { ...base, plugins: { example: { pluginKey, enabled: false } } };
+  expect((await reconcile(disableErrored, false)).differences).toEqual([
+    { kind: "plugin", key: "example", action: "update", fields: ["enabled"] },
+  ]);
+  await reconcile(disableErrored);
+  expect((await db.select().from(plugins).where(eq(plugins.id, installed.id)))[0]?.status).toBe("disabled");
+  expect((await reconcile(disableErrored)).differences).toEqual([]);
   await db.update(plugins).set({ status: "upgrade_pending" }).where(eq(plugins.id, installed.id));
   for (const enabled of [false, true]) {
     const desired = { ...base, plugins: { example: { pluginKey, enabled, config: { mode: `pending-${enabled}` } } } };

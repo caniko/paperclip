@@ -84,6 +84,7 @@
     "PAPERCLIP_AUTH_BASE_URL_MODE"
     "PAPERCLIP_AUTH_DISABLE_SIGN_UP"
     "PAPERCLIP_MIGRATION_AUTO_APPLY"
+    "PAPERCLIP_MIGRATION_PROMPT"
     "DATABASE_URL"
     "DATABASE_MIGRATION_URL"
     "BETTER_AUTH_URL"
@@ -252,7 +253,7 @@ in {
       migrationUrlFile = optional runtimePath "Protected runtime file holding a separate PostgreSQL migration URL.";
       backup = group {
         enabled = option types.bool true "Enable PostgreSQL backups.";
-        intervalMinutes = option types.ints.positive 60 "Minutes between PostgreSQL backups.";
+        intervalMinutes = option (types.ints.between 1 10080) 60 "Minutes between PostgreSQL backups (1-10080).";
         retention = optional (types.submodule {
           options = {
             dailyDays = option (types.enum [3 7 14]) 7 "Days of daily backups to retain.";
@@ -301,7 +302,7 @@ in {
       enabled = optional types.bool "Override whether Git restore points are created.";
       retentionDays = optional types.ints.positive "Days to retain Git restore points.";
       terminalDelayDays = optional types.ints.unsigned "Days to wait after a task reaches a terminal state before creating a restore point.";
-      idleDays = optional types.ints.positive "Idle days before creating a restore point.";
+      idleDays = optional types.ints.unsigned "Idle days before creating a restore point (0 disables idle-triggered restore points).";
     } "Git restore point settings.";
     workspaceMaintenance = group {
       reaperCooldownDays = optional types.ints.unsigned "Cooldown in days before reaping a workspace.";

@@ -18,6 +18,9 @@ import {
   companyMemberships,
   companySecretVersions,
   createDb,
+  deploymentResources,
+  instanceSettings,
+  plugins,
   closeRegisteredClients,
   ensurePostgresDatabase,
   runDatabaseBackup,
@@ -172,6 +175,37 @@ afterAll(async () => {
   await database?.cleanup();
   rmSync(bundle.root, { recursive: true, force: true });
   rmSync(root, { recursive: true, force: true });
+});
+
+it.each([
+  { instance: "another-instance", owner: "entry-owner", ledgerOwner: undefined, error: "Database belongs to another deployment instance" },
+  { instance: "entry", owner: "another-owner", ledgerOwner: undefined, error: "explicit ownership handoff is required" },
+  { instance: "entry", owner: undefined, ledgerOwner: "previous-owner", error: "explicit ownership handoff is required" },
+])("refuses a foreign deployment before provisioning bundles ($instance, $owner, $ledgerOwner)", async ({ instance, owner, ledgerOwner, error }) => {
+  const db = createDb(database.connectionString);
+  const config = loadConfig(paperclipConfigSchema.parse(JSON.parse(readFileSync(join(root, "config.json"), "utf8"))));
+  const bundles = prepareBundledPluginStartup(db, { managedPluginAutoInstall: ["fixture"], bundledPluginCatalogRoot: bundle.root });
+  const [identity] = await db.select().from(instanceSettings).where(eq(instanceSettings.singletonKey, "deployment"));
+  if (identity) throw new Error("Fixture requires a database not yet provisioned by this launcher");
+  await db.insert(instanceSettings).values({ singletonKey: "deployment", general: { instance, owner } });
+  if (ledgerOwner) {
+    await db.insert(deploymentResources).values({ owner: ledgerOwner, kind: "company", key: "foreign", resourceId: adoptedCompanyId, fields: {} });
+  }
+  vi.stubEnv("PAPERCLIP_DEPLOYMENT_FILE", descriptorFile);
+  try {
+    await expect(reconcileDeploymentOnStartup(db, config, bundles)).rejects.toThrow(error);
+    expect(await db.select().from(plugins).where(eq(plugins.pluginKey, bundle.manifest.id))).toEqual([]);
+    if (instance !== "entry") {
+      const failed = await command("serve");
+      expect(failed.code).toBe(1);
+      expect(failed.stderr).toContain(error);
+      expect(await db.select().from(plugins).where(eq(plugins.pluginKey, bundle.manifest.id))).toEqual([]);
+    }
+  } finally {
+    vi.unstubAllEnvs();
+    await db.delete(instanceSettings).where(eq(instanceSettings.singletonKey, "deployment"));
+    if (ledgerOwner) await db.delete(deploymentResources).where(eq(deploymentResources.owner, ledgerOwner));
+  }
 });
 
 it("runs the real launcher, authenticates, plans read-only and fences online apply", async () => {

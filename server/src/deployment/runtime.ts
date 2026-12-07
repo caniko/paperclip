@@ -1,3 +1,4 @@
+import { createPrivateKey } from "node:crypto";
 import { readFileSync, realpathSync, statSync } from "node:fs";
 import { isAbsolute, normalize } from "node:path";
 import { z } from "zod";
@@ -91,7 +92,8 @@ const explicitOperationalEnvironment = /^(?:PAPERCLIP_(?:SERVER_METRICS|AUTH_RAT
 const nonSecretAwsEnvironment = ["PAPERCLIP_SECRETS_AWS_DEPLOYMENT_ID", "PAPERCLIP_SECRETS_AWS_KMS_KEY_ID", "AWS_REGION"];
 const reservedEnvironment = /^(?:PORT$|HOST$|PAPERCLIP_BIND|PAPERCLIP_PORT$|PAPERCLIP_(?:DECLARATIVE_)?MANAGED_CONFIG$|DATABASE_URL|BETTER_AUTH_|AWS_(?:ACCESS_KEY_ID|SECRET_ACCESS_KEY|SESSION_TOKEN)(?:_|$))/i;
 const secretEnvironment = (name: string) => SECRET_PAYLOAD_KEY_RE.test(name.replace(/[_-](?:FILE|PATH)$/i, ""))
-  || /(?:^|_)(?:PASSWORD|PASSWD|SECRET|TOKEN|CREDENTIALS?|API_KEY|PRIVATE_KEY|JWT)(?:_|$)/i.test(name);
+  || /SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_KEY|API_KEY|ACCESS_KEY|CREDENTIAL/i.test(name)
+  || /(?:^|_)JWT(?:_|$)/i.test(name);
 const explicitEnvironmentName = z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/).refine(name =>
   !reservedEnvironment.test(name) && (nonSecretAwsEnvironment.includes(name) || (!secretEnvironment(name)
     && (inheritedEnvironment.includes(name) || explicitOperationalEnvironment.test(name)
@@ -153,6 +155,10 @@ const publicDeploymentErrors = {
   archivedSchedule: "Cannot reconcile an archived schedule trigger; restore it before declaring it",
   pinnedAtlasSkills: "Declared skills are unsupported for pinned Atlas agents",
   missingM3SigningKey: "Pinned M3 admissions require m3AdmissionPrivateKeyFile",
+  invalidM3SigningKey: "Pinned M3 could not read a protected Ed25519 admission private key file",
+  shortAgentJwt: "Agent JWT signing secret must contain at least 32 characters",
+  instanceMismatch: "Database belongs to another deployment instance",
+  ownerMismatch: "Deployment owner changed; an explicit ownership handoff is required",
 } as const;
 
 export class DeploymentPolicyError extends Error {
@@ -161,7 +167,14 @@ export class DeploymentPolicyError extends Error {
   }
 }
 
-let serverCredentials: Partial<Record<"auth" | "oidc" | "database" | "migration", string>> = {};
+export function assertDeploymentIdentity(
+  general: Record<string, unknown> | undefined, instance: string, owner: string | undefined,
+) {
+  if (general && general.instance !== instance) throw new DeploymentPolicyError("instanceMismatch");
+  if (owner !== undefined && general?.owner && general.owner !== owner) throw new DeploymentPolicyError("ownerMismatch");
+}
+
+let serverCredentials: Partial<Record<"auth" | "oidc" | "database" | "migration" | "agentJwt", string>> = {};
 export function deploymentServerCredential(name: keyof typeof serverCredentials) {
   return process.env.PAPERCLIP_DECLARATIVE === "true" ? serverCredentials[name] : undefined;
 }
@@ -264,12 +277,16 @@ export function deploymentEnvironment(d: DeploymentDescriptor, inherited: NodeJS
     if (file) serverCredentials[name] = readCredential(file).trimEnd();
   }
   if (serverCredentials.auth && serverCredentials.auth.length < 32) throw new Error("Authentication signing secret must contain at least 32 characters");
+  if (d.serverCredentials.agentJwt) {
+    const secret = readCredential(d.serverCredentials.agentJwt).trim();
+    if (secret.length < 32) throw new DeploymentPolicyError("shortAgentJwt");
+    serverCredentials.agentJwt = secret;
+  }
   if (serverCredentials.database) env.DATABASE_URL = serverCredentials.database;
   if (serverCredentials.migration) env.DATABASE_MIGRATION_URL = serverCredentials.migration;
   for (const [name, variable] of [
     ["decisionSigning", "PAPERCLIP_DECISION_SIGNING_SECRET"],
     ["toolActionSigning", "PAPERCLIP_TOOL_ACTION_SIGNING_SECRET"],
-    ["agentJwt", "PAPERCLIP_AGENT_JWT_SECRET"],
   ] as const) {
     const file = d.serverCredentials[name];
     if (file) env[variable] = readCredential(file).trimEnd();
@@ -279,6 +296,13 @@ export function deploymentEnvironment(d: DeploymentDescriptor, inherited: NodeJS
     env.PAPERCLIP_SECRETS_MASTER_KEY_FILE = d.serverCredentials.encryption;
   }
   const m3AdmissionPrivateKeyFile = d.atlasExecutionPolicy?.m3AdmissionPrivateKeyFile;
+  if (m3AdmissionPrivateKeyFile) {
+    try {
+      if (createPrivateKey(readCredential(m3AdmissionPrivateKeyFile, true)).asymmetricKeyType !== "ed25519") throw new Error();
+    } catch {
+      throw new DeploymentPolicyError("invalidM3SigningKey");
+    }
+  }
   atlasDeployment = d.executionProfile === "atlas-ssh" ? Object.freeze({
     home: d.home,
     admissions: Object.freeze(d.atlasExecutionPolicy!.admissions.map((binding) => isAtlasT3CodeAdmission(binding)
