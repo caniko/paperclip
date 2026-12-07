@@ -375,5 +375,35 @@ describe("declarative plugin config references and dynamic properties", () => {
       unmarkedDiscriminatorSchema,
       { selector: { type: "secret_ref", secretId }, value: "previous" },
     )).not.toThrow();
+
+    // When a union branch itself is wrapped (marked secret-ref), originalAjv
+    // validates descendants without projecting child bindings, so an object
+    // const on a marked child matches the raw stored binding and keeps the
+    // secret-bearing branch eligible.
+    const wrappedBranchSchema = {
+      type: "object",
+      oneOf: [
+        {
+          format: "secret-ref",
+          properties: {
+            selector: { format: "secret-ref", const: { type: "secret_ref", secretId } },
+            value: { type: "string" },
+          },
+          required: ["selector", "value"],
+        },
+        {
+          properties: {
+            selector: { const: "plain-selector" },
+            value: { type: "string" },
+          },
+          required: ["selector", "value"],
+        },
+      ],
+    };
+    expect(() => validateDeclaredPluginConfig(
+      { value: "literal-secret" },
+      wrappedBranchSchema,
+      { selector: { type: "secret_ref", secretId }, value: "previous" },
+    )).toThrow("must not contain credentials");
   });
 });

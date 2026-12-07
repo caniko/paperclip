@@ -53,25 +53,29 @@ function jsonSchemaEqual(a: unknown, b: unknown): boolean {
 }
 
 function branchExcludedByDiscriminant(
-  root: JsonSchema, schema: unknown, value: unknown, seen = new Set<JsonSchema>(),
+  root: JsonSchema, schema: unknown, value: unknown, seen = new Set<JsonSchema>(), insideWrapper = false,
 ): boolean {
   if (!isSchemaObject(schema) || !isSchemaObject(value) || seen.has(schema)) return false;
   seen.add(schema);
   try {
     const resourceRoot = isSchemaResourceId(schema.$id) ? schema : root;
+    // Once a branch (or enclosing node) is wrapped by paperclipSecretRef,
+    // originalAjv validates its non-binding descendants without projecting
+    // child secret_ref bindings.
+    const wrapped = insideWrapper || schemaMarksSecretRef(schema, resourceRoot);
     if (Object.hasOwn(schema, "$ref")) {
       const resolved = resolveLocalSchemaRef(resourceRoot, schema.$ref);
-      if (resolved && isSchemaObject(resolved.target) && branchExcludedByDiscriminant(resolved.resourceRoot, resolved.target, value, seen)) {
+      if (resolved && isSchemaObject(resolved.target) && branchExcludedByDiscriminant(resolved.resourceRoot, resolved.target, value, seen, wrapped)) {
         return true;
       }
     }
-    if (Array.isArray(schema.allOf) && schema.allOf.some((branch) => branchExcludedByDiscriminant(resourceRoot, branch, value, seen))) {
+    if (Array.isArray(schema.allOf) && schema.allOf.some((branch) => branchExcludedByDiscriminant(resourceRoot, branch, value, seen, wrapped))) {
       return true;
     }
     if (isSchemaObject(schema.properties)) {
       for (const [key, propSchema] of Object.entries(schema.properties)) {
         if (!Object.hasOwn(value, key) || !isSchemaObject(propSchema)) continue;
-        const effective = schemaMarksSecretRef(propSchema, resourceRoot)
+        const effective = !wrapped && schemaMarksSecretRef(propSchema, resourceRoot)
           ? projectSecretRefValidatorValue(value[key])
           : value[key];
         if (Object.hasOwn(propSchema, "const") && !jsonSchemaEqual(propSchema.const, effective)) return true;
