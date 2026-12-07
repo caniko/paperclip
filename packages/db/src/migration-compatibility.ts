@@ -32,9 +32,9 @@ const historicalMigrationHashes = new Map([
   ["0466_drop_project_environment.sql", "07ca1c666c6471fdb9ce7a0a5fb31bf1a074138466fa8daae50b53199b8e0d7c"],
   ["0467_fair_human_torch.sql", "50ce0eb2567570b098bea1de92fe6a220d139e4ba83438195fbbad1be51e31a1"],
   // Fork, formerly numbered 0423, 0425 and 0426 at a3b7f9fadaf5fe4408f55df966b3c38b55b11c73.
-  ["0505_sweet_titanium_man.sql", "ac20d3f6626b23aaf07e7bc7f6502bbcd728a2808d4b4adb56b2116bb30e6412"],
-  ["0507_deployment_environments.sql", "b435bb7c9cea086298a29e8a933f281d8f39e2cb0ca9cde4158151a468ff6ef7"],
-  ["0508_deployment_budget_guard.sql", "7f825c303b1d7d57fd5c4104cd35a747df6f6cae29ab57fac467aad63b872b94"],
+  ["0521_sweet_titanium_man.sql", "ac20d3f6626b23aaf07e7bc7f6502bbcd728a2808d4b4adb56b2116bb30e6412"],
+  ["0523_deployment_environments.sql", "b435bb7c9cea086298a29e8a933f281d8f39e2cb0ca9cde4158151a468ff6ef7"],
+  ["0524_deployment_budget_guard.sql", "7f825c303b1d7d57fd5c4104cd35a747df6f6cae29ab57fac467aad63b872b94"],
 ]);
 
 export type MigrationCompatibility = "online_compatible" | "requires_staging" | "unknown";

@@ -290,11 +290,13 @@ async function startNetworkAllowlistProxy(
       clientSocket.pipe(upstream);
     });
     upstream.on("error", () => clientSocket.destroy());
+    clientSocket.on("error", () => upstream.destroy());
     clientSocket.on("close", () => upstream.destroy());
   });
   const sockets = new Set<net.Socket>();
   server.on("connection", (socket) => {
     sockets.add(socket);
+    socket.on("error", () => socket.destroy());
     socket.on("close", () => sockets.delete(socket));
   });
   await new Promise<void>((resolve, reject) => {
@@ -409,6 +411,7 @@ export async function buildLocalProcessSandboxSpawnTarget(input: {
       represented.add(normalized);
       created.add(normalized);
     };
+    for (const systemPath of SYSTEM_READ_PATHS) await mount(systemPath, "ro");
     for (const [systemPath, fallbackTarget] of TOP_LEVEL_SYSTEM_PATH_FALLBACKS) {
       const normalized = normalizeAbsolutePath(systemPath, "Sandbox path");
       let stat: Awaited<ReturnType<typeof fs.lstat>> | null = null;
@@ -428,7 +431,6 @@ export async function buildLocalProcessSandboxSpawnTarget(input: {
       }
       addSymlink(normalized, fallbackTarget);
     }
-    for (const systemPath of SYSTEM_READ_PATHS) await mount(systemPath, "ro");
     for (const executablePath of await executableReadPaths(input.executable)) await mount(executablePath, "ro");
     if (networkScope === "allowlist") {
       for (const nodePath of await executableReadPaths(process.execPath)) await mount(nodePath, "ro");

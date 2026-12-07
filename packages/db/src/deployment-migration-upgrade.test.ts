@@ -21,7 +21,7 @@ import {
 type TestSql = ReturnType<typeof connectPostgres>;
 type JournalEntry = { idx: number; version: string; when: number; tag: string; breakpoints: boolean };
 type Journal = { version: string; dialect: string; entries: JournalEntry[] };
-const nativeFile = "0505_sweet_titanium_man.sql";
+const nativeFile = "0521_sweet_titanium_man.sql";
 const nativeHash = "ac20d3f6626b23aaf07e7bc7f6502bbcd728a2808d4b4adb56b2116bb30e6412";
 // Authentic entry and SQL from 843bb5b, whose upstream prefix through 0288 is unchanged.
 const oldEntry: JournalEntry = {
@@ -232,7 +232,7 @@ function upgradedRows(before: Awaited<ReturnType<typeof preservedRows>>) {
                   harness_verified_at: null,
                   harness_verified_digest: null,
                 }
-              : { budget_owner_user_id: null, default_decision_owner_user_id: null }),
+              : { agent_identity_policy: null, budget_owner_user_id: null, default_decision_owner_user_id: null }),
           }
         : index === 5
           ? { ...row, ai_session_epoch: 0, owner_agent_id: null, owner_plugin_id: null, owner_project_id: null, system_purpose: null }
@@ -288,13 +288,19 @@ describePostgres("deployment migration upgrade from authentic native history", (
         await applyPendingMigrations(url);
         const afterHistory = await readHistory(sql);
         expect(afterHistory.slice(0, beforeHistory.length)).toEqual(beforeHistory);
-        const appended = await Promise.all(
-          pendingFiles.map(async (file, index) => ({
+        // The journal can contain out-of-order timestamps. Only appended rows
+        // receive a strictly increasing timestamp; existing rows stay intact.
+        let latestCreatedAt = Math.max(...beforeHistory.map((entry) => Number(entry.created_at)));
+        const appended = await Promise.all(pendingFiles.map(async (file, index) => {
+          const journalTime = journal.entries.find((entry) => `${entry.tag}.sql` === file)!.when;
+          latestCreatedAt = Math.max(journalTime, latestCreatedAt + 1);
+          const created_at = String(latestCreatedAt);
+          return {
             id: beforeHistory.at(-1)!.id + index + 1,
             hash: sha256(await readFile(migrationUrl(file))),
-            created_at: String(journal.entries.find((entry) => `${entry.tag}.sql` === file)!.when),
-          })),
-        );
+            created_at,
+          };
+        }));
         expect(afterHistory.slice(beforeHistory.length)).toEqual(appended);
         expect(afterHistory.filter((entry) => entry.hash === nativeHash)).toEqual(
           beforeHistory.filter((entry) => entry.hash === nativeHash),
