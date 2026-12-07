@@ -34,20 +34,31 @@ export function isSchemaObject(value: unknown): value is Record<string, unknown>
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-export function resolveLocalSchemaRef(root: Record<string, unknown>, ref: unknown) {
+export type ResolvedLocalSchemaRef = {
+  target: boolean | Record<string, unknown>;
+  resourceRoot: Record<string, unknown>;
+};
+
+export function resolveLocalSchemaRef(
+  root: Record<string, unknown>, ref: unknown,
+): ResolvedLocalSchemaRef | undefined {
   if (typeof ref !== "string" || !ref.startsWith("#")) return undefined;
   let pointer: string;
   try { pointer = decodeURIComponent(ref.slice(1)); }
   catch { return undefined; }
-  if (pointer === "") return root;
+  if (pointer === "") return { target: root, resourceRoot: root };
   if (!pointer.startsWith("/") || /~(?![01])/.test(pointer)) return undefined;
   let target: unknown = root;
+  let resourceRoot: Record<string, unknown> = root;
   for (const token of pointer.slice(1).split("/")) {
     const key = token.replaceAll("~1", "/").replaceAll("~0", "~");
     if (!target || typeof target !== "object" || !Object.hasOwn(target, key)) return undefined;
     target = (target as Record<string, unknown>)[key];
+    if (isSchemaObject(target) && typeof target.$id === "string" && target.$id.trim().length > 0) {
+      resourceRoot = target;
+    }
   }
-  return typeof target === "boolean" || isSchemaObject(target) ? target : undefined;
+  return typeof target === "boolean" || isSchemaObject(target) ? { target, resourceRoot } : undefined;
 }
 
 export function collectSecretRefPaths(

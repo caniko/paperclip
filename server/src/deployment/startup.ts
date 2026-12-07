@@ -49,16 +49,16 @@ async function checkDeploymentNamespace(db: Db, instance: string, owner: string)
       select current_schema() as schema, to_regclass('instance_settings') as identity,
              to_regclass('deployment_resources') as ledger, to_regclass('companies') as companies
     ), journals as (
-      select c.oid, c.relowner, n.nspname as schema
+      select c.oid, c.relowner, c.relkind, n.nspname as schema
         from pg_class c join pg_namespace n on n.oid = c.relnamespace
-       where c.relname = '__drizzle_migrations' and c.relkind = 'r'
+       where c.relname = '__drizzle_migrations'
     )
     select identity::oid::text, ledger::oid::text,
            jsonb_build_array(schema, current_schemas(false), companies::oid,
              to_regclass('__drizzle_migrations')::oid, (select array_agg(oid order by oid) from journals)
            )::text as namespace,
-           (select count(*) <= 1 and coalesce(bool_and(
-             coalesce((j.schema = d.schema or (j.schema = 'drizzle' and d.schema = 'public'))
+           coalesce(d.schema = 'public', false) and (select count(*) <= 1 and coalesce(bool_and(
+             coalesce(j.relkind = 'r' and j.schema in ('public', 'drizzle')
                and (d.companies is not null or d.identity is not null or d.ledger is not null)
                and not exists (
                  select 1 from pg_class c join pg_namespace n on n.oid = c.relnamespace

@@ -89,8 +89,9 @@ export function ensureAgentJwtSecret(configPath?: string): { secret: string; cre
   if (!existingFile) {
     writeAgentJwtEnv(secret, envFilePath);
   }
-  // dotenv will not replace a short value already loaded into this process.
-  if (process.env[JWT_SECRET_ENV_KEY] !== undefined) process.env[JWT_SECRET_ENV_KEY] = secret;
+  // dotenv will not replace a short value already loaded into this process,
+  // and loadedEnvFiles caches an existing .env even when JWT was absent.
+  process.env[JWT_SECRET_ENV_KEY] = secret;
 
   return { secret, created };
 }

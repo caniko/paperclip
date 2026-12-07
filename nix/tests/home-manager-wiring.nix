@@ -319,13 +319,20 @@ assert lib.assertMsg (lib.all (plugins: rejectsManifest ((pluginManifest pluginC
   {example = "not-a-plugin-object";}
   {example = {pluginKey = "fixture.deployment-plugin"; apiKey = "not-for-store";};}
   {example = {pluginKey = ./home-manager-wiring.nix;};}
+  {example = {pluginKey = "fixture.deployment-plugin"; enabled = {token = "not-for-store";};};}
+  {example = {pluginKey = "gho_0123456789abcdef";};}
+  {example = {pluginKey = "fixture.deployment-plugin"; config = "not-an-attrset";};}
 ]) "A Paperclip Home Manager manifest serialized malformed plugins";
 assert lib.assertMsg (lib.all rejectsManagedEnvironments [
   [{name = "sbx"; provider = "sandbox-provider"; config.apiKey = "not-for-store";}]
   [{name = "sbx"; provider = "sandbox-provider"; config.authorization = "opaque-value";}]
   [{name = "sbx"; provider = "sandbox-provider"; config.fixturePath = ./home-manager-wiring.nix;}]
+  [{name = "sbx"; provider = "sandbox-provider"; description = "gho_0123456789abcdef";}]
+  [{name = "sbx"; provider = {secret = "not-for-store";};}]
   [{name = "sbx"; provider = "sandbox-provider"; apiKey = "not-for-store";}]
   [{name = "plug"; driver = "plugin"; pluginKey = "p"; driverKey = "d"; secret = "not-for-store";}]
+  [{name = "plug"; driver = "plugin"; pluginKey = "p"; driverKey = "d"; instanceDefault = {token = "not-for-store";};}]
+  [{name = "plug"; driver = "plugin"; pluginKey = "p"; driverKey = "d"; description = "https://operator:fixture@example.test/";}]
   [{name = "plug"; driver = "plugin"; pluginKey = "p"; driverKey = "d"; driverConfig.fixturePath = ./home-manager-wiring.nix;}]
   [{name = "sbx"; provider = "sandbox-provider"; driverConfig.region = "test";}]
   [{name = "plug"; driver = "plugin"; pluginKey = "p"; driverKey = "d"; config.region = "test";}]

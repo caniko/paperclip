@@ -329,6 +329,47 @@ it.each([false, true])("refuses an off-path foreign journal with matching role s
   }
 }, 60_000);
 
+it("refuses a non-public deployment namespace and a partitioned migration journal before writes", async () => {
+  const db = createDb(database.connectionString);
+  const appFile = join(root, "database");
+  const migrationFile = join(root, "migration");
+
+  const nonPublic = new URL(database.connectionString);
+  nonPublic.searchParams.set("search_path", "isolated_ns");
+  await db.execute(sql`create schema isolated_ns`);
+  try {
+    await db.execute(sql`create table isolated_ns.companies (id uuid primary key)`);
+    await db.execute(sql`alter table drizzle.__drizzle_migrations set schema isolated_ns`);
+    writeFileSync(appFile, nonPublic.toString());
+    writeFileSync(migrationFile, nonPublic.toString());
+    const failed = await command("apply");
+    expect(failed.code).toBe(1);
+    expect(failed.stderr).toContain("at most one migration journal, belonging to the deployment schema");
+  } finally {
+    writeFileSync(appFile, database.connectionString);
+    writeFileSync(migrationFile, database.connectionString);
+    if (await db.execute(sql`select to_regclass('isolated_ns.__drizzle_migrations') as journal`).then(rows => rows[0].journal)) {
+      await db.execute(sql`alter table isolated_ns.__drizzle_migrations set schema drizzle`);
+    }
+    await db.execute(sql`drop schema if exists isolated_ns cascade`);
+  }
+
+  const savedRows = [...await db.execute(sql`select hash, created_at from drizzle.__drizzle_migrations order by id`)];
+  try {
+    await db.execute(sql`drop table drizzle.__drizzle_migrations`);
+    await db.execute(sql`create table drizzle.__drizzle_migrations (id int not null, hash text not null, created_at bigint) partition by range (id)`);
+    const partitioned = await command("apply");
+    expect(partitioned.code).toBe(1);
+    expect(partitioned.stderr).toContain("at most one migration journal, belonging to the deployment schema");
+  } finally {
+    await db.execute(sql`drop table if exists drizzle.__drizzle_migrations`);
+    await db.execute(sql`create table drizzle.__drizzle_migrations (id serial primary key, hash text not null, created_at bigint)`);
+    for (const row of savedRows) {
+      await db.execute(sql`insert into drizzle.__drizzle_migrations (hash, created_at) values (${row.hash}, ${row.created_at})`);
+    }
+  }
+}, 60_000);
+
 it.each([
   ["plan", "v"],
   ["check", "plugins"],

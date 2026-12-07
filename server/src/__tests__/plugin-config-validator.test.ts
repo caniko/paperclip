@@ -117,6 +117,49 @@ describe("validateInstanceConfig secret-ref array items", () => {
       errors: [{ field: "/child/signing", message: "must be string" }],
     });
   });
+
+  it("keeps secret_ref binding acceptance branch-local across mode-discriminated oneOf/anyOf refs", () => {
+    const discriminated = {
+      type: "object",
+      definitions: {
+        plainVariant: {
+          type: "object",
+          properties: { mode: { const: "plain" }, value: { type: "string" } },
+          required: ["mode", "value"],
+          additionalProperties: false,
+        },
+        secretVariant: {
+          type: "object",
+          properties: { mode: { const: "secret" }, value: { type: "string", format: "secret-ref" } },
+          required: ["mode", "value"],
+          additionalProperties: false,
+        },
+      },
+      oneOf: [{ $ref: "#/definitions/plainVariant" }, { $ref: "#/definitions/secretVariant" }],
+    } as unknown as JsonSchema;
+    expect(validateInstanceConfig({ mode: "secret", value: binding }, discriminated)).toEqual({ valid: true });
+    expect(validateInstanceConfig({ mode: "plain", value: "ordinary-text" }, discriminated)).toEqual({ valid: true });
+    expect(validateInstanceConfig({ mode: "plain", value: binding }, discriminated).valid).toBe(false);
+  });
+
+  it("normalizes bindings when a pointer crosses an intermediate $id schema resource", () => {
+    const crossing = {
+      type: "object",
+      definitions: { field: { type: "string" } },
+      properties: {
+        inner: {
+          $id: "https://example.test/inner-cross.json",
+          type: "object",
+          definitions: {
+            field: { type: "string", format: "secret-ref" },
+            box: { type: "object", properties: { signing: { $ref: "#/definitions/field" }, note: { type: "string" } } },
+          },
+        },
+        alias: { $ref: "#/properties/inner/definitions/box" },
+      },
+    } as unknown as JsonSchema;
+    expect(validateInstanceConfig({ alias: { signing: binding, note: "ok" } }, crossing)).toEqual({ valid: true });
+  });
 });
 
 describe("validateInstanceConfig secret-ref parsing matches the secrets handler", () => {

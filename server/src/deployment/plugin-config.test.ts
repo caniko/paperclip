@@ -145,4 +145,32 @@ describe("declarative plugin config references and dynamic properties", () => {
     expect(() => validateDeclaredPluginConfig({ child: { signing: "opaque" } }, schema, undefined))
       .toThrow("must not contain credentials");
   });
+
+  it("carries the effective resource root when a local pointer crosses an intermediate $id", () => {
+    const schema = {
+      type: "object",
+      definitions: { field: { type: "string" } },
+      properties: {
+        label,
+        inner: {
+          $id: "https://example.test/intermediate-root.json",
+          type: "object",
+          definitions: {
+            field: reference,
+            box: {
+              type: "object",
+              properties: { signing: { $ref: "#/definitions/field" }, note: label },
+            },
+          },
+        },
+        alias: { $ref: "#/properties/inner/definitions/box" },
+      },
+    };
+    const existing = { alias: { signing: { type: "secret_ref", secretId }, note: "keep" } };
+    expect(() => validateDeclaredPluginConfig({ label: "updated" }, schema, existing)).not.toThrow();
+    expect(() => validateDeclaredPluginConfig({ alias: { note: "override" } }, schema, { alias: { signing: secretId } }))
+      .toThrow("cannot replace a value containing a runtime secret binding");
+    expect(() => validateDeclaredPluginConfig({ alias: { signing: "opaque" } }, schema, undefined))
+      .toThrow("must not contain credentials");
+  });
 });

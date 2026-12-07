@@ -93,6 +93,20 @@ describe("agent jwt env helpers", () => {
     expect(agentJwtSecretCheck(configPath).status).toBe("pass");
   });
 
+  it("loads the repaired key into process.env when an existing .env only has unrelated entries", () => {
+    const configPath = tempConfigPath();
+    const envPath = resolveAgentJwtEnvFile(configPath);
+    fs.writeFileSync(envPath, "PAPERCLIP_UNRELATED_SETTING=1\n", { mode: 0o600 });
+
+    expect(agentJwtSecretCheck(configPath).status).toBe("fail");
+    const { secret, created } = ensureAgentJwtSecret(configPath);
+    expect(created).toBe(true);
+    expect(secret).toHaveLength(64);
+    expect(readAgentJwtSecretFromEnvFile(envPath)).toBe(secret);
+    expect(readAgentJwtSecretFromEnv(configPath)).toBe(secret);
+    expect(agentJwtSecretCheck(configPath).status).toBe("pass");
+  });
+
   it("quotes hash-prefixed env values so dotenv round-trips them", () => {
     const configPath = tempConfigPath();
     const envPath = resolveAgentJwtEnvFile(configPath);

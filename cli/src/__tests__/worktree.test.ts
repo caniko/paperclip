@@ -1500,6 +1500,19 @@ describe("worktree helpers", () => {
       expect(envContents).toContain("PAPERCLIP_TOOL_ACTION_SIGNING_SECRET=worktree-tool-action-secret");
       expect(envContents).toContain("PAPERCLIP_WORKTREE_NAME=repo");
       expect(envContents).toMatch(/PAPERCLIP_WORKTREE_COLOR=\"#[0-9a-f]{6}\"/);
+
+      const sourceDir = path.join(tempRoot, "source-short");
+      fs.mkdirSync(sourceDir, { recursive: true });
+      fs.writeFileSync(path.join(sourceDir, ".env"), "PAPERCLIP_AGENT_JWT_SECRET=too-short-source-secret\n", "utf8");
+      await worktreeInitCommand({
+        seed: false,
+        force: true,
+        fromConfig: path.join(sourceDir, "config.json"),
+        home: path.join(tempRoot, ".paperclip-worktrees-short-source"),
+      });
+      const refreshedEnv = fs.readFileSync(envPath, "utf8");
+      expect(refreshedEnv).toContain(`PAPERCLIP_AGENT_JWT_SECRET=${jwtSecret}`);
+      expect(refreshedEnv).not.toContain("too-short-source-secret");
     } finally {
       process.chdir(originalCwd);
       if (originalJwtSecret === undefined) {

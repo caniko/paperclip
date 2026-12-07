@@ -41,18 +41,18 @@ function containsSchemaSecretField(
   const resourceRoot = typeof schema.$id === "string" && schema.$id.trim().length > 0 ? schema : root;
   if (schema.format === "secret-ref") return true;
   if (Object.hasOwn(schema, "$ref")) {
-    const target = resolveLocalSchemaRef(resourceRoot, schema.$ref);
-    if (target === undefined) throw new Error("Declared plugin configuration requires resolvable local schema references");
-    if (isSchemaObject(target)) {
+    const resolved = resolveLocalSchemaRef(resourceRoot, schema.$ref);
+    if (resolved === undefined) throw new Error("Declared plugin configuration requires resolvable local schema references");
+    if (isSchemaObject(resolved.target)) {
       // Only guard reference cycles at the same value. Recursive object and
       // array schemas must still check refs when descending into child values.
       const active = refs ?? new Set<JsonSchema>();
-      if (active.has(target)) throw new Error("Declared plugin configuration has a cyclic schema reference without value descent");
-      active.add(target);
+      if (active.has(resolved.target)) throw new Error("Declared plugin configuration has a cyclic schema reference without value descent");
+      active.add(resolved.target);
       try {
-        if (containsSchemaSecretField(resourceRoot, target, value, existing, replaced, active)) return true;
+        if (containsSchemaSecretField(resolved.resourceRoot, resolved.target, value, existing, replaced, active)) return true;
       } finally {
-        active.delete(target);
+        active.delete(resolved.target);
       }
     }
   }
