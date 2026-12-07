@@ -1051,7 +1051,7 @@ describeEmbeddedPostgres("issue scheduled retry routes", () => {
     });
 
     it("admits a granted agent authenticated through actorMiddleware with normalized standard keyScope", async () => {
-      vi.stubEnv("PAPERCLIP_AGENT_JWT_SECRET", "agent-task-retry-jwt-test-secret");
+      vi.stubEnv("PAPERCLIP_AGENT_JWT_SECRET", "agent-task-retry-jwt-test-signing-secret");
       vi.stubEnv("PAPERCLIP_INSTANCE_ID", "default");
       try {
         const f = await seedIssueWithRetry();

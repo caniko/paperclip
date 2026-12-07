@@ -1,7 +1,7 @@
 import { mkdir, open, rename, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
-import { deploymentResources, instanceSettings, type Db } from "@paperclipai/db";
+import { assertSameDeploymentDatabase, createDb, deploymentResources, instanceSettings, type Db } from "@paperclipai/db";
 import { deploymentManifestSchema } from "@paperclipai/shared";
 import { eq, ne, sql } from "drizzle-orm";
 import type { Config } from "../config.js";
@@ -17,25 +17,50 @@ function readStartupDeclaration() {
   return { descriptor, manifest };
 }
 
-/** Under the startup lease, refuse a foreign database even if it would otherwise be migrated. */
+/** Both startup paths must hold the deployment lease before calling this. */
 export async function assertDeploymentDatabaseBeforeMigrations(
-  db: Db, { descriptor, manifest } = readStartupDeclaration(),
+  appUrl: string, migrationUrl: string, { descriptor, manifest } = readStartupDeclaration(),
 ) {
   const { owner } = deploymentManifestSchema.parse(manifest);
-  const [tables] = await db.execute<{ identity: boolean; ledger: boolean }>(sql`
-    select to_regclass('instance_settings') is not null as identity,
-           to_regclass('deployment_resources') is not null as ledger
+  const check = async (url: string) => {
+    const db = createDb(url, { maxConnections: 1 });
+    try {
+      return await checkDeploymentNamespace(db, descriptor.instance, owner);
+    } finally {
+      await db.$client.end({ timeout: 5 });
+    }
+  };
+  await assertSameDeploymentDatabase(appUrl, migrationUrl);
+  const app = await check(appUrl);
+  if (appUrl !== migrationUrl && app !== await check(migrationUrl)) {
+    throw new DeploymentPolicyError("migrationNamespaceMismatch");
+  }
+}
+
+async function checkDeploymentNamespace(db: Db, instance: string, owner: string) {
+  // The migrator discovers journal tables through the catalogs (preferring
+  // drizzle, then public), even if the app role has no USAGE on that schema.
+  const [tables] = await db.execute<{ identity: string | null; ledger: string | null; namespace: string }>(sql`
+    select to_regclass('instance_settings')::oid::text as identity,
+           to_regclass('deployment_resources')::oid::text as ledger,
+           jsonb_build_array(current_schema(), current_schemas(false),
+             to_regclass('companies')::oid, to_regclass('__drizzle_migrations')::oid,
+             (select array_agg(c.oid order by c.oid)
+                from pg_class c
+               where c.relname = '__drizzle_migrations' and c.relkind = 'r')
+           )::text as namespace
   `);
-  if (tables?.identity) {
+  if (tables.identity !== null) {
     const [identity] = await db.select({ general: instanceSettings.general }).from(instanceSettings)
       .where(eq(instanceSettings.singletonKey, "deployment"));
-    assertDeploymentIdentity(identity?.general, descriptor.instance, owner);
+    assertDeploymentIdentity(identity?.general, instance, owner);
   }
-  if (tables?.ledger) {
+  if (tables.ledger !== null) {
     const [foreign] = await db.select({ owner: deploymentResources.owner }).from(deploymentResources)
       .where(ne(deploymentResources.owner, owner)).limit(1);
     if (foreign) throw new DeploymentPolicyError("ownerMismatch");
   }
+  return JSON.stringify(tables);
 }
 
 export async function reconcileDeploymentOnStartup(db: Db, config: Config, bundles: BundledPluginStartup) {

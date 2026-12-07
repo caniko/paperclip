@@ -212,13 +212,13 @@ export async function reconcileDeployment(db: Db, raw: unknown, options: {
       .filter(admission => !isAtlasT3CodeAdmission(admission)).map(admission => admission.environmentId));
     for (const [key, environment] of Object.entries(m.environments)) {
       if (!pinnedSshEnvironmentIds.delete(getId("environment", key))) continue;
-      if (environment.fields.driver === "ssh" && environment.fields.config.useHostAuth === true) {
+      if (environment.fields.driver === "ssh" && environment.fields.config.useHostAuth === false) {
         throw new DeploymentPolicyError("pinnedAtlasHostAuth");
       }
     }
     for (const id of pinnedSshEnvironmentIds) {
       const [environment] = await tx.select({ config: environments.config }).from(environments).where(eq(environments.id, id));
-      if (environment?.config.useHostAuth === true) throw new DeploymentPolicyError("pinnedAtlasHostAuth");
+      if (environment?.config.useHostAuth === false) throw new DeploymentPolicyError("pinnedAtlasHostAuth");
     }
     for (const [key, a] of Object.entries(m.agents)) {
       const admission = admissions.get(getId("agent", key));
@@ -271,7 +271,9 @@ export async function reconcileDeployment(db: Db, raw: unknown, options: {
         const [attached] = await tx.select({ sourceId: companySkillSourceEntries.sourceId })
           .from(companySkillSourceEntries).where(and(eq(companySkillSourceEntries.companyId, companyId),
             eq(companySkillSourceEntries.skillId, id))).limit(1);
-        if (attached || (current.sourceType !== "local_path" && current.sourceType !== "managed")) {
+        if (attached) throw new DeploymentPolicyError("attachedSkill");
+        if (current.sourceType === "local_path") throw new DeploymentPolicyError("diskBackedSkill");
+        if (current.sourceType !== "managed") {
           throw new DeploymentPolicyError("attachedSkill");
         }
       }
@@ -295,8 +297,7 @@ export async function reconcileDeployment(db: Db, raw: unknown, options: {
         const files = [...previous.filter(file => file.path !== "SKILL.md"), { path: "SKILL.md", kind: "skill" as const, content: markdown }];
         // The manifest is the durable source. Publish an inline native version in the same transaction,
         // including when the company was just created and is not visible to package-storage connections.
-        const candidate = { files, contentHash: services!.skillSnapshotHash(files),
-          packageSnapshotId: null, packageFileMap: null, implicitFileMap: null };
+        const candidate = content.prepareInline(files);
         const patch = { ...values, fileInventory: files.map(({ path, kind }) => ({ path, kind })) };
         const actor = { type: "system" as const };
         const publication = { label: "Declarative deployment" };

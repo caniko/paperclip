@@ -89,16 +89,17 @@ const inheritedEnvironment = [
   "PATH", "HOME", "LANG", "LC_ALL", "TZ", "TMPDIR", "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME",
   "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "LD_LIBRARY_PATH", "SSL_CERT_FILE", "NIX_SSL_CERT_FILE",
 ];
-const explicitOperationalEnvironment = /^(?:PAPERCLIP_(?:LOG_LEVEL|SERVER_METRICS|AUTH_RATE_LIMIT_ENABLED|ENABLE_COMPANY_DELETION|CHAT_WEBHOOK_PUBLIC_URL|HIDDEN_SETTINGS|SETTING_DEFAULTS|BUNDLED_PLUGIN_ROOT)|(?:PAPERCLIP_(?:GIT_RESTORE_POINTS?|WORKSPACE|GIT_CACHE_EXPIRATION|GIT_BASE_EXPIRATION|SKILL_VERSION|NATIVE_HARNESS_BACKUP|TASK_DIRECTORY)|HEARTBEAT_SCHEDULER|GIT_CONFIG)_[A-Z0-9_]+)$/;
+const explicitOperationalEnvironment = /^(?:PAPERCLIP_(?:LOG_LEVEL|SERVER_METRICS|AUTH_RATE_LIMIT_ENABLED|ENABLE_COMPANY_DELETION|CHAT_WEBHOOK_PUBLIC_URL|HIDDEN_SETTINGS|SETTING_DEFAULTS|BUNDLED_PLUGIN_ROOT)|(?:PAPERCLIP_(?:GIT_RESTORE_POINTS?|WORKSPACE|GIT_CACHE_EXPIRATION|GIT_BASE_EXPIRATION|SKILL_VERSION|NATIVE_HARNESS_BACKUP|TASK_DIRECTORY)|HEARTBEAT_SCHEDULER)_[A-Z0-9_]+)$/;
 const nonSecretAwsEnvironment = ["PAPERCLIP_SECRETS_AWS_DEPLOYMENT_ID", "PAPERCLIP_SECRETS_AWS_KMS_KEY_ID", "AWS_REGION"];
+const nonSecretGitConfigEnvironment = /^GIT_CONFIG_(?:COUNT|(?:KEY|VALUE)_[0-9]+)$/;
 const reservedEnvironment = /^(?:PORT$|HOST$|PAPERCLIP_BIND|PAPERCLIP_PORT$|PAPERCLIP_(?:DECLARATIVE_)?MANAGED_CONFIG$|DATABASE_URL|BETTER_AUTH_|AWS_(?:ACCESS_KEY_ID|SECRET_ACCESS_KEY|SESSION_TOKEN)(?:_|$))/i;
 const secretEnvironment = (name: string) => SECRET_PAYLOAD_KEY_RE.test(name.replace(/[_-](?:FILE|PATH)$/i, ""))
   || /SECRET|TOKEN|PASSWORD|PASSWD|COOKIE|CREDENTIAL|(?:^|_)KEY/i.test(name)
   || /(?:^|_)JWT(?:_|$)/i.test(name);
 const explicitEnvironmentName = z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/).refine(name =>
-  !reservedEnvironment.test(name) && (nonSecretAwsEnvironment.includes(name) || (!secretEnvironment(name)
+  !reservedEnvironment.test(name) && (nonSecretAwsEnvironment.includes(name) || nonSecretGitConfigEnvironment.test(name) || (!secretEnvironment(name)
     && (inheritedEnvironment.includes(name) || explicitOperationalEnvironment.test(name)
-      || !/^(?:PAPERCLIP_|DATABASE_|NODE_|LD_|DYLD_|BASH_ENV$|ENV$|BASH_FUNC_)/i.test(name)))),
+      || !/^(?:PAPERCLIP_|DATABASE_|NODE_|LD_|DYLD_|BASH_ENV$|ENV$|BASH_FUNC_|GIT_CONFIG_)/i.test(name)))),
   "Extra environment must not declare credentials or reserved runtime variables");
 
 export const deploymentDescriptorSchema = z.object({
@@ -155,8 +156,9 @@ export class UnqualifiedRemoteExecutionError extends Error {
 const publicDeploymentErrors = {
   archivedSchedule: "Cannot reconcile an archived schedule trigger; restore it before declaring it",
   pinnedAtlasSkills: "Declared skills are unsupported for pinned Atlas agents",
-  pinnedAtlasHostAuth: "Pinned Atlas SSH environments require useHostAuth to be false or omitted",
-  attachedSkill: "Cannot adopt a source-owned skill; detach it from its source or adopt a local copy",
+  pinnedAtlasHostAuth: "Pinned Atlas SSH environments require useHostAuth to be true or omitted",
+  attachedSkill: "Cannot adopt a source-owned skill; detach it from its source before declaring it",
+  diskBackedSkill: "Cannot adopt a local_path skill; copy its content into a new declared skill instead",
   agentCredentialProvider: "Declared agent credentials require secrets.provider to be local_encrypted",
   invalidManagedConfig: "Cannot read deployment managed config JSON or it does not match the managed config contract",
   missingM3SigningKey: "Pinned M3 admissions require m3AdmissionPrivateKeyFile",
@@ -166,6 +168,8 @@ const publicDeploymentErrors = {
   shortToolActionSigning: "Tool action signing secret must contain at least 32 characters",
   instanceMismatch: "Database belongs to another deployment instance",
   ownerMismatch: "Deployment owner changed; an explicit ownership handoff is required",
+  migrationNamespaceMismatch: "The application and migration connections must resolve the same deployment schema and relations",
+  shortAuth: "Authentication signing secret must contain at least 32 characters",
 } as const;
 
 export class DeploymentPolicyError extends Error {
@@ -294,7 +298,7 @@ export function deploymentEnvironment(d: DeploymentDescriptor, inherited: NodeJS
     const file = d.serverCredentials[name];
     if (file) credentials[name] = readCredential(file).trimEnd();
   }
-  if (credentials.auth && credentials.auth.length < 32) throw new Error("Authentication signing secret must contain at least 32 characters");
+  if (credentials.auth !== undefined && credentials.auth.trim().length < 32) throw new DeploymentPolicyError("shortAuth");
   for (const [name, policy] of [
     ["agentJwt", "shortAgentJwt"],
     ["decisionSigning", "shortDecisionSigning"],

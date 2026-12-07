@@ -10,6 +10,8 @@ describe("agent local JWT", () => {
   const audienceEnv = "PAPERCLIP_AGENT_JWT_AUDIENCE";
   const disableLegacyFallbackEnv = "PAPERCLIP_AGENT_JWT_DISABLE_LEGACY_FALLBACK";
   const instanceIdEnv = "PAPERCLIP_INSTANCE_ID";
+  const fallbackSecret = "fallback-secret-for-jwt-fixtures";
+  const paddedShortSecret = `   ${"a".repeat(29)}`;
 
   const originalEnv = {
     secret: process.env[secretEnv],
@@ -22,7 +24,7 @@ describe("agent local JWT", () => {
   };
 
   beforeEach(() => {
-    process.env[secretEnv] = "test-secret";
+    process.env[secretEnv] = "test-signing-key-for-jwt-fixtures";
     delete process.env[betterAuthSecretEnv];
     process.env[ttlEnv] = "3600";
     delete process.env[issuerEnv];
@@ -92,10 +94,10 @@ describe("agent local JWT", () => {
     expect(verifyLocalAgentJwt("abc.def.ghi")).toBeNull();
   });
 
-  it.each([undefined, "", " \t "])("falls back to BETTER_AUTH_SECRET for PAPERCLIP_AGENT_JWT_SECRET=%j", (secret) => {
+  it.each([undefined, "", " \t ", paddedShortSecret])("falls back to BETTER_AUTH_SECRET for PAPERCLIP_AGENT_JWT_SECRET=%j", (secret) => {
     if (secret === undefined) delete process.env[secretEnv];
     else process.env[secretEnv] = secret;
-    process.env[betterAuthSecretEnv] = "fallback-secret";
+    process.env[betterAuthSecretEnv] = fallbackSecret;
     vi.setSystemTime(new Date("2026-01-01T00:00:00.000Z"));
     const token = createLocalAgentJwt("agent-1", "company-1", "claude_local", "run-1");
     expect(typeof token).toBe("string");
@@ -107,9 +109,21 @@ describe("agent local JWT", () => {
       adapter_type: "claude_local",
       run_id: "run-1",
     });
-    process.env[secretEnv] = "fallback-secret";
+    process.env[secretEnv] = fallbackSecret;
     delete process.env[betterAuthSecretEnv];
     expect(verifyLocalAgentJwt(token!)?.sub).toBe("agent-1");
+  });
+
+  it("rejects padded short keys without a valid fallback and preserves valid signing bytes", () => {
+    const mint = () => createLocalAgentJwt("agent-1", "company-1", "claude_local", "run-1");
+    process.env[secretEnv] = paddedShortSecret;
+    expect(mint()).toBeNull();
+    process.env[betterAuthSecretEnv] = paddedShortSecret;
+    expect(mint()).toBeNull();
+    const valid = "0123456789abcdef0123456789abcdef";
+    process.env[secretEnv] = valid;
+    expect(mint()).not.toBeNull();
+    expect(verifyLocalAgentJwt(craftLegacyMasterSecretToken(valid, "company-1"))?.sub).toBe("agent-legacy");
   });
 
   it("rejects expired tokens", () => {

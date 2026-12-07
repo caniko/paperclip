@@ -44,7 +44,11 @@
     mode = "cloud";
     catalogVersion = "test";
     features.enableStatusCards = true;
-    plugins.autoInstall = [];
+    plugins.autoInstall = ["sandbox-provider" "plugin-driver"];
+    environments = [
+      {name = "sbx"; provider = "sandbox-provider"; config = {region = "test";};}
+      {name = "plug"; driver = "plugin"; pluginKey = "p"; driverKey = "d"; driverConfig = {nested = [{region = "test";}];};}
+    ];
   };
   settingDefaults = {"issues.displayMode" = "list with spaces";};
   tuned = (home {
@@ -104,7 +108,9 @@
         PAPERCLIP_SERVER_METRICS = "false";
         TRUST_PROXY = "true";
         GNUPGHOME = "/home/operator/.gnupg";
-        GIT_CONFIG_COUNT = "0";
+        GIT_CONFIG_COUNT = "1";
+        GIT_CONFIG_KEY_0 = "user.signingkey";
+        GIT_CONFIG_VALUE_0 = "operator@example.test";
         PGMAX = "10";
       };
       serviceConfig = {
@@ -172,7 +178,9 @@
   tunedOverrides = [
     "AWS_REGION=eu-west-1"
     (builtins.toJSON "EXTRA=100%% 'ready'")
-    "GIT_CONFIG_COUNT=0"
+    "GIT_CONFIG_COUNT=1"
+    "GIT_CONFIG_KEY_0=user.signingkey"
+    "GIT_CONFIG_VALUE_0=operator@example.test"
     "GNUPGHOME=/home/operator/.gnupg"
     "LOGNAME=override"
     "HEARTBEAT_SCHEDULER_ENABLED=false"
@@ -220,10 +228,11 @@
     };
   }).config;
   apiUrlCases = [
-    {settings = {bind = "custom"; host = "2001:db8::1"; port = 3101;}; expected = "http://[2001:db8::1]:3101";}
-    {settings = {bind = "custom"; host = "0.0.0.0";}; expected = "http://127.0.0.1:3100";}
-    {settings = {bind = "custom"; host = "::";}; expected = "http://127.0.0.1:3100";}
-    {settings = {bind = "custom"; host = "";}; expected = "http://127.0.0.1:3100";}
+    {settings = {bind = "custom"; host = "  192.0.2.1  ";}; expected = "http://192.0.2.1:3100"; listener = "192.0.2.1";}
+    {settings = {bind = "custom"; host = "2001:db8::1"; port = 3101;}; expected = "http://[2001:db8::1]:3101"; listener = "2001:db8::1";}
+    {settings = {bind = "custom"; host = "  [2001:db8::1]  ";}; expected = "http://[2001:db8::1]:3100"; listener = "2001:db8::1";}
+    {settings = {bind = "custom"; host = "  0.0.0.0  ";}; expected = "http://127.0.0.1:3100"; listener = "0.0.0.0";}
+    {settings = {bind = "custom"; host = "::";}; expected = "http://127.0.0.1:3100"; listener = "::";}
     {settings = {bind = "lan"; host = "192.0.2.1";}; expected = "http://127.0.0.1:3100";}
     {settings = {bind = "custom"; host = "192.0.2.1"; localApiUrl = "http://localhost:3200/";}; expected = "http://localhost:3200/";}
   ];
@@ -233,19 +242,19 @@
     companies = {};
     plugins.example = {pluginKey = "fixture.deployment-plugin"; inherit config;};
   };
-  pluginHome = pluginConfig: let
-    manifest = pluginManifest pluginConfig;
-  in (home {
+  pluginHome = manifest: (home {
     services.paperclip.manifest = manifest;
     programs.paperclip.deployments.fixture = manifest;
   }).config;
   pluginConfig = {mode = "fixture-mode"; nested = [{label = "ready"; flags = [true null];}];};
-  validPlugin = pluginHome pluginConfig;
+  validPlugin = pluginHome (pluginManifest pluginConfig);
   personalManifest = c: c.xdg.configFile."paperclip/deployments/fixture.json".source;
-  rejectsPluginConfig = value: let
-    c = pluginHome value;
-    serializes = file: (builtins.tryEval (builtins.seq (toString file) true)).success;
+  serializes = file: (builtins.tryEval (builtins.seq (toString file) true)).success;
+  rejectsManifest = manifest: let
+    c = pluginHome manifest;
   in !(serializes (descriptor c)) && !(serializes (personalManifest c));
+  rejectsManagedEnvironments = environments:
+    !(serializes (descriptor (home {services.paperclip.managedConfig = managedConfig // {inherit environments;};}).config));
   minimalS3 = (home {services.paperclip.storage = {provider = "s3"; s3.bucket = "minimal";};}).config;
   activates = h: (builtins.tryEval h.activationPackage.drvPath).success;
   rejectsService = services: !(activates (home {services.paperclip = services;}));
@@ -268,6 +277,7 @@ assert lib.assertMsg (lib.hasInfix "http://100.64.0.1:3100/api/health" (unit exp
 assert lib.assertMsg (rejectsService {database.mode = "postgres";}) "External PostgreSQL accepted a missing connection credential";
 assert lib.assertMsg (rejectsService {storage.provider = "s3";}) "S3 storage accepted a missing bucket";
 assert lib.assertMsg (rejectsService {database.embeddedPostgresPort = 3100;}) "Embedded PostgreSQL accepted the controller port";
+assert lib.assertMsg (lib.all (host: rejectsService {bind = "custom"; inherit host;}) ["" "   "]) "Paperclip accepted a blank custom bind host";
 assert lib.assertMsg (rejectsService {extraEnv."9BAD-NAME" = "invalid";}) "Paperclip accepted an invalid environment variable name";
 assert lib.assertMsg (lib.all (name: rejectsService {extraEnv.${name} = "invalid";}) [
   "PORT"
@@ -277,6 +287,11 @@ assert lib.assertMsg (lib.all (name: rejectsService {extraEnv.${name} = "invalid
   "AWS_SECRET_ACCESS_KEY"
   "AWS_SESSION_TOKEN"
   "custom_private_key_file"
+  "GIT_CONFIG_SECRET"
+  "GIT_CONFIG_TOKEN"
+  "GIT_CONFIG_KEY_FOO"
+  "GIT_CONFIG_VALUE_FOO"
+  "GIT_CONFIG_PARAMETERS"
   "MY_KEY_ID"
   "KEY_FILE"
   "SESSION_COOKIE"
@@ -290,12 +305,28 @@ assert lib.assertMsg (lib.all (name: rejectsService {extraEnv.${name} = "invalid
   "LD_PRELOAD"
 ]) "Paperclip accepted a reserved or credential-shaped extraEnv name";
 assert lib.assertMsg (activates (home {services.paperclip.extraEnv.PAPERCLIP_LOG_LEVEL = "debug";})) "Paperclip rejected explicit operational extraEnv PAPERCLIP_LOG_LEVEL";
-assert lib.assertMsg (lib.all rejectsPluginConfig [
+assert lib.assertMsg (lib.all (config: rejectsManifest (pluginManifest config)) [
   {nested = [{accessToken = "not-for-store";}];}
   {nested = [{login = {type = "secret_ref"; secretId = "00000000-0000-0000-0000-000000000001";};}];}
   {nested = [{login = "  gho_0123456789abcdef  ";}];}
   {nested = [{endpoint = "https://operator:fixture@example.test/";}];}
 ]) "A Paperclip Home Manager manifest serialized plugin credentials";
+assert lib.assertMsg (lib.all (plugins: rejectsManifest ((pluginManifest pluginConfig) // {inherit plugins;})) [
+  [{config.accessToken = "not-for-store";}]
+  {example = "not-a-plugin-object";}
+]) "A Paperclip Home Manager manifest serialized malformed plugins";
+assert lib.assertMsg (lib.all rejectsManagedEnvironments [
+  [{name = "sbx"; config.apiKey = "not-for-store";}]
+  [{name = "plug"; driver = "plugin"; pluginKey = "p"; driverKey = "d"; driverConfig.accessToken = "not-for-store";}]
+  [{config.nested = [[{refreshTokenLimit = 5;}]];}]
+  [{config.nested = [[ "  gho_0123456789abcdef  " ]];}]
+  [{driverConfig.login.type = "secret_ref";}]
+  [{config = [];}]
+  [{driverConfig = null;}]
+  ["not-an-environment-object"]
+  {example.config.apiKey = "not-for-store";}
+  null
+]) "Paperclip serialized malformed managed environments or credentials";
 assert lib.assertMsg (lib.all (rejectsValue ["secrets" "provider"]) ["vault" "gcp_secret_manager"]) "Paperclip accepted an unsupported secret provider";
 assert lib.assertMsg (!(serviceOptions ? logging) && !(serviceOptions ? updates)) "Paperclip exposes inert logging or updates options";
 assert lib.assertMsg (!(backupOptions ? retentionDays)) "Paperclip exposes the legacy backup retentionDays option";
@@ -348,8 +379,13 @@ pkgs.runCommand "paperclip-home-manager-wiring-test" {nativeBuildInputs = [pkgs.
   ' ${descriptor stock}
   jq -e '.database.embeddedPostgresPort == 54330' "$(configFile ${descriptor legacyPort})"
   jq -e '.database.embeddedPostgresPort == 54331 and .server.bind == "tailnet"' "$(configFile ${descriptor explicitPort})"
-  ${lib.concatMapStringsSep "\n" ({settings, expected}: ''
-    jq -e --arg expected ${lib.escapeShellArg expected} '.apiUrl == $expected' ${descriptor (home {services.paperclip = settings;}).config}
+  ${lib.concatMapStringsSep "\n" ({settings, expected, listener ? null}: let
+    file = descriptor (home {services.paperclip = settings;}).config;
+  in ''
+    jq -e --arg expected ${lib.escapeShellArg expected} '.apiUrl == $expected' ${file}
+    ${lib.optionalString (listener != null) ''
+      jq -e --arg host ${lib.escapeShellArg listener} '.server | .host == $host and .customBindHost == $host' "$(configFile ${file})"
+    ''}
   '') apiUrlCases}
   jq -e '.storage.s3 == {bucket:"minimal", region:"us-east-1", prefix:"", forcePathStyle:false}' "$(configFile ${descriptor minimalS3})"
   jq -e '(.server | [.bind, .customBindHost]) == ["custom", "127.0.0.1"]' "$(configFile ${descriptor moduleOnly})"
@@ -379,7 +415,7 @@ pkgs.runCommand "paperclip-home-manager-wiring-test" {nativeBuildInputs = [pkgs.
   jq -e --argjson expected ${lib.escapeShellArg (builtins.toJSON tunedAllowlist)} '.extraEnv == $expected' ${descriptor tuned}
   managed=$(jq -er .managedConfigFile ${descriptor tuned})
   case "$managed" in ${builtins.storeDir}/*-paperclip-default-managed-config.json) ;; *) exit 1 ;; esac
-  jq -e '. == {v:1, mode:"cloud", catalogVersion:"test", features:{enableStatusCards:true}, plugins:{autoInstall:[]}}' "$managed"
+  jq -e --argjson expected ${lib.escapeShellArg (builtins.toJSON managedConfig)} '. == $expected' "$managed"
 
   printf '%s\n' unset unset unset > expected
   ${client stock}/bin/paperclip > actual

@@ -42,3 +42,70 @@ describe("declarative plugin config arrays", () => {
       .toThrow("cannot replace a value containing a runtime secret binding");
   });
 });
+
+describe("declarative plugin config references and dynamic properties", () => {
+  it.each(["$defs", "definitions"])("protects a local reference through %s", (keyword) => {
+    const schema = {
+      type: "object",
+      [keyword]: { "a/b~c": { type: "object", allOf: [{ properties: { signing: reference } }], properties: { label } } },
+      properties: { account: { $ref: `#/${keyword}/a~1b~0c` }, label },
+    };
+    const existing = { account: { signing: secretId, label: "old" } };
+    expect(() => validateDeclaredPluginConfig({ label: "new" }, schema, existing)).not.toThrow();
+    expect(() => validateDeclaredPluginConfig({ account: { label: "new" } }, schema, existing))
+      .toThrow("cannot replace a value containing a runtime secret binding");
+    expect(() => validateDeclaredPluginConfig(existing, schema, undefined)).toThrow("must not contain credentials");
+  });
+
+  it.each([
+    { additionalProperties: reference },
+    { patternProperties: { "^slot": reference } },
+    { anyOf: [{ additionalProperties: reference }, {}] },
+    { oneOf: [{ patternProperties: { "^slot": reference } }, {}] },
+  ])("protects dynamic fields selected by %j", (dynamic) => {
+    const schema = { type: "object", properties: { accounts: { type: "object", ...dynamic } } };
+    const existing = { accounts: { slot1: secretId } };
+    expect(() => validateDeclaredPluginConfig({ accounts: {} }, schema, existing))
+      .toThrow("cannot replace a value containing a runtime secret binding");
+    expect(() => validateDeclaredPluginConfig(existing, schema, undefined)).toThrow("must not contain credentials");
+  });
+
+  it.each([undefined, true])("protects explicit bindings under open additionalProperties=%j", (additionalProperties) => {
+    const accounts = { slot1: [{ type: "secret_ref", secretId }] };
+    const schema = { type: "object", properties: { accounts: {
+      type: "object", ...(additionalProperties === undefined ? {} : { additionalProperties }),
+    } } };
+    expect(() => validateDeclaredPluginConfig({ accounts: {} }, schema, { accounts }))
+      .toThrow("cannot replace a value containing a runtime secret binding");
+    expect(() => validateDeclaredPluginConfig({ accounts }, schema, undefined)).toThrow("must not contain credentials");
+  });
+
+  it("follows a recursive schema at each nested value", () => {
+    const schema = {
+      type: "object", properties: { account: { $ref: "#/definitions/account" } },
+      definitions: { account: { type: "object", properties: {
+        children: { type: "array", items: { $ref: "#/definitions/account" } },
+        signing: reference, label,
+      } } },
+    };
+    const replacement = { account: { children: [{ label: "safe" }] } };
+    const existing = { account: { children: [{ children: [{ signing: secretId }] }] } };
+    expect(() => validateDeclaredPluginConfig(replacement, schema, undefined)).not.toThrow();
+    expect(() => validateDeclaredPluginConfig(replacement, schema, existing))
+      .toThrow("cannot replace a value containing a runtime secret binding");
+    expect(() => validateDeclaredPluginConfig(existing, schema, undefined)).toThrow("must not contain credentials");
+  });
+
+  it("rejects a cycle without value descent instead of recursing indefinitely", () => {
+    const schema = { type: "object", properties: { account: { $ref: "#/definitions/a" } }, definitions: {
+      a: { $ref: "#/definitions/b" }, b: { $ref: "#/definitions/a" },
+    } };
+    expect(() => validateDeclaredPluginConfig({ account: {} }, schema, undefined)).toThrow("cyclic schema reference");
+  });
+
+  it.each(["https://example.test/schema.json", "#/definitions/missing"])("rejects an unsupported reference %s", ($ref) => {
+    const schema = { type: "object", properties: { account: { $ref } } };
+    expect(() => validateDeclaredPluginConfig({ account: {} }, schema, undefined))
+      .toThrow("requires resolvable local schema references");
+  });
+});

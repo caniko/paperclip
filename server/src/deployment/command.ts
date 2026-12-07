@@ -38,15 +38,15 @@ export async function deploymentCommand(command: "plan" | "apply" | "check", des
       process.exit(1);
     });
     const migrationUrl = config.databaseMigrationUrl ?? url;
-    await assertSameDeploymentDatabase(url, migrationUrl);
+    if (apply) await assertDeploymentDatabaseBeforeMigrations(url, migrationUrl, { descriptor, manifest });
+    else await assertSameDeploymentDatabase(url, migrationUrl);
     await assertDeploymentSchemaCompatible(migrationUrl);
-    db = createDb(url);
     if (apply) {
-      await assertDeploymentDatabaseBeforeMigrations(db, { descriptor, manifest });
       await applyPendingMigrations(migrationUrl);
     } else if ((await inspectMigrations(migrationUrl)).status !== "upToDate") {
       throw new Error("Database requires migrations; plan and check never migrate");
     }
+    db = createDb(url);
     startup.publish({ phase: "reconciliation" });
     const result = await reconcileDeployment(db, manifest, { apply, descriptor, config, singleOwner: true });
     if (apply) await publishDeploymentBindings(descriptor, result);

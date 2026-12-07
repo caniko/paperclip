@@ -39,7 +39,7 @@ suite("case handoff through the assembled native runner", () => {
   beforeAll(async () => {
     root = await mkdtemp(join(tmpdir(), "case-native-integration-"));
     for (const key of ["PAPERCLIP_AGENT_JWT_SECRET", "PAPERCLIP_API_URL", "PAPERCLIP_HOME", "PAPERCLIP_INSTANCE_ID", "PAPERCLIP_RUNNER_STATE_DIR"]) restore.set(key, process.env[key]);
-    process.env.PAPERCLIP_AGENT_JWT_SECRET = "case-native-integration-secret";
+    process.env.PAPERCLIP_AGENT_JWT_SECRET = "case-native-integration-signing-secret";
     process.env.PAPERCLIP_HOME = join(root, "paperclip-home");
     process.env.PAPERCLIP_INSTANCE_ID = "case-native-integration";
     process.env.PAPERCLIP_RUNNER_STATE_DIR = join(root, "runner-state");

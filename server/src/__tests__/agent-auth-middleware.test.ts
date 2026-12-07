@@ -169,7 +169,7 @@ describe("agent auth middleware", () => {
   const originalInstanceId = process.env.PAPERCLIP_INSTANCE_ID;
 
   beforeEach(() => {
-    process.env.PAPERCLIP_AGENT_JWT_SECRET = "auth-middleware-secret";
+    process.env.PAPERCLIP_AGENT_JWT_SECRET = "auth-middleware-test-signing-secret";
     process.env.PAPERCLIP_AGENT_JWT_TTL_SECONDS = "3600";
     // Pin the control-plane instance so mint/verify (and the hand-crafted
     // legacy token helper) all derive keys under the "default" live instance.

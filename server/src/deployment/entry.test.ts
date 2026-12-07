@@ -233,6 +233,50 @@ it.each([
   expect(await readGuard()).not.toBe(guardBefore);
 });
 
+it("refuses a migration connection that resolves a foreign deployment before writing its journal", async () => {
+  const db = createDb(database.connectionString);
+  const migration = new URL(database.connectionString);
+  migration.searchParams.set("search_path", "foreign_deployment,public");
+  const credentialFile = join(root, "migration");
+  const pendingFile = "0525_deployment_skill_preference_guard.sql";
+  const hash = createHash("sha256").update(readFileSync(
+    new URL(`../../../packages/db/src/migrations/${pendingFile}`, import.meta.url),
+  )).digest("hex");
+  const readJournal = () => db.execute(sql`select * from drizzle.__drizzle_migrations order by id`);
+  try {
+    await db.execute(sql`create schema foreign_deployment`);
+    await db.execute(sql`create table foreign_deployment.instance_settings (like public.instance_settings including defaults)`);
+    await db.execute(sql`insert into foreign_deployment.instance_settings (singleton_key, general)
+      values ('deployment', '{"instance":"foreign","owner":"foreign-owner"}')`);
+    await db.execute(sql`delete from drizzle.__drizzle_migrations where hash = ${hash}`);
+    expect(await inspectMigrations(migration.toString())).toMatchObject({
+      status: "needsMigrations", pendingMigrations: expect.arrayContaining([pendingFile]),
+    });
+    const journal = [...await readJournal()];
+    writeFileSync(credentialFile, migration.toString());
+
+    const foreign = await command("apply");
+    expect(foreign.code).toBe(1);
+    expect(foreign.stderr).toContain("Database belongs to another deployment instance");
+    expect([...await readJournal()]).toEqual(journal);
+
+    await db.execute(sql`delete from foreign_deployment.instance_settings`);
+    for (const name of ["apply", "serve"]) {
+      const mismatch = await command(name);
+      expect(mismatch.code).toBe(1);
+      expect(mismatch.stderr).toContain("must resolve the same deployment schema and relations");
+      expect([...await readJournal()]).toEqual(journal);
+    }
+    expect((await db.execute(sql`
+      select to_regprocedure('foreign_deployment.paperclip_deployment_guard()') as guard
+    `))[0].guard).toBeNull();
+  } finally {
+    writeFileSync(credentialFile, database.connectionString);
+    await db.execute(sql`drop schema if exists foreign_deployment cascade`);
+    await applyPendingMigrations(database.connectionString);
+  }
+}, 60_000);
+
 it.each([
   ["plan", "v"],
   ["check", "plugins"],

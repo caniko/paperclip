@@ -6,7 +6,7 @@
 }: let
   cfg = config.services.paperclip;
   json = pkgs.formats.json {};
-  inherit (import ./plugin-config-check.nix lib) checkManifest isCredentialKey;
+  inherit (import ./plugin-config-check.nix lib) checkManagedConfig checkManifest isCredentialKey;
   runtimePath = lib.types.strMatching "^/[^[:space:]]+$";
   inherit (lib) types;
   option = type: default: description: lib.mkOption {inherit type default description;};
@@ -25,13 +25,19 @@
     toolActionSigning = cfg.signingSecrets.toolActionSigningSecretFile;
     agentJwt = cfg.signingSecrets.agentJwtSecretFile;
   };
+  trimmedHost = lib.trim cfg.host;
+  # IPv6 URL brackets are not part of the address passed to the listener.
+  listenHost =
+    if lib.hasPrefix "[" trimmedHost && lib.hasSuffix "]" trimmedHost && lib.hasInfix ":" trimmedHost
+    then lib.removePrefix "[" (lib.removeSuffix "]" trimmedHost)
+    else trimmedHost;
   defaultLocalApiUrl = let
     host =
-      if cfg.bind != "custom" || lib.elem cfg.host ["" "0.0.0.0" "::"]
+      if cfg.bind != "custom" || lib.elem listenHost ["0.0.0.0" "::"]
       then "127.0.0.1"
-      else if lib.hasInfix ":" cfg.host
-      then "[${cfg.host}]"
-      else cfg.host;
+      else if lib.hasInfix ":" listenHost
+      then "[${listenHost}]"
+      else listenHost;
   in "http://${host}:${toString cfg.port}";
   healthBaseUrl = if cfg.bind == "tailnet" then cfg.localApiUrl else defaultLocalApiUrl;
   moduleEnv = nonNull {
@@ -72,8 +78,9 @@
   ];
   explicitOperationalEnvironment =
     "PAPERCLIP_(LOG_LEVEL|SERVER_METRICS|AUTH_RATE_LIMIT_ENABLED|ENABLE_COMPANY_DELETION|CHAT_WEBHOOK_PUBLIC_URL|HIDDEN_SETTINGS|SETTING_DEFAULTS|BUNDLED_PLUGIN_ROOT)"
-    + "|(PAPERCLIP_(GIT_RESTORE_POINTS?|WORKSPACE|GIT_CACHE_EXPIRATION|GIT_BASE_EXPIRATION|SKILL_VERSION|NATIVE_HARNESS_BACKUP|TASK_DIRECTORY)|HEARTBEAT_SCHEDULER|GIT_CONFIG)_[A-Z0-9_]+";
+    + "|(PAPERCLIP_(GIT_RESTORE_POINTS?|WORKSPACE|GIT_CACHE_EXPIRATION|GIT_BASE_EXPIRATION|SKILL_VERSION|NATIVE_HARNESS_BACKUP|TASK_DIRECTORY)|HEARTBEAT_SCHEDULER)_[A-Z0-9_]+";
   nonSecretAwsEnvironment = ["PAPERCLIP_SECRETS_AWS_DEPLOYMENT_ID" "PAPERCLIP_SECRETS_AWS_KMS_KEY_ID" "AWS_REGION"];
+  nonSecretGitEnvironment = "GIT_CONFIG_(COUNT|(KEY|VALUE)_[0-9]+)";
   isExplicitEnvName = name: let
     lower = lib.toLower name;
     fileName = builtins.match "(.*)[_-](file|path)" lower;
@@ -85,12 +92,13 @@
     reserved =
       "port|host|paperclip_bind.*|paperclip_port|paperclip_(declarative_)?managed_config"
       + "|database_url.*|better_auth_.*|aws_(access_key_id|secret_access_key|session_token)(_.*)?";
-    restricted = "(paperclip_|database_|node_|ld_|dyld_|bash_func_).*|bash_env|env";
+    restricted = "(paperclip_|database_|node_|ld_|dyld_|bash_func_|git_config_).*|bash_env|env";
   in
     builtins.match "[A-Za-z_][A-Za-z0-9_]*" name != null
     && builtins.match reserved lower == null
     && (
       lib.elem name nonSecretAwsEnvironment
+      || builtins.match nonSecretGitEnvironment name != null
       || (!secret && (
         lib.elem name inheritedEnvironment
         || builtins.match explicitOperationalEnvironment name != null
@@ -141,11 +149,12 @@
       {
         deploymentMode = "authenticated";
         exposure = "private";
-        inherit (cfg) bind host port serveUi;
+        inherit (cfg) bind port serveUi;
+        host = listenHost;
         allowedHostnames = lib.unique (["127.0.0.1" "localhost"] ++ lib.optional (publicHost != "") publicHost ++ cfg.allowedHostnames);
       }
       // lib.optionalAttrs (cfg.bind == "custom") {
-        customBindHost = cfg.host;
+        customBindHost = listenHost;
       };
     auth =
       {
@@ -295,7 +304,12 @@ in {
     disableSignUp = option types.bool true "Disable public account registration.";
     bind = option (types.enum ["loopback" "lan" "tailnet" "custom"]) "loopback" "Server bind mode. For tailnet, set localApiUrl to the reachable API URL for the readiness probe.";
     host = option types.str "127.0.0.1" "Server hostname or address, used as the listener address in custom bind mode.";
-    managedConfig = optional json.type "Nonsecret managed configuration document, written to the Nix store.";
+    managedConfig = lib.mkOption {
+      type = types.nullOr json.type;
+      default = null;
+      apply = checkManagedConfig;
+      description = "Nonsecret managed configuration document, written to the Nix store.";
+    };
     signingSecrets = group {
       decisionSigningSecretFile = optional runtimePath "Protected runtime file holding the decision signing secret.";
       toolActionSigningSecretFile = optional runtimePath "Protected runtime file holding the tool-action signing secret.";
@@ -525,6 +539,10 @@ in {
       {
         assertion = !embedded || cfg.port != cfg.database.embeddedPostgresPort;
         message = "Paperclip controller and embedded database need different ports.";
+      }
+      {
+        assertion = cfg.bind != "custom" || trimmedHost != "";
+        message = "Paperclip custom bind requires a nonempty host.";
       }
       {
         assertion = embedded || cfg.database.connectionStringFile != null;

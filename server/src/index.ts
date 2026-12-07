@@ -104,7 +104,7 @@ import { registerNativeRestartRecheck } from "./services/recovery/ownership-regi
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "./services/execution-recovery-resolution.js";
 import { assertDeploymentDatabaseBeforeMigrations, reconcileDeploymentOnStartup } from "./deployment/startup.js";
 import { atlasExecutionPolicy, embeddedDeploymentIdentity } from "./deployment/runtime.js";
-import { acquireDeploymentLease, assertDeploymentSchemaCompatible, assertSameDeploymentDatabase } from "@paperclipai/db";
+import { acquireDeploymentLease, assertDeploymentSchemaCompatible } from "@paperclipai/db";
 import { deliverPendingPauseResumes } from "./services/issue-tree-resume.js";
 import { deliverBudgetResumeContinuations, type BudgetResumeDelivery } from "./services/budget-resume-continuation.js";
 import { invalidateNativeReplacementDiscovery, reconcileSafeNativeReplacements } from "./services/native-runtime/native-safe-replacement.js";
@@ -539,7 +539,7 @@ async function startServerWithDatabaseTeardown(
   let activeDatabaseConnectionString: string;
   let resolvedEmbeddedPostgresPort: number | null = null;
   let releaseDeploymentLease: (() => Promise<void>) | undefined;
-  const leaseDeployment = async (url: string) => {
+  const leaseDeployment = async (url: string, migrationUrl = url) => {
     if (process.env.PAPERCLIP_DECLARATIVE !== "true") return;
     releaseDeploymentLease = await acquireDeploymentLease(url, () => {
       logger.fatal("Declarative database lease was lost; stopping before further work dispatch");
@@ -549,18 +549,15 @@ async function startServerWithDatabaseTeardown(
       await releaseDeploymentLease?.(); releaseDeploymentLease = undefined;
       if (embeddedPostgresStartedByThisProcess) await (embeddedPostgresSupervisor?.shutdown() ?? embeddedPostgres?.stop());
     };
-    const preflightDb = createDb(url);
-    try { await assertDeploymentDatabaseBeforeMigrations(preflightDb); }
-    finally { await endDatabaseClient(preflightDb, 5); }
+    await assertDeploymentDatabaseBeforeMigrations(url, migrationUrl);
   };
   let startupDbInfo:
     | { mode: "external-postgres"; connectionString: string }
     | { mode: "embedded-postgres"; dataDir: string; port: number };
   if ("deploymentMode" in startupConfig) assertCloudDatabaseContract(startupConfig);
   if (startupConfig.databaseUrl) {
-    await leaseDeployment(startupConfig.databaseUrl);
     const migrationUrl = startupConfig.databaseMigrationUrl ?? startupConfig.databaseUrl;
-    if (process.env.PAPERCLIP_DECLARATIVE === "true") await assertSameDeploymentDatabase(startupConfig.databaseUrl, migrationUrl);
+    await leaseDeployment(startupConfig.databaseUrl, migrationUrl);
     migrationSummary = await ensureMigrations(migrationUrl, "PostgreSQL");
 
     db = createDb(startupConfig.databaseUrl, serverDatabaseClientOptions());

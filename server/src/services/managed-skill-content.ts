@@ -28,6 +28,34 @@ export type SkillContentPublication = {
   afterPublish?: (tx: SkillContentTransaction, skill: SkillContentRow, version: StoredSkillVersion) => Promise<void>;
 };
 
+export function validateSkillContentFiles(files: CompanySkillVersionFileInventoryEntry[]): void {
+  const paths = new Set<string>();
+  let bytes = 0;
+  for (const file of files) {
+    try { assertSkillSnapshotPath(file.path); } catch { throw unprocessable("Invalid skill file path."); }
+    if (paths.has(file.path)) throw unprocessable("Duplicate skill file path.");
+    paths.add(file.path);
+    bytes += skillFileBytes(file).length;
+  }
+  if (files.length > MAX_SKILL_SNAPSHOT_FILES || bytes > MAX_SKILL_SNAPSHOT_BYTES) {
+    throw unprocessable("Skill exceeds package size limits.");
+  }
+  if (!files.some(file => file.path === "SKILL.md" && file.encoding !== "base64")) {
+    throw unprocessable("A skill must contain a UTF-8 SKILL.md file.");
+  }
+}
+
+export function prepareInlineSkillContent(files: CompanySkillVersionFileInventoryEntry[]): PreparedSkillContent {
+  validateSkillContentFiles(files);
+  return {
+    files,
+    packageSnapshotId: null,
+    packageFileMap: null,
+    implicitFileMap: null,
+    contentHash: skillSnapshotHash(files),
+  };
+}
+
 export function managedSkillContent(db: Db, packageDb: Db = db, storage?: StorageService) {
   const packages = skillPackageStore(packageDb, storage);
   const reader = db === packageDb ? packages : skillPackageStore(db, storage, packageDb);
@@ -40,20 +68,7 @@ export function managedSkillContent(db: Db, packageDb: Db = db, storage?: Storag
 
   async function prepare(companyId: string, files: CompanySkillVersionFileInventoryEntry[], signal?: AbortSignal): Promise<PreparedSkillContent> {
     signal?.throwIfAborted();
-    const paths = new Set<string>();
-    let bytes = 0;
-    for (const file of files) {
-      try { assertSkillSnapshotPath(file.path); } catch { throw unprocessable("Invalid skill file path."); }
-      if (paths.has(file.path)) throw unprocessable("Duplicate skill file path.");
-      paths.add(file.path);
-      bytes += skillFileBytes(file).length;
-    }
-    if (files.length > MAX_SKILL_SNAPSHOT_FILES || bytes > MAX_SKILL_SNAPSHOT_BYTES) {
-      throw unprocessable("Skill exceeds package size limits.");
-    }
-    if (!files.some(file => file.path === "SKILL.md" && file.encoding !== "base64")) {
-      throw unprocessable("A skill must contain a UTF-8 SKILL.md file.");
-    }
+    validateSkillContentFiles(files);
     const packageSnapshotId = skillPackageStorageEnabled() ? await packages.prepare(companyId, files, false, signal) : null;
     if (packageSnapshotId && !await packages.verifyDurable(companyId, packageSnapshotId, signal)) {
       throw unprocessable("Skill package is not durably available.");
@@ -154,5 +169,5 @@ export function managedSkillContent(db: Db, packageDb: Db = db, storage?: Storag
     });
   }
 
-  return { read, prepare, publish, create };
+  return { read, prepare, prepareInline: prepareInlineSkillContent, publish, create };
 }

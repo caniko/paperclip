@@ -26,6 +26,8 @@ import { budgetService } from "../services/budgets.js";
 import * as liveEvents from "../services/live-events.js";
 import { companySkillService } from "../services/company-skills.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
+import { managedSkillContent, prepareInlineSkillContent } from "../services/managed-skill-content.js";
+import { MAX_SKILL_SNAPSHOT_BYTES } from "../services/skill-snapshot.js";
 
 let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
 let db: ReturnType<typeof createDb>;
@@ -712,17 +714,29 @@ it("reconciles protected SSH environments at instance level with a credential-fi
   }] } };
   const pin = pins.atlasExecutionPolicy!.admissions[0];
   if (pin.adapterType === "t3code_local") throw new Error("Expected SSH pin");
-  const matching = { ...environment, config: { ...environment.config, host: pin.host,
-    knownHosts: `[${pin.host}]:${pin.port} ${pin.hostKey}`, useHostAuth: false } };
+  const { useHostAuth: _hostAuth, ...environmentConfig } = environment.config;
+  const matching = { ...environment, config: { ...environmentConfig, host: pin.host,
+    knownHosts: `[${pin.host}]:${pin.port} ${pin.hostKey}` } };
   assertAtlasEnvironment(pin, matching);
-  expect(() => assertAtlasEnvironment(pin, { ...matching, config: { ...matching.config, useHostAuth: true } }))
+  assertAtlasEnvironment(pin, { ...matching, config: { ...matching.config, useHostAuth: true } });
+  expect(() => assertAtlasEnvironment(pin, { ...matching, config: { ...matching.config, useHostAuth: false } }))
     .toThrow("differs from the controller pin");
+  const { useHostAuth: _declaredHostAuth, ...sshConfig } = declaration.environments.atlas.fields.config;
+  const omitted = { ...declaration, environments: { atlas: { ...declaration.environments.atlas,
+    fields: { ...declaration.environments.atlas.fields, config: sshConfig } } } };
   for (const apply of [false, true]) {
     const scoped = { descriptor: pins, config, apply, singleOwner: false };
-    await expect(reconcileDeployment(db, declaration, scoped)).rejects.toThrow("require useHostAuth to be false or omitted");
-    expect((await reconcileDeployment(db, withoutHostAuth, scoped)).differences).toEqual([]);
+    await expect(reconcileDeployment(db, withoutHostAuth, scoped)).rejects.toThrow("require useHostAuth to be true or omitted");
+    await expect(reconcileDeployment(db, { ...declaration, environments: {}, agents: {} }, scoped))
+      .rejects.toThrow("require useHostAuth to be true or omitted");
   }
-  const withSkills = { ...withoutHostAuth, agents: { worker: { ...declaration.agents.worker, skills: [] } } };
+  for (const candidate of [declaration, omitted]) {
+    const scoped = { descriptor: pins, config, singleOwner: false };
+    expect((await reconcileDeployment(db, candidate, { ...scoped, apply: false })).bindings["environment/atlas"]).toBe(environmentId);
+    expect((await reconcileDeployment(db, candidate, { ...scoped, apply: true })).bindings["environment/atlas"]).toBe(environmentId);
+    expect((await environmentService(db).getById(environmentId))?.config.useHostAuth).not.toBe(false);
+  }
+  const withSkills = { ...declaration, agents: { worker: { ...declaration.agents.worker, skills: [] } } };
   for (const apply of [false, true]) {
     await expect(reconcileDeployment(db, withSkills, { descriptor: pins, config, apply, singleOwner: false }))
       .rejects.toThrow("Declared skills are unsupported for pinned Atlas agents");
@@ -978,6 +992,7 @@ it("requires explicit skill adoption and rejects invalid sources and foreign-com
   const { bindings } = await reconcile(base);
   const [unmanaged] = await db.insert(companySkills).values({
     companyId: bindings["company/example"], key: "local/existing", slug: "existing", name: "Original", markdown: "# Original",
+    sourceType: "managed",
   }).returning();
   const fields = { key: "existing", name: "Owned", markdown: "# Adopted" };
   const skill = { company: "example", fields };
@@ -1021,6 +1036,85 @@ it("requires explicit skill adoption and rejects invalid sources and foreign-com
   expect((await db.select().from(companySkills).where(eq(companySkills.id, unmanaged.id)))[0])
     .toMatchObject({ key: unmanaged.key, name: "Owned", markdown: "# Adopted" });
 });
+
+it("rejects disk-backed skill adoption in plan and apply without publishing a version", async () => {
+  const base = { version: 1, owner: "disk-skill-adoption", companies: { example: { fields: { name: "Disk skill" } } } };
+  const { bindings } = await reconcile(base);
+  const sourceLocator = join(root, "disk-backed-skill");
+  const [skill] = await db.insert(companySkills).values({
+    companyId: bindings["company/example"], key: "local/disk-guide", slug: "disk-guide",
+    name: "Disk guide", markdown: "# Installed", sourceType: "local_path", sourceLocator,
+  }).returning();
+  const declaration = { ...base, skills: { guide: {
+    company: "example", adopt: skill.id, fields: { key: skill.slug, name: skill.name, markdown: "# Declared" },
+  } } };
+  for (const apply of [false, true]) {
+    await expect(reconcile(declaration, apply)).rejects.toThrow("Cannot adopt a local_path skill");
+  }
+  const [unchanged] = await db.select().from(companySkills).where(eq(companySkills.id, skill.id));
+  expect(unchanged).toMatchObject({ sourceType: "local_path", sourceLocator, markdown: "# Installed", currentVersionId: null });
+});
+
+it("enforces aggregate skill package byte limits before publishing inline updates", async () => {
+  const auxChunkBytes = 10 * 1024 * 1024;
+  const exactSkillBytes = 16;
+  const fullChunks = Math.floor((MAX_SKILL_SNAPSHOT_BYTES - exactSkillBytes) / auxChunkBytes);
+  const tailBytes = MAX_SKILL_SNAPSHOT_BYTES - exactSkillBytes - fullChunks * auxChunkBytes;
+  const chunkText = "a".repeat(auxChunkBytes);
+  const auxFiles = [
+    ...Array.from({ length: fullChunks }, (_, index) => ({
+      path: `references/part-${index}.txt`,
+      kind: "reference" as const,
+      content: chunkText,
+    })),
+    ...(tailBytes > 0 ? [{ path: "references/tail.txt", kind: "reference" as const, content: "b".repeat(tailBytes) }] : []),
+  ];
+  const exactMarkdown = `# ${"x".repeat(exactSkillBytes - 3)}\n`;
+  const overMarkdown = `# ${"x".repeat(exactSkillBytes - 2)}\n`;
+  expect(Buffer.byteLength(exactMarkdown)).toBe(exactSkillBytes);
+  expect(Buffer.byteLength(overMarkdown)).toBe(exactSkillBytes + 1);
+
+  expect(prepareInlineSkillContent([...auxFiles, { path: "SKILL.md", kind: "skill", content: exactMarkdown }]).files)
+    .toHaveLength(auxFiles.length + 1);
+  expect(() => prepareInlineSkillContent([...auxFiles, { path: "SKILL.md", kind: "skill", content: overMarkdown }]))
+    .toThrow("Skill exceeds package size limits.");
+
+  const base = {
+    version: 1, owner: "skill-size-bound", companies: { example: { fields: { name: "Skill size bound" } } },
+  };
+  const { bindings } = await reconcile(base);
+  const companyId = bindings["company/example"];
+  const initialMarkdown = "# Init\n";
+  const initialFiles = [...auxFiles, { path: "SKILL.md", kind: "skill" as const, content: initialMarkdown }];
+  const content = managedSkillContent(db);
+  const created = await content.create({
+    companyId,
+    key: `company/${companyId}/bounded-skill`,
+    slug: "bounded-skill",
+    name: "Bounded skill",
+    sourceType: "managed",
+    markdown: initialMarkdown,
+    fileInventory: initialFiles.map(({ path, kind }) => ({ path, kind })),
+  }, prepareInlineSkillContent(initialFiles), { type: "system" }, { label: "Initial near-limit package" });
+  const declare = (markdown: string) => ({
+    ...base,
+    skills: {
+      bounded: {
+        company: "example",
+        adopt: created.skill.id,
+        fields: { key: "bounded-skill", name: "Bounded skill", markdown },
+      },
+    },
+  });
+  await reconcile(declare(exactMarkdown));
+  const [atLimit] = await db.select().from(companySkills).where(eq(companySkills.id, created.skill.id));
+  expect(atLimit).toMatchObject({ markdown: exactMarkdown });
+  expect(atLimit.currentVersionId).not.toBe(created.version.id);
+
+  await expect(reconcile(declare(overMarkdown))).rejects.toThrow("Skill exceeds package size limits.");
+  const [stillAtLimit] = await db.select().from(companySkills).where(eq(companySkills.id, created.skill.id));
+  expect(stillAtLimit).toMatchObject({ markdown: exactMarkdown, currentVersionId: atLimit.currentVersionId });
+}, 60_000);
 
 it("requires installed plugins and updates only declared non-secret settings for declared companies", async () => {
   const base = {

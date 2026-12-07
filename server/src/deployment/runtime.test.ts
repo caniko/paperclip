@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { chmodSync } from "node:fs";
-import { atlasExecutionPolicy, deploymentDescriptorSchema, deploymentEnvironment, isAtlasT3CodeAdmission, loadDeploymentDescriptor, readCredential, validateDeploymentConfig } from "./runtime.js";
+import { atlasExecutionPolicy, deploymentDescriptorSchema, deploymentEnvironment, deploymentServerCredential, isAtlasT3CodeAdmission, loadDeploymentDescriptor, readCredential, validateDeploymentConfig } from "./runtime.js";
 import { prepareAtlasT3Target } from "../services/heartbeat/atlas-execution.js";
 import { getManagedInstanceConfig } from "../services/managed-config.js";
 import { isCloudManagedInstance } from "../services/cloud-instance.js";
@@ -90,6 +90,7 @@ describe("declarative startup credentials", () => {
   });
 
   it.each([
+    ["auth", "Authentication"],
     ["agentJwt", "Agent JWT"],
     ["decisionSigning", "Decision"],
     ["toolActionSigning", "Tool action"],
@@ -98,10 +99,17 @@ describe("declarative startup credentials", () => {
     const file = join(home, "signing-key");
     const descriptor = { version: 1 as const, home, instance: "one", configFile: "/config.json",
       credentialFiles: {}, serverCredentials: { [credential]: file } };
-    writeFileSync(file, `  ${"a".repeat(31)}\n`, { mode: 0o600 });
+    writeFileSync(file, `   ${"a".repeat(29)}`, { mode: 0o600 });
     expect(() => deploymentEnvironment(descriptor, {})).toThrow(`${label} signing secret must contain at least 32 characters`);
-    writeFileSync(file, `  ${"a".repeat(32)}\n`);
-    expect(() => deploymentEnvironment(descriptor, {})).not.toThrow();
+    const secret = "a".repeat(32);
+    writeFileSync(file, `  ${secret}\n`);
+    deploymentEnvironment(descriptor, {});
+    try {
+      vi.stubEnv("PAPERCLIP_DECLARATIVE", "true");
+      expect(deploymentServerCredential(credential)).toBe(credential === "auth" ? `  ${secret}` : secret);
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("signs with the trimmed controller-only JWT secret without exposing it to a child", () => {
@@ -147,6 +155,8 @@ describe("declarative startup credentials", () => {
       "PAPERCLIP_AGENT_JWT_SECRET", "MY_API_KEY_FILE", "LOGIN_SECRET_CUSTOM_SUFFIX", "AWS_SECRET_ACCESS_KEY",
       "AWS_ACCESS_KEY_ID", "AWS_SESSION_TOKEN", "DATABASE_URL", "DATABASE_URL_READONLY", "BETTER_AUTH_TRUSTED_ORIGINS",
       "S3_ACCESS_KEY_ID", "GIT_CONFIG_ACCESS_KEYS", "ACCESS_KEY",
+      "GIT_CONFIG_SECRET", "GIT_CONFIG_TOKEN", "GIT_CONFIG_KEY_FOO", "GIT_CONFIG_VALUE_FOO",
+      "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_NOSYSTEM", "MY_KEY_ID",
       "SESSION_COOKIE", "SESSION_COOKIE_JAR", "PAPERCLIP_WORKSPACE_COOKIE_NAME", "MY_KEY_FILE", "PAPERCLIP_UNKNOWN",
       "MY_PASSWORD_FILE", "MY_CREDENTIAL_FILE", "MY_TOKEN_CACHE",
       "PORT", "HOST", "PAPERCLIP_BIND", "PAPERCLIP_BIND_HOST", "PAPERCLIP_PORT", "PAPERCLIP_WORKSPACE_API_KEY"]) {
@@ -160,7 +170,8 @@ describe("declarative startup credentials", () => {
       "HEARTBEAT_SCHEDULER_ENABLED", "PAPERCLIP_AUTH_RATE_LIMIT_ENABLED", "PAPERCLIP_ENABLE_COMPANY_DELETION",
       "PAPERCLIP_LOG_LEVEL",
       "PAPERCLIP_CHAT_WEBHOOK_PUBLIC_URL", "PAPERCLIP_HIDDEN_SETTINGS", "PAPERCLIP_SETTING_DEFAULTS",
-      "TRUST_PROXY", "GNUPGHOME", "GIT_CONFIG_NOSYSTEM", "EXTRA_NOTE",
+      "TRUST_PROXY", "GNUPGHOME", "EXTRA_NOTE",
+      "GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0",
       "PAPERCLIP_SECRETS_AWS_DEPLOYMENT_ID", "PAPERCLIP_SECRETS_AWS_KMS_KEY_ID", "AWS_REGION",
     ].map(key => [key, "fixture"]));
     const ambientOnly = deploymentEnvironment(deploymentDescriptorSchema.parse(base), approved);

@@ -21,22 +21,46 @@ lib: let
     ".*-----BEGIN ([A-Z ]+ )?PRIVATE KEY-----.*"
     "[Bb][Ee][Aa][Rr][Ee][Rr][[:space:]]+[^[:space:]].*"
   ];
-  isNonSecret = value:
+  isNonSecret = isSecretKey: value:
     if builtins.isString value
     then
       builtins.match tokenPattern (lib.trim value) == null
       && builtins.match "[A-Za-z][A-Za-z0-9+.-]*://[^/[:space:]]*@.*" value == null
     else if builtins.isList value
-    then lib.all isNonSecret value
+    then lib.all (isNonSecret isSecretKey) value
     else if builtins.isAttrs value
-    then (value.type or null) != "secret_ref" && lib.all (key: !isCredentialKey key && isNonSecret value.${key}) (builtins.attrNames value)
+    then (value.type or null) != "secret_ref" && lib.all (key: !isSecretKey key && isNonSecret isSecretKey value.${key}) (builtins.attrNames value)
     else true;
+
+  # Mirror SECRET_LIKE_CONFIG_KEY_PATTERN in server/src/services/managed-config.ts.
+  isManagedSecretKey = key:
+    builtins.match ".*(api[-_]?key|token|secret|password|credential).*" (lib.toLower key) != null;
+  checkEnvironmentConfig = env: field:
+    !(builtins.hasAttr field env)
+    || (builtins.isAttrs env.${field} && isNonSecret isManagedSecretKey env.${field});
 in {
   inherit isCredentialKey;
   checkManifest = manifest: let
     plugins = manifest.plugins or null;
   in
-    assert lib.assertMsg (!builtins.isAttrs plugins || lib.all (plugin: isNonSecret (plugin.config or null)) (builtins.attrValues plugins))
-    "Paperclip declared plugin configuration must not contain credentials.";
+    assert lib.assertMsg (plugins == null || (
+      builtins.isAttrs plugins
+      && lib.all (plugin: builtins.isAttrs plugin && isNonSecret isCredentialKey (plugin.config or null)) (builtins.attrValues plugins)
+    ))
+    "Paperclip declared plugins must be an attribute set of plugin objects with nonsecret configuration.";
     manifest;
+  checkManagedConfig = config:
+    assert lib.assertMsg (config == null || (
+      builtins.isAttrs config
+      && (!(config ? environments) || (
+        builtins.isList config.environments
+        && lib.all (env:
+          builtins.isAttrs env
+          && checkEnvironmentConfig env "config"
+          && checkEnvironmentConfig env "driverConfig")
+        config.environments
+      ))
+    ))
+    "Paperclip managedConfig must be an object with an optional environments list of objects; config and driverConfig must be nonsecret objects when present.";
+    config;
 }
