@@ -223,4 +223,38 @@ describe("declarative plugin config references and dynamic properties", () => {
     expect(() => validateDeclaredPluginConfig({ mode: "plain", value: "ordinary-text" }, schema, { mode: "secret", value: secretId }))
       .toThrow("cannot replace a value containing a runtime secret binding");
   });
+
+  it("uses structural equality for object/array const and enum discriminants", () => {
+    const schema = {
+      type: "object",
+      oneOf: [
+        {
+          type: "object",
+          properties: {
+            selector: { const: { kind: "secret", tags: ["a"] } },
+            value: reference,
+          },
+          required: ["selector", "value"],
+          additionalProperties: false,
+        },
+        {
+          type: "object",
+          properties: {
+            selector: { enum: [{ kind: "plain", tags: ["b"] }] },
+            value: { type: "string" },
+          },
+          required: ["selector", "value"],
+          additionalProperties: false,
+        },
+      ],
+    };
+    expect(() => validateDeclaredPluginConfig({
+      selector: { kind: "secret", tags: ["a"] },
+      value: "literal-secret",
+    }, schema, undefined)).toThrow("must not contain credentials");
+    expect(() => validateDeclaredPluginConfig({
+      selector: { kind: "plain", tags: ["b"] },
+      value: "ordinary-text",
+    }, schema, undefined)).not.toThrow();
+  });
 });

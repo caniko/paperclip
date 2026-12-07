@@ -13,7 +13,7 @@ function resolveEnvFilePath(configPath?: string) {
   return path.resolve(path.dirname(resolveConfigPath(configPath)), ".env");
 }
 const loadedEnvFiles = new Set<string>();
-let processRepairedJwt: { filePath: string; secret: string } | null = null;
+let fileLoadedJwt: { filePath: string; secret: string } | null = null;
 
 function isNonEmpty(value: unknown): value is string {
   return typeof value === "string" && value.trim().length > 0;
@@ -60,19 +60,28 @@ export function loadAgentJwtEnvFile(filePath = resolveEnvFilePath()): void {
 
   if (!fs.existsSync(filePath)) return;
   loadedEnvFiles.add(filePath);
+  const hadJwtBeforeLoad = process.env[JWT_SECRET_ENV_KEY] !== undefined;
   loadDotenv({ path: filePath, override: false, quiet: true });
+  if (!hadJwtBeforeLoad && process.env[JWT_SECRET_ENV_KEY] !== undefined) {
+    fileLoadedJwt = { filePath, secret: process.env[JWT_SECRET_ENV_KEY]! };
+  }
 }
 
 export function readAgentJwtSecretFromEnv(configPath?: string): string | null {
   const envFilePath = resolveEnvFilePath(configPath);
   const current = process.env[JWT_SECRET_ENV_KEY];
   if (
-    processRepairedJwt
-    && current === processRepairedJwt.secret
-    && processRepairedJwt.filePath !== envFilePath
+    fileLoadedJwt
+    && current === fileLoadedJwt.secret
+    && fileLoadedJwt.filePath !== envFilePath
   ) {
-    // Do not reuse a key repaired for another configPath as an operator override.
-    return readAgentJwtSecretFromEnvFile(envFilePath);
+    // Do not reuse a key loaded/repaired for another configPath as an operator override.
+    const fileSecret = readAgentJwtSecretFromEnvFile(envFilePath);
+    if (fileSecret) {
+      fileLoadedJwt = { filePath: envFilePath, secret: fileSecret };
+      process.env[JWT_SECRET_ENV_KEY] = fileSecret;
+    }
+    return fileSecret;
   }
   loadAgentJwtEnvFile(envFilePath);
   return parseAgentJwtSigningSecret(process.env[JWT_SECRET_ENV_KEY]) ?? null;
@@ -103,8 +112,8 @@ export function ensureAgentJwtSecret(configPath?: string): { secret: string; cre
   // dotenv will not replace a short value already loaded into this process,
   // and loadedEnvFiles caches an existing .env even when JWT was absent.
   // Track the source config so another config in the same process does not
-  // treat this process-local repair as an operator override.
-  processRepairedJwt = { filePath: envFilePath, secret };
+  // treat a file-derived key as an operator override.
+  fileLoadedJwt = { filePath: envFilePath, secret };
   process.env[JWT_SECRET_ENV_KEY] = secret;
 
   return { secret, created };

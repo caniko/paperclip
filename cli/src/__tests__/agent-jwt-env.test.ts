@@ -127,6 +127,35 @@ describe("agent jwt env helpers", () => {
     expect(ensureAgentJwtSecret(configC)).toEqual({ secret: operatorOverride, created: false });
   });
 
+  it("activates preexisting config B key after repairing A and does not leak populated A into empty B", () => {
+    const configA = tempConfigPath();
+    const configB = tempConfigPath();
+    const keyB = "b".repeat(32);
+    fs.writeFileSync(resolveAgentJwtEnvFile(configB), `PAPERCLIP_AGENT_JWT_SECRET=${keyB}\n`, { mode: 0o600 });
+
+    const repairedA = ensureAgentJwtSecret(configA);
+    expect(repairedA.created).toBe(true);
+    expect(process.env.PAPERCLIP_AGENT_JWT_SECRET).toBe(repairedA.secret);
+
+    expect(readAgentJwtSecretFromEnv(configB)).toBe(keyB);
+    expect(process.env.PAPERCLIP_AGENT_JWT_SECRET).toBe(keyB);
+    expect(agentJwtSecretCheck(configB).status).toBe("pass");
+
+    const populated = tempConfigPath();
+    const empty = tempConfigPath();
+    const populatedKey = "p".repeat(32);
+    fs.writeFileSync(resolveAgentJwtEnvFile(populated), `PAPERCLIP_AGENT_JWT_SECRET=${populatedKey}\n`, { mode: 0o600 });
+    delete process.env.PAPERCLIP_AGENT_JWT_SECRET;
+    expect(readAgentJwtSecretFromEnv(populated)).toBe(populatedKey);
+    expect(process.env.PAPERCLIP_AGENT_JWT_SECRET).toBe(populatedKey);
+
+    const ensuredEmpty = ensureAgentJwtSecret(empty);
+    expect(ensuredEmpty.created).toBe(true);
+    expect(ensuredEmpty.secret).not.toBe(populatedKey);
+    expect(readAgentJwtSecretFromEnvFile(resolveAgentJwtEnvFile(empty))).toBe(ensuredEmpty.secret);
+    expect(process.env.PAPERCLIP_AGENT_JWT_SECRET).toBe(ensuredEmpty.secret);
+  });
+
   it("quotes hash-prefixed env values so dotenv round-trips them", () => {
     const configPath = tempConfigPath();
     const envPath = resolveAgentJwtEnvFile(configPath);

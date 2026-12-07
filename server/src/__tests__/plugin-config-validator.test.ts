@@ -204,6 +204,46 @@ describe("validateInstanceConfig secret-ref array items", () => {
       parentTypeWithAllOf: { type: "secret_ref", secretId: "bad" },
     }, complex).valid).toBe(false);
   });
+
+  it("resolves nested relative $id resources and Draft-07 schema dependencies while preserving array dependencies", () => {
+    const relAndDeps = {
+      $id: "https://example.test/dir/root.json",
+      type: "object",
+      properties: {
+        child: {
+          $id: "sub.json",
+          type: "object",
+          definitions: { secret: { type: "string", format: "secret-ref" } },
+          properties: { signing: { $ref: "#/definitions/secret" } },
+        },
+        useAuth: { type: "boolean" },
+        depTrigger: { type: "string" },
+        depTarget: { type: "string" },
+      },
+      dependencies: {
+        useAuth: {
+          properties: {
+            depSecret: { type: "string", format: "secret-ref" },
+          },
+          required: ["depSecret"],
+        },
+        depTrigger: ["depTarget"],
+      },
+    } as unknown as JsonSchema;
+    expect(validateInstanceConfig({
+      child: { signing: binding },
+      useAuth: true,
+      depSecret: binding,
+      depTrigger: "go",
+      depTarget: "present",
+    }, relAndDeps)).toEqual({ valid: true });
+    expect(validateInstanceConfig({
+      child: { signing: binding },
+      useAuth: true,
+      depSecret: { type: "secret_ref", secretId: "bad" },
+    }, relAndDeps).valid).toBe(false);
+    expect(validateInstanceConfig({ depTrigger: "go" }, relAndDeps).valid).toBe(false);
+  });
 });
 
 describe("validateInstanceConfig secret-ref parsing matches the secrets handler", () => {

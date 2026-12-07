@@ -53,7 +53,8 @@ lib: let
   isRequiredSafeString = isSecretKey: attrs: field:
     builtins.hasAttr field attrs
     && builtins.isString attrs.${field}
-    && lib.trim attrs.${field} != ""
+    && attrs.${field} != ""
+    && attrs.${field} == lib.trim attrs.${field}
     && isNonSecret isSecretKey attrs.${field};
   isOptionalSafeString = isSecretKey: attrs: field:
     !(builtins.hasAttr field attrs)

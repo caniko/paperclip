@@ -96,7 +96,14 @@ function rewriteSecretRefSchema(
 
   const hasId = isSchemaResourceId(node.$id);
   const activeRoot = hasId ? node : resourceRoot;
-  const activeUri = hasId ? (node.$id as string).trim() : resourceUri;
+  let activeUri = resourceUri;
+  if (hasId) {
+    try {
+      activeUri = new URL((node.$id as string).trim(), resourceUri).href.split("#")[0]!;
+    } catch {
+      activeUri = (node.$id as string).trim().split("#")[0]!;
+    }
+  }
   const activePointer = hasId ? "#" : pointer;
   const childPointer = (segment: string) =>
     activePointer === "#" ? `#/${encodePointerSegment(segment)}` : `${activePointer}/${encodePointerSegment(segment)}`;
@@ -115,6 +122,20 @@ function rewriteSecretRefSchema(
         );
       }
       rewritten[key] = mapCopy;
+    } else if (key === "dependencies" && isSchemaObject(value)) {
+      const mapPrefix = childPointer(key);
+      const depCopy: Record<string, unknown> = {};
+      for (const [entryKey, entryValue] of Object.entries(value)) {
+        depCopy[entryKey] = isSchemaObject(entryValue)
+          ? rewriteSecretRefSchema(
+              entryValue,
+              activeRoot,
+              activeUri,
+              `${mapPrefix}/${encodePointerSegment(entryKey)}`,
+            )
+          : entryValue;
+      }
+      rewritten[key] = depCopy;
     } else if (SCHEMA_ARRAY_KEYS.has(key) && Array.isArray(value)) {
       const arrayPrefix = childPointer(key);
       rewritten[key] = value.map((item, index) =>

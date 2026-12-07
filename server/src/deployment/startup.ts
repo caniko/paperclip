@@ -43,7 +43,8 @@ async function checkDeploymentNamespace(db: Db, instance: string, owner: string)
   // cannot use the journal schema. Refuse layouts where discovery can select
   // a table outside the deployment namespace.
   const [tables] = await db.execute<{
-    identity: string | null; ledger: string | null; namespace: string; journalMatches: boolean;
+    identity: string | null; ledger: string | null; namespace: string;
+    identityInSchema: boolean; ledgerInSchema: boolean; journalMatches: boolean;
   }>(sql`
     with deployment as (
       select current_schema() as schema, to_regclass('instance_settings') as identity,
@@ -57,6 +58,8 @@ async function checkDeploymentNamespace(db: Db, instance: string, owner: string)
            jsonb_build_array(schema, current_schemas(false), companies::oid,
              to_regclass('__drizzle_migrations')::oid, (select array_agg(oid order by oid) from journals)
            )::text as namespace,
+           coalesce((select n.nspname = d.schema from pg_class c join pg_namespace n on n.oid = c.relnamespace where c.oid = d.identity), false) as "identityInSchema",
+           coalesce((select n.nspname = d.schema from pg_class c join pg_namespace n on n.oid = c.relnamespace where c.oid = d.ledger), false) as "ledgerInSchema",
            coalesce(d.schema = 'public', false)
            and not exists (
              select 1 from pg_class c join pg_namespace n on n.oid = c.relnamespace
@@ -74,12 +77,12 @@ async function checkDeploymentNamespace(db: Db, instance: string, owner: string)
            ), true) from journals j) as "journalMatches"
       from deployment d
   `);
-  if (tables.identity !== null) {
+  if (tables.identity !== null && tables.identityInSchema) {
     const [identity] = await db.select({ general: instanceSettings.general }).from(instanceSettings)
       .where(eq(instanceSettings.singletonKey, "deployment"));
     assertDeploymentIdentity(identity?.general, instance, owner);
   }
-  if (tables.ledger !== null) {
+  if (tables.ledger !== null && tables.ledgerInSchema) {
     const [foreign] = await db.select({ owner: deploymentResources.owner }).from(deploymentResources)
       .where(ne(deploymentResources.owner, owner)).limit(1);
     if (foreign) throw new DeploymentPolicyError("ownerMismatch");

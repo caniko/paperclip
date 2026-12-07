@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { looksLikeCredentialToken, type JsonSchema } from "@paperclipai/shared";
 import { SECRET_PAYLOAD_KEY_RE } from "../redaction.js";
 import { isSchemaObject, isSchemaResourceId, parseSecretRefBindingObject, resolveLocalSchemaRef } from "../services/json-schema-secret-refs.js";
@@ -52,8 +53,8 @@ function branchExcludedByDiscriminant(
     if (isSchemaObject(schema.properties)) {
       for (const [key, propSchema] of Object.entries(schema.properties)) {
         if (!Object.hasOwn(value, key) || !isSchemaObject(propSchema)) continue;
-        if (Object.hasOwn(propSchema, "const") && propSchema.const !== value[key]) return true;
-        if (Array.isArray(propSchema.enum) && !propSchema.enum.includes(value[key])) return true;
+        if (Object.hasOwn(propSchema, "const") && !isDeepStrictEqual(propSchema.const, value[key])) return true;
+        if (Array.isArray(propSchema.enum) && !propSchema.enum.some((candidate) => isDeepStrictEqual(candidate, value[key]))) return true;
       }
     }
     return false;

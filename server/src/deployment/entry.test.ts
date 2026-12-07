@@ -383,6 +383,7 @@ it("refuses a non-public deployment namespace and a partitioned migration journa
   try {
     await offDb.execute(sql`create schema fallback_ns`);
     await offDb.execute(sql`create table fallback_ns.companies (id uuid primary key)`);
+    await offDb.execute(sql`create table fallback_ns.instance_settings (unrelated int)`);
     writeFileSync(appFile, offSchemaUrl.toString());
     writeFileSync(migrationFile, offSchemaUrl.toString());
     const rejected = await command("apply");
