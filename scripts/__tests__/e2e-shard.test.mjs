@@ -564,7 +564,7 @@ test("the prepared native Stop job matches the immutable PR caller pin byte-for-
   assert.ok(job, "pr-trusted.yml must define the native_composer_stop job");
   assert.match(
     readFileSync(prCallerWorkflow, "utf8"),
-    /pr-trusted\.yml@bcb5f45ffc42d44d5db8315c8c1cb67fdae8f3d7/,
+    /pr-trusted\.yml@88051a0775244a441355dcbf4887c338411d4c86/,
   );
   // Hash the pinned job body so this check also works in shallow CI checkouts.
   assert.equal(
