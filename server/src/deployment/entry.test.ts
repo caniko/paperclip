@@ -62,7 +62,7 @@ const launch = (command: string) =>
       descriptorFile,
       command,
     ],
-    { env: { ...process.env, PAPERCLIP_BUNDLED_PLUGIN_ROOT: bundle.root, UNRELATED_TEST_SECRET: "must-not-reach-server" }, stdio: ["ignore", "pipe", "pipe"] },
+    { env: { ...process.env, PAPERCLIP_BUNDLED_PLUGIN_ROOT: bundle.root, PGMAX: "1", UNRELATED_TEST_SECRET: "must-not-reach-server" }, stdio: ["ignore", "pipe", "pipe"] },
   );
 async function command(name: string) {
   const started = performance.now();
@@ -163,7 +163,7 @@ beforeAll(async () => {
       configFile: join(root, "config.json"),
       manifestFile: join(root, "manifest.json"),
       managedConfigFile,
-      extraEnv: ["PAPERCLIP_BUNDLED_PLUGIN_ROOT"],
+      extraEnv: ["PAPERCLIP_BUNDLED_PLUGIN_ROOT", "PGMAX"],
       serverCredentials: { auth: join(root, "auth"), database: join(root, "database"), migration: join(root, "migration") },
       credentialFiles: { bridge: join(root, "bridge"), gateway: join(root, "gateway") },
       bootstrap: { email: "operator@example.test", name: "Entry operator", passwordFile: join(root, "password") },

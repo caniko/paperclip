@@ -92,7 +92,7 @@ async function loadSkillMarkdown(fields: DeploymentManifest["skills"][string]["f
 
 export async function reconcileDeployment(db: Db, raw: unknown, options: {
   apply: boolean; descriptor: DeploymentDescriptor; config: Config; singleOwner: boolean;
-  provisionBundledPlugins?: () => Promise<void>;
+  provisionBundledPlugins?: (tx: Db) => Promise<void>;
 }) {
   let stage = "manifest";
   try {
@@ -157,7 +157,7 @@ export async function reconcileDeployment(db: Db, raw: unknown, options: {
       throw new DeploymentPolicyError("ownerMismatch");
     }
     // Provision only after identifying the database under the reconciliation lock.
-    await options.provisionBundledPlugins?.();
+    await options.provisionBundledPlugins?.(tx);
     const owned = ledger.filter((b) => b.owner === m.owner);
     if (options.apply && (Object.keys(m.projectWorkspaces).length || owned.some((b) => b.kind === "workspace"))) {
       await tx.execute(sql`lock table project_workspaces in share row exclusive mode`);

@@ -488,7 +488,7 @@ export interface BundledPluginStartup {
   managed: boolean;
   managedBundledPluginKeys: readonly string[];
   loaderOptions: PluginLoaderOptions;
-  ensureManifests(loader?: PluginLoader, lifecycle?: PluginLifecycleManager): Promise<void>;
+  ensureManifests(loader?: PluginLoader, lifecycle?: PluginLifecycleManager, txDb?: Db): Promise<void>;
 }
 
 /** Resolve the catalog once; declarative startup registers it before applying plugin config. */
@@ -521,7 +521,15 @@ export function prepareBundledPluginStartup(db: Db, opts: {
     managed,
     managedBundledPluginKeys: managed ? installs.map(install => install.pluginKey) : [],
     loaderOptions,
-    ensureManifests(loader, lifecycle) {
+    ensureManifests(loader, lifecycle, txDb) {
+      if (txDb) {
+        return ensureBundledPlugins(installs, {
+          registry: pluginRegistryService(txDb),
+          loader: loader ?? pluginLoader(txDb, loaderOptions),
+          lifecycle: lifecycle ?? pluginLifecycleManager(txDb),
+          logger,
+        }, { reinstallUninstalled: managed, preservePackagePath: managed });
+      }
       return manifestsReady ??= ensureBundledPlugins(installs, {
         registry: pluginRegistryService(db),
         loader: loader ?? pluginLoader(db, loaderOptions),

@@ -42,7 +42,7 @@ export async function reconcileDeploymentOnStartup(db: Db, config: Config, bundl
   const { descriptor, manifest } = readStartupDeclaration();
   const result = await reconcileDeployment(db, manifest, {
     apply: true, descriptor, config, singleOwner: true,
-    provisionBundledPlugins: () => bundles.ensureManifests(),
+    provisionBundledPlugins: (tx) => bundles.ensureManifests(undefined, undefined, tx),
   });
   await publishDeploymentBindings(descriptor, result);
   // Reconciliation has verified the explicitly provisioned key against the
