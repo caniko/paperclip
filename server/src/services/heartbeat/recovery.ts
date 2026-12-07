@@ -2,6 +2,7 @@ import { settleOwnableKind } from "../recovery/ownership-invariant-report.js";
 import { isRunHandedOffForShutdown, markRunHandedOffForShutdown } from "./shutdown-handoff.js";
 import { ORPHANED_RUN_LEASE_FAILURE_REASON, recheckHeldAtlasM3Lease } from "../environment-run-lease-settlement.js";
 import { ENVIRONMENT_LEASE_CONTROLLER_KEY } from "../environment-lease-controller.js";
+import { atlasM3LeaseCanRelease } from "../environment-lease-release-state.js";
 import { leaseReleaseRetryDueAt, readLeaseReleaseDeferral } from "../environment-lease-release-deferral.js";
 import { readNativeStartupCleanup, readNativeStartupContext } from "../native-runtime/native-startup-cleanup.js";
 import { legacyWorkspaceRecoveryNotMigrated } from "../legacy-workspace-recovery-migration.js";
@@ -1849,7 +1850,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
     const cursorKey = opts.leaseId ? null : opts.companyId ?? "*";
     const after = cursorKey === null ? undefined : orphanRunLeaseCursors.get(cursorKey);
     const scoped = await db
-      .select({ lease: environmentLeases })
+      .select({ lease: environmentLeases, atlasM3Held: sql<boolean>`not (${atlasM3LeaseCanRelease()})` })
       .from(environmentLeases)
       .leftJoin(heartbeatRuns, eq(environmentLeases.heartbeatRunId, heartbeatRuns.id))
       .where(and(
@@ -1871,13 +1872,13 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
         && await nativeWorkspaceExportPendingForLease(db, lease)
         && await preserveOrphanedNativeWorkspace(db, lease, { onDeferredDeadline: opts.onDeferredDeadline })) recovered += 1;
     }
-    for (const { lease } of scoped) {
-      if (lease.heartbeatRunId && !localRuns.has(lease.heartbeatRunId) && lease.metadata?.atlasM3StopReceipt) {
+    for (const { lease, atlasM3Held } of scoped) {
+      if (atlasM3Held && lease.heartbeatRunId && !localRuns.has(lease.heartbeatRunId)) {
         if (await recheckHeldAtlasM3Lease(db, lease)) {
           recovered += 1;
           continue;
         }
-        opts.onDeferredDeadline?.(Date.now() + 60_000);
+        if (lease.metadata?.atlasM3StopReceipt) opts.onDeferredDeadline?.(Date.now() + 60_000);
       }
       if (await retryTerminalRunLeaseRelease(lease, localRuns, opts.onDeferredDeadline)) recovered += 1;
     }

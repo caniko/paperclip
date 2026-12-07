@@ -1,10 +1,10 @@
-import { randomUUID } from "node:crypto";
+import { generateKeyPairSync, randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { WebSocketServer } from "ws";
 import { mkdir, mkdtemp, realpath, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
@@ -17,11 +17,13 @@ import {
   environmentLeases,
   environments,
   executionWorkspaces,
+  heartbeatRunEvents,
   heartbeatRuns,
   issues,
   projects,
   projectWorkspaces,
 } from "@paperclipai/db";
+import * as m3 from "@paperclipai/adapter-t3code-local/server";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
@@ -41,6 +43,7 @@ import * as router from "../services/ai-connection-router.js";
 import * as secrets from "../services/secrets.js";
 import * as workspaces from "../services/heartbeat/workspace-preparation.js";
 import { verifyLocalAgentJwt } from "../agent-auth-jwt.js";
+import { logger } from "../middleware/logger.js";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
@@ -359,7 +362,7 @@ describeEmbeddedPostgres("heartbeat local environment lifecycle", () => {
         return atlas.acquireAtlasExecution({ environments: svc, binding, runId: null, issueId: issue!.id, workspace: identity });
       }));
       expect(results.filter(result => result.status === "rejected")).toEqual([
-        expect.objectContaining({ reason: expect.any(environmentServices.EnvironmentCapacityExhaustedError) }),
+        expect.objectContaining({ reason: expect.any(environmentServices.AtlasM3CheckoutBusyError) }),
       ]);
       expect(results.filter(result => result.status === "fulfilled")).toEqual([
         expect.objectContaining({ value: expect.objectContaining({ lease: expect.objectContaining({
@@ -371,8 +374,164 @@ describeEmbeddedPostgres("heartbeat local environment lifecycle", () => {
     }
   });
 
+  it.each(["claim released", "binding changed", "issue bound", "capacity exhausted"] as const)(
+    "rechecks a wake that contends with a foreign company's lease (%s)",
+    async (change) => {
+      const home = await mkdtemp(join(tmpdir(), "paperclip-atlas-foreign-checkout-"));
+      try {
+        const responsibleUserId = randomUUID();
+        await db.insert(authUsers).values({
+          id: responsibleUserId, name: "Waiter operator", email: `${responsibleUserId}@example.test`,
+          createdAt: new Date(), updatedAt: new Date(),
+        });
+        const [owner, waiter] = await db.insert(companies).values([
+          { name: "Foreign owner", issuePrefix: "FOR" },
+          { name: "Waiter", issuePrefix: "WAI", defaultResponsibleUserId: responsibleUserId },
+        ]).returning();
+        await db.insert(companyMemberships).values({
+          companyId: waiter!.id, principalType: "user", principalId: responsibleUserId, membershipRole: "owner",
+        });
+        const svc = environmentServices.environmentService(db);
+        const { id: environmentId } = await svc.ensureLocalEnvironment();
+        const capacityExhausted = change === "capacity exhausted";
+        const singleSlot = capacityExhausted || change === "claim released";
+        await db.update(environments).set({ config: { capacity: { maxConcurrentRuns: singleSlot ? 1 : 4 } } })
+          .where(eq(environments.id, environmentId));
+        const command = join(home, "m3");
+        const options = { thought_level: "high", fast: false };
+        const [ownerAgent, waiterAgent] = await db.insert(agents).values([
+          { companyId: owner!.id, name: "Foreign agent", adapterType: "t3code_local" },
+          { companyId: waiter!.id, name: "Waiting agent", adapterType: "t3code_local", status: "idle",
+            defaultEnvironmentId: environmentId, adapterConfig: { command, provider: "codex", model: "model", options } },
+        ]).returning();
+        const [foreignIssue] = await db.insert(issues).values({ companyId: owner!.id, title: "Foreign task" }).returning();
+        const old = new Date(Date.now() - 24 * 60 * 60_000);
+        const [foreignRun] = await db.insert(heartbeatRuns).values({
+          companyId: owner!.id, agentId: ownerAgent!.id, issueId: foreignIssue!.id,
+          invocationSource: "on_demand", status: "failed", startedAt: old, finishedAt: old,
+        }).returning();
+        const receipt = { command: "/foreign/m3", baseDir: "/foreign/native", threadId: "foreign-thread", runId: "foreign-daemon-run" };
+        const [incumbent] = await db.insert(environmentLeases).values({
+          companyId: owner!.id, environmentId, heartbeatRunId: foreignRun!.id, issueId: foreignIssue!.id,
+          status: "active", provider: "local", leasePolicy: "ephemeral", lastUsedAt: old,
+          metadata: { atlasM3: true, atlasM3WorkspacePath: capacityExhausted ? "/another-checkout" : await realpath(home), stopVerificationRequired: true,
+            stopVerified: false, atlasM3StopReceipt: receipt },
+        }).returning();
+        if (singleSlot) {
+          await expect(svc.acquireLease({
+            companyId: waiter!.id, environmentId, maxConcurrentRuns: 1, atlasM3Workspace: await realpath(home),
+          })).rejects.toBeInstanceOf(capacityExhausted
+            ? environmentServices.EnvironmentCapacityExhaustedError
+            : environmentServices.AtlasM3CheckoutBusyError);
+        }
+        const binding: deployment.AtlasT3CodeAdmission = { companyId: waiter!.id, agentId: waiterAgent!.id, environmentId,
+          adapterType: "t3code_local", command, baseDir: home, provider: "codex",
+          model: "model", options, allowedWorkspaceRoots: [home] };
+        const policy = vi.spyOn(deployment, "atlasExecutionPolicy").mockReturnValue({ admissions: [binding], home, credentialFiles: {} });
+
+        let issueId: string | null = null;
+        if (change === "issue bound") {
+          const [project] = await db.insert(projects).values({ companyId: waiter!.id, name: "Waiter project" }).returning();
+          const [source] = await db.insert(projectWorkspaces).values({
+            companyId: waiter!.id, projectId: project!.id, name: "Shared root", cwd: home, sourceType: "local_path",
+          }).returning();
+          const [issue] = await db.insert(issues).values({
+            companyId: waiter!.id, projectId: project!.id, projectWorkspaceId: source!.id,
+            assigneeAgentId: waiterAgent!.id, title: "Waiting task",
+          }).returning();
+          issueId = issue!.id;
+        }
+        const queued = await heartbeat.invoke(waiterAgent!.id, "on_demand", issueId ? { issueId } : {}, "manual");
+        const finished = await waitForRunToFinish(heartbeat, queued!.id);
+        expect(finished).toMatchObject({
+          status: "cancelled",
+          error: capacityExhausted ? `Environment ${environmentId} has no free run slot` : "Atlas M3 checkout is busy",
+        });
+        await heartbeat.drainActiveRunExecutions();
+        const [retry] = await db.select().from(heartbeatRuns)
+          .where(and(eq(heartbeatRuns.companyId, waiter!.id), eq(heartbeatRuns.status, "scheduled_retry")));
+        expect(retry).toMatchObject({ issueId, scheduledRetryReason: "workspace_busy" });
+        if (capacityExhausted) {
+          expect(finished).toMatchObject({
+            resultJson: { workspaceBusy: { capacityEnvironmentId: environmentId } },
+          });
+          expect(retry!.contextSnapshot).not.toHaveProperty("workspaceBusyWait");
+          return;
+        }
+        const checkAt = new Date(retry!.scheduledRetryAt!.getTime() + 60 * 60_000);
+        expect((await heartbeat.promoteDueScheduledRetries(checkAt)).runIds).not.toContain(retry!.id);
+        const parked = await heartbeat.getRun(retry!.id);
+        expect(parked?.status).toBe("scheduled_retry");
+        expect(new Date(parked!.scheduledRetryAt!).getTime()).toBeGreaterThan(checkAt.getTime());
+        const waiterRuns = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, waiter!.id));
+        expect(waiterRuns).toHaveLength(2);
+        const events = await db.select().from(heartbeatRunEvents).where(eq(heartbeatRunEvents.companyId, waiter!.id));
+        const visible = JSON.stringify({ waiterRuns, events });
+        for (const foreign of [owner!.id, incumbent!.id, foreignRun!.id, foreignIssue!.id, ...Object.values(receipt)]) {
+          expect(visible).not.toContain(foreign);
+        }
+        expect(await svc.getLeaseById(incumbent!.id)).toMatchObject({ status: "active", metadata: incumbent!.metadata });
+
+        if (change === "claim released" || change === "issue bound") {
+          await db.update(environmentLeases).set({ status: "released" }).where(eq(environmentLeases.id, incumbent!.id));
+        } else {
+          const replacement = join(home, "new-checkout");
+          await mkdir(replacement);
+          policy.mockReturnValue({ admissions: [{ ...binding, allowedWorkspaceRoots: [replacement] }], home, credentialFiles: {} });
+        }
+        const nextCheck = new Date(new Date(parked!.scheduledRetryAt!).getTime() + 1_000);
+        expect((await heartbeat.promoteDueScheduledRetries(nextCheck)).runIds).toContain(retry!.id);
+      } finally {
+        vi.restoreAllMocks();
+        await rm(home, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it.each([
+    { stopVerified: false },
+    { stopVerificationRequired: true },
+    { stopVerified: true },
+    { stopVerificationRequired: false },
+    { stopVerificationRequired: false, stopVerified: "false" },
+    {},
+  ])("diagnoses a legacy Atlas M3 hold with incomplete stop metadata (%j)", async (stopMetadata) => {
+    const [company] = await db.insert(companies).values({ name: "Legacy Atlas M3", issuePrefix: "LAT" }).returning();
+    const companyId = company!.id;
+    const [agent] = await db.insert(agents).values({ companyId, name: "Legacy agent", adapterType: "t3code_local" }).returning();
+    const [run] = await db.insert(heartbeatRuns).values({
+      companyId, agentId: agent!.id, invocationSource: "on_demand", status: "failed", finishedAt: new Date(),
+    }).returning();
+    const svc = environmentServices.environmentService(db);
+    const { id: environmentId } = await svc.ensureLocalEnvironment();
+    const metadata = { atlasM3: true, atlasM3Host: hostname(), ...stopMetadata,
+      atlasM3StopReceipt: { command: "/legacy/m3", baseDir: "/legacy/native", threadId: "legacy-thread", runId: "legacy-run" } };
+    const [lease] = await db.insert(environmentLeases).values({
+      companyId, environmentId, heartbeatRunId: run!.id, status: "active", provider: "local", leasePolicy: "ephemeral", metadata,
+    }).returning();
+    const verify = vi.spyOn(m3, "inspectPinnedThread").mockResolvedValue(null);
+    const warnings = vi.spyOn(logger, "warn").mockImplementation(() => undefined);
+    try {
+      expect(await recheckHeldAtlasM3Lease(db, lease!)).toBe(false);
+      expect(warnings).toHaveBeenCalledWith({ leaseId: lease!.id, reason: "missing_receipt" }, "Atlas M3 checkout lease retained");
+      warnings.mockClear();
+      expect(await heartbeat.sweepOrphanedActiveLeases({ leaseId: lease!.id, backoffMs: 0 })).toEqual({ recovered: 0 });
+      expect(warnings).toHaveBeenCalledWith({ leaseId: lease!.id, reason: "missing_receipt" }, "Atlas M3 checkout lease retained");
+      const [record] = await OWNABLE_KINDS.find(kind => kind.id === "environment_run_lease_active")!.listForRuns!(db, [run!.id]);
+      expect(await settleEnvironmentRunLease(db, record!, { now: new Date(), proof: { verdict: "gone", reason: "pid_dead" } }))
+        .toEqual({ settled: false, reason: "t3code_stop_unverified" });
+      expect(await svc.releaseLease(lease!.id)).toBeNull();
+      expect(verify).not.toHaveBeenCalled();
+      expect(await svc.getLeaseById(lease!.id)).toMatchObject({ status: "active", releasedAt: null, metadata });
+    } finally {
+      warnings.mockRestore();
+      verify.mockRestore();
+    }
+  });
+
   it.each(["intake", "project", "worktree", "fake-worktree", "foreign-worktree", "wrong-back-pointer", "preparation-worktree-drift", "dispatch-worktree-drift",
-    "fresh-worktree", "fresh-worktree-hold", "default-isolation", "operator-branch", "worktree-escape", "binding-change",
+    "fresh-worktree", "fresh-worktree-hold", "fresh-worktree-contention", "fresh-worktree-parent-retarget", "default-isolation", "operator-branch", "worktree-escape", "binding-change",
+    "fresh-worktree-registered-collision", "fresh-worktree-registered-capacity", "fresh-worktree-capacity-collision", "fresh-worktree-capacity-exhausted",
     "destination-filter", "primary-branch", "repo-ref", "repo-ref-drift",
     "dispatch-binding-change", "dispatch-policy-change", "override", "missing", "escape", "remote", "unverified",
     "missing-daemon-run-id", "waiting", "timeout", "cancelled", "token-refresh"] as const)(
@@ -383,12 +542,20 @@ describeEmbeddedPostgres("heartbeat local environment lifecycle", () => {
     const baseDir = join(home, "native");
     const issueWorkspace = join(home, "project");
     const heldWorktree = kind === "fresh-worktree-hold";
-    const defaultIsolation = kind === "default-isolation";
+    const retargetParent = kind === "fresh-worktree-parent-retarget";
+    const registeredCollision = kind === "fresh-worktree-registered-collision";
+    const registeredCapacity = kind === "fresh-worktree-registered-capacity";
+    const registeredContention = registeredCollision || registeredCapacity;
+    const claimContention = kind === "fresh-worktree-contention" || retargetParent || registeredCollision;
+    const capacityCollision = kind === "fresh-worktree-capacity-collision" || registeredCapacity;
+    const capacityExhausted = kind === "fresh-worktree-capacity-exhausted";
+    const singleSlot = capacityCollision || capacityExhausted;
+    const defaultIsolation = kind === "default-isolation" || retargetParent;
     const explicitStrategy = kind === "fresh-worktree";
     const repoRef = kind === "repo-ref" || kind === "repo-ref-drift";
     const destinationFilter = kind === "destination-filter";
     const primaryBranch = kind === "primary-branch";
-    const isolated = explicitStrategy || kind === "worktree-escape" || heldWorktree || defaultIsolation ||
+    const isolated = explicitStrategy || kind === "worktree-escape" || heldWorktree || claimContention || defaultIsolation || singleSlot ||
       repoRef || destinationFilter || primaryBranch;
     const worktreeDrift = kind === "preparation-worktree-drift" || kind === "dispatch-worktree-drift";
     const fakeBinding = kind === "fake-worktree" || kind === "foreign-worktree" || kind === "wrong-back-pointer";
@@ -406,8 +573,10 @@ describeEmbeddedPostgres("heartbeat local environment lifecycle", () => {
     let headBefore: Buffer | undefined;
     const alias = join(home, "project-alias");
     const registration = join(home, "registered");
+    const m3AdmissionPrivateKeyFile = join(home, "m3-admission.pem");
     const invocationPath = join(home, "invocation.json");
     let daemonIdle = false;
+    let daemonRunId = "m3-run";
     const http = createServer(async (req, res) => {
       if (req.url !== "/api/projects" || req.headers.authorization !== "Bearer fixture-native-token") return res.writeHead(401).end();
       const workspaceRoot = await readFile(registration, "utf8").catch(() => null);
@@ -420,7 +589,7 @@ describeEmbeddedPostgres("heartbeat local environment lifecycle", () => {
         ? { _tag: "Failure", cause: [{ _tag: "Fail", error: { message: "stop unavailable" } }] }
         : { _tag: "Success", value: {
           thread: { id: "m3-thread", projectId: "verified-project", worktreePath: null },
-          runs: [{ id: "m3-run", status: waiting && !daemonIdle ? "waiting" : "completed" }],
+          runs: [{ id: daemonRunId, status: waiting && !daemonIdle ? "waiting" : "completed" }],
           providerTurns: [], providerThreads: [], turnItems: [],
           subagents: waiting && !daemonIdle ? [{ status: "running" }] : [],
         } };
@@ -431,6 +600,8 @@ describeEmbeddedPostgres("heartbeat local environment lifecycle", () => {
     await listening.promise;
     try {
       const instance = instanceSettingsService(db);
+      const { privateKey } = generateKeyPairSync("ed25519");
+      await writeFile(m3AdmissionPrivateKeyFile, privateKey.export({ type: "pkcs8", format: "pem" }), { mode: 0o600 });
       if (isolated || kind === "operator-branch" || kind === "dispatch-policy-change") {
         await instance.updateExperimental({ enableIsolatedWorkspaces: true, enableIsolatedWorkspacesByDefault: defaultIsolation });
       }
@@ -454,6 +625,8 @@ else if (args[0] === "project" && args[1] === "add") {
 else if (args[1] === "list") console.log("[]");
 else {
   if (process.cwd() !== fs.readFileSync(${JSON.stringify(registration)}, "utf8")) process.exit(92);
+  const admissionIndex = args.indexOf("--admission");
+  if (admissionIndex === -1 || args.includes("--tag") || !fs.readFileSync(args[admissionIndex + 1], "utf8")) process.exit(95);
   const prompt = fs.readFileSync(0, "utf8");
   const tokenPath = prompt.match(/^PAPERCLIP_API_KEY_FILE=(.+)$/m)?.[1];
   if (!tokenPath) process.exit(93);
@@ -476,8 +649,8 @@ else {
         membershipRole: "owner" });
       const environmentsSvc = environmentServices.environmentService(db);
       const { id: environmentId } = await environmentsSvc.ensureLocalEnvironment();
-      if (heldWorktree) {
-        await db.update(environments).set({ config: { capacity: { maxConcurrentRuns: 4 } } }).where(eq(environments.id, environmentId));
+      if (heldWorktree || claimContention || singleSlot) {
+        await db.update(environments).set({ config: { capacity: { maxConcurrentRuns: singleSlot ? 1 : 4 } } }).where(eq(environments.id, environmentId));
       }
       const binding: deployment.AtlasAdmission = {
         companyId, agentId, environmentId, adapterType: "t3code_local", command, baseDir,
@@ -620,7 +793,9 @@ else {
           });
         }
       }
-      vi.spyOn(deployment, "atlasExecutionPolicy").mockReturnValue({ admissions: [binding], home, credentialFiles: {} });
+      vi.spyOn(deployment, "atlasExecutionPolicy").mockReturnValue({
+        admissions: [binding], home, credentialFiles: {}, m3AdmissionPrivateKeyFile,
+      });
       if (kind === "token-refresh") {
         const adapter = adapters.requireServerAdapter("t3code_local");
         const execute = adapter.execute;
@@ -646,6 +821,46 @@ else {
       const probes = agentEnvironmentTestService(db);
       expect(await probes.testAtlasEnvironment(agent!, { lifecycleVersion: agent!.lifecycleVersion + 1 })).toBeNull();
       expect(await probes.testAtlasEnvironment(agent!, { lifecycleVersion: agent!.lifecycleVersion })).toMatchObject({ status: "pass" });
+      const initialParent = retargetParent ? join(home, "initial-worktrees") : worktreeParentDir;
+      if (retargetParent) {
+        await mkdir(initialParent);
+        await mkdir(join(issueWorkspace, ".paperclip"));
+        await symlink(initialParent, worktreeParentDir);
+      }
+      const branch = "ATLM-1-work-in-the-registered-workspace";
+      const configuredWorktree = join(initialParent, branch);
+      const claimedPath = registeredContention ? worktreePath
+        : capacityExhausted ? join(initialParent, "another-worktree") : configuredWorktree;
+      const marker = join(claimedPath, "incumbent");
+      const holdCheckout = async () => {
+        if (registeredContention) {
+          execFileSync("git", ["-C", issueWorkspace, "worktree", "add", "-qb", branch, claimedPath]);
+        } else {
+          await mkdir(claimedPath, { recursive: true });
+        }
+        await writeFile(marker, "incumbent workspace");
+        return environmentsSvc.acquireLease({
+          companyId, environmentId, atlasM3Workspace: await realpath(claimedPath),
+          metadata: { atlasM3: true, stopVerificationRequired: false, stopVerified: false },
+        });
+      };
+      let incumbent = singleSlot ? await holdCheckout() : null;
+      if (claimContention) {
+        const prepare = workspaces.prepareHeartbeatWorkspace;
+        vi.spyOn(workspaces, "prepareHeartbeatWorkspace").mockImplementationOnce(async (workspaceDb, input) => {
+          incumbent = await holdCheckout();
+          return prepare(workspaceDb, input);
+        });
+      }
+      if (singleSlot) {
+        const { identity, issueRef } = await atlas.resolveAtlasT3Workspace(db, binding, issueId!, executionWorkspaceService(db));
+        await expect(atlas.acquireAtlasExecution({
+          environments: environmentsSvc, binding, runId: null, issueId: issueId!, workspace: identity,
+          worktreeContext: { issue: issueRef, agent: agent! },
+        })).rejects.toBeInstanceOf(capacityCollision
+          ? environmentServices.AtlasM3CheckoutBusyError
+          : environmentServices.EnvironmentCapacityExhaustedError);
+      }
       const queued = await heartbeat.invoke(agentId, "on_demand", issueId ? { issueId } : {}, "manual");
       expect(queued).not.toBeNull();
       if (kind === "cancelled") {
@@ -654,6 +869,63 @@ else {
       }
       const finished = await waitForRunToFinish(heartbeat, queued!.id);
       if (explicitStrategy) vi.unstubAllEnvs();
+      if (incumbent) {
+        expect(finished).toMatchObject({ status: "cancelled", errorCode: "workspace_busy",
+          error: capacityExhausted ? `Environment ${environmentId} has no free run slot` : "Atlas M3 checkout is busy" });
+        await heartbeat.drainActiveRunExecutions();
+        const provisional = await db.select().from(environmentLeases).where(eq(environmentLeases.heartbeatRunId, queued!.id));
+        if (singleSlot) {
+          expect(provisional).toEqual([]);
+        } else {
+          expect(provisional).toEqual([expect.objectContaining({ status: expect.not.stringMatching(/^active$/), releasedAt: expect.any(Date) })]);
+          if (registeredCollision) {
+            // The first claim succeeded; only the second claim was contended.
+            expect(provisional[0]!.metadata?.atlasM3WorkspacePath).toBe(configuredWorktree);
+          } else {
+            expect(provisional[0]!.metadata).not.toHaveProperty("atlasM3WorkspacePath");
+          }
+        }
+        expect(await environmentsSvc.getLeaseById(incumbent.id)).toMatchObject({ status: "active", metadata: incumbent.metadata });
+        expect(await readFile(marker, "utf8")).toBe("incumbent workspace");
+        await expect(readFile(registration, "utf8")).rejects.toMatchObject({ code: "ENOENT" });
+        const [retry] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.status, "scheduled_retry"));
+        expect(retry).toMatchObject({ issueId, scheduledRetryReason: "workspace_busy" });
+        if (capacityExhausted) {
+          expect(finished).toMatchObject({ resultJson: { workspaceBusy: { capacityEnvironmentId: environmentId } } });
+          expect(retry!.contextSnapshot).not.toHaveProperty("workspaceBusyWait");
+          return;
+        }
+        expect(retry!.contextSnapshot).toMatchObject({ workspaceBusyWait: {
+          incumbentClaim: expect.stringMatching(/^[a-f0-9]{64}$/),
+          workspaceBinding: expect.stringMatching(/^[a-f0-9]{64}$/),
+        } });
+        if (registeredContention) {
+          const visibleWait = JSON.stringify(retry!.contextSnapshot?.workspaceBusyWait);
+          expect(visibleWait).not.toContain(configuredWorktree);
+          expect(visibleWait).not.toContain(claimedPath);
+          expect(visibleWait).not.toContain(branch);
+          await expect(realpath(configuredWorktree)).rejects.toMatchObject({ code: "ENOENT" });
+        }
+        expect((await heartbeat.promoteDueScheduledRetries(new Date(retry!.scheduledRetryAt!.getTime() + 1_000))).runIds)
+          .not.toContain(retry!.id);
+        const parked = await heartbeat.getRun(retry!.id);
+        expect(parked?.status).toBe("scheduled_retry");
+        if (kind === "fresh-worktree-capacity-collision") return;
+        if (registeredContention) {
+          execFileSync("git", ["-C", claimedPath, "switch", "-qc", "incumbent-other-branch"]);
+        } else if (retargetParent) {
+          const replacementParent = join(home, "replacement-worktrees");
+          await mkdir(replacementParent);
+          await rm(worktreeParentDir);
+          await symlink(replacementParent, worktreeParentDir);
+        } else {
+          await db.update(issues).set({ title: "A new worktree name" }).where(eq(issues.id, issueId!));
+        }
+        expect((await heartbeat.promoteDueScheduledRetries(new Date(new Date(parked!.scheduledRetryAt!).getTime() + 1_000))).runIds)
+          .toContain(retry!.id);
+        expect(await environmentsSvc.getLeaseById(incumbent.id)).toMatchObject({ status: "active", metadata: incumbent.metadata });
+        return;
+      }
       if (refused) {
         const message = kind === "binding-change" || kind === "repo-ref-drift" ? "workspace binding changed after selection"
           : worktreeDrift || fakeBinding || primaryBranch ? "requires a real linked Git worktree"
@@ -747,7 +1019,7 @@ else {
           const acquireRetry = () => atlas.acquireAtlasExecution({
             binding, environments: environmentsSvc, runId: null, issueId: issueId!, workspace: identity,
           });
-          await expect(acquireRetry()).rejects.toBeInstanceOf(environmentServices.EnvironmentCapacityExhaustedError);
+          await expect(acquireRetry()).rejects.toBeInstanceOf(environmentServices.AtlasM3CheckoutBusyError);
           daemonIdle = true;
           expect(await heartbeat.sweepOrphanedActiveLeases({ leaseId: lease!.id, backoffMs: 0 })).toEqual({ recovered: 1 });
           await expect(acquireRetry()).resolves.toMatchObject({
@@ -759,26 +1031,43 @@ else {
           })).rejects.toThrow(environmentServices.EnvironmentCapacityExhaustedError);
         }
         if (missingDaemonRunId) {
+          const warnings = vi.spyOn(logger, "warn").mockImplementation(() => undefined);
           expect(await heartbeat.sweepOrphanedActiveLeases({ leaseId: lease!.id, backoffMs: 0 })).toEqual({ recovered: 0 });
           expect(await environmentsSvc.getLeaseById(lease!.id)).toMatchObject({ status: "active", metadata: { stopVerified: false } });
+          expect(warnings).toHaveBeenCalledWith({ leaseId: lease!.id, reason: "missing_receipt" }, "Atlas M3 checkout lease retained");
         }
         if (kind === "waiting") {
+          const warnings = vi.spyOn(logger, "warn").mockImplementation(() => undefined);
+          const reasons = () => warnings.mock.calls.filter(call => call[1] === "Atlas M3 checkout lease retained");
           expect(lease!.metadata?.atlasM3StopReceipt).toEqual({ command, baseDir, threadId: "m3-thread", runId: "m3-run" });
           const [held] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, lease!.id));
-          const unreachable = vi.fn(async () => { throw new Error("daemon unreachable"); });
+          const unreachable = vi.fn(async () => { throw new Error("authorization: Bearer fixture-native-token"); });
           expect(await recheckHeldAtlasM3Lease(db, held!, unreachable)).toBe(false);
           expect(unreachable).toHaveBeenCalledWith(
             expect.objectContaining({ command, cwd: baseDir, env: expect.objectContaining({ M3CODE_BASE_DIR: baseDir }) }),
             "m3-thread", "m3-run");
+          const receipt = held!.metadata!.atlasM3StopReceipt as Record<string, unknown>;
+          const setReceipt = (value: Record<string, unknown>) => db.update(environmentLeases)
+            .set({ metadata: { ...held!.metadata, atlasM3StopReceipt: value } }).where(eq(environmentLeases.id, lease!.id));
+          await setReceipt({ ...receipt, threadId: null });
+          expect(await heartbeat.sweepOrphanedActiveLeases({ leaseId: lease!.id, backoffMs: 0 })).toEqual({ recovered: 0 });
+          await setReceipt(receipt);
+          daemonRunId = "foreign-projection-run";
+          expect(await heartbeat.sweepOrphanedActiveLeases({ leaseId: lease!.id, backoffMs: 0 })).toEqual({ recovered: 0 });
+          daemonRunId = "m3-run";
           expect(await heartbeat.sweepOrphanedActiveLeases({ leaseId: lease!.id, backoffMs: 0 })).toEqual({ recovered: 0 });
           expect(await environmentsSvc.getLeaseById(lease!.id)).toMatchObject({ status: "active", metadata: { stopVerified: false } });
           await db.update(environmentLeases).set({
             metadata: sql`${environmentLeases.metadata} || '{"leaseController":{"bootId":"old-controller","hostHash":"old-kernel-pid-space","pid":123},"atlasM3Host":"different-host"}'::jsonb`,
           }).where(eq(environmentLeases.id, lease!.id));
           const [foreignHold] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, lease!.id));
-          const wrongHostProof = vi.fn(async () => true);
+          const wrongHostProof = vi.fn(async () => null);
           expect(await recheckHeldAtlasM3Lease(db, foreignHold!, wrongHostProof)).toBe(false);
           expect(wrongHostProof).not.toHaveBeenCalled();
+          expect(reasons()).toEqual(["rpc_failure", "missing_receipt", "projection_mismatch", "active_work", "wrong_host"].map(
+            reason => [{ leaseId: lease!.id, reason }, "Atlas M3 checkout lease retained"],
+          ));
+          expect(JSON.stringify(warnings.mock.calls)).not.toMatch(/fixture-native-token|foreign-projection-run|authorization/i);
           await db.update(environmentLeases).set({
             metadata: sql`${environmentLeases.metadata} || ${JSON.stringify({ atlasM3Host: lease!.metadata?.atlasM3Host })}::jsonb`,
           }).where(eq(environmentLeases.id, lease!.id));

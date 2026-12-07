@@ -73,7 +73,10 @@ export type AtlasSshAdmission = Exclude<AtlasAdmission, AtlasT3CodeAdmission>;
 export function isAtlasT3CodeAdmission(binding: AtlasAdmission): binding is AtlasT3CodeAdmission {
   return binding.adapterType === "t3code_local";
 }
-const atlasExecutionPolicySchema = z.object({ admissions: z.array(atlasAdmissionSchema) }).strict()
+const atlasExecutionPolicySchema = z.object({
+  admissions: z.array(atlasAdmissionSchema),
+  m3AdmissionPrivateKeyFile: runtimeFile.optional(),
+}).strict()
   .refine(({ admissions }) => new Set(admissions.map(({ agentId }) => agentId)).size === admissions.length);
 
 const inheritedEnvironment = [
@@ -125,7 +128,12 @@ export const deploymentDescriptorSchema = z.object({
   : d.atlasExecutionPolicy === undefined);
 export type DeploymentDescriptor = z.infer<typeof deploymentDescriptorSchema>;
 
-let atlasDeployment: { readonly admissions: readonly AtlasAdmission[]; readonly home: string; readonly credentialFiles: Readonly<Record<string, string>> } | null = null;
+let atlasDeployment: {
+  readonly admissions: readonly AtlasAdmission[];
+  readonly home: string;
+  readonly credentialFiles: Readonly<Record<string, string>>;
+  readonly m3AdmissionPrivateKeyFile?: string;
+} | null = null;
 export function atlasExecutionPolicy() {
   return atlasDeployment;
 }
@@ -244,6 +252,7 @@ export function deploymentEnvironment(d: DeploymentDescriptor, inherited: NodeJS
     readCredential(d.serverCredentials.encryption);
     env.PAPERCLIP_SECRETS_MASTER_KEY_FILE = d.serverCredentials.encryption;
   }
+  const m3AdmissionPrivateKeyFile = d.atlasExecutionPolicy?.m3AdmissionPrivateKeyFile;
   atlasDeployment = d.executionProfile === "atlas-ssh" ? Object.freeze({
     home: d.home,
     admissions: Object.freeze(d.atlasExecutionPolicy!.admissions.map((binding) => isAtlasT3CodeAdmission(binding)
@@ -258,6 +267,7 @@ export function deploymentEnvironment(d: DeploymentDescriptor, inherited: NodeJS
       })
       : Object.freeze({ ...binding }))),
     credentialFiles: Object.freeze({ ...d.credentialFiles }),
+    ...(m3AdmissionPrivateKeyFile ? { m3AdmissionPrivateKeyFile } : {}),
   }) : null;
   return env;
 }

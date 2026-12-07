@@ -402,21 +402,45 @@ export class EnvironmentCapacityExhaustedError extends Error {
   }
 }
 
+/** Checkout contention is independent of the number of free environment slots. */
+export class AtlasM3CheckoutBusyError extends Error {
+  constructor(
+    readonly incumbentClaim: string,
+    readonly freshWorktree?: { configuredDestination: string; registeredDestination?: string | null },
+  ) {
+    super("Atlas M3 checkout is busy");
+    this.name = "AtlasM3CheckoutBusyError";
+  }
+}
+
+// Retry context may be visible to the waiter. Bind the fingerprint to the
+// waiter's company and to the exact incumbent lease and checkout, not its run.
+function atlasM3CheckoutClaimSql(waiterCompanyId: string) {
+  return sql<string>`encode(sha256(convert_to(${waiterCompanyId} || ':' || ${environmentLeases.id}::text || ':' ||
+    (${environmentLeases.metadata}->>'atlasM3WorkspacePath'), 'UTF8')), 'hex')`;
+}
+
+export async function atlasM3CheckoutClaimIsActive(db: Db, waiterCompanyId: string, claim: string): Promise<boolean> {
+  const [held] = await db.select({ held: sql`1` }).from(environmentLeases)
+    .where(and(eq(environmentLeases.status, "active"), eq(atlasM3CheckoutClaimSql(waiterCompanyId), claim))).limit(1);
+  return Boolean(held);
+}
+
 async function assertAtlasM3CheckoutAvailable(
   tx: Parameters<Parameters<Db["transaction"]>[0]>[0],
-  environmentId: string,
+  waiterCompanyId: string,
   checkoutPath: string,
   leaseId?: string,
 ) {
   // The key is host-wide. The advisory lock serializes both lease acquisition
   // and a fresh worktree's later claim; the active lease row keeps the claim.
   await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`atlas-m3-workspace:${checkoutPath}`}, 0))`);
-  const [holder] = await tx.select({ id: environmentLeases.id }).from(environmentLeases)
+  const [holder] = await tx.select({ claim: atlasM3CheckoutClaimSql(waiterCompanyId) }).from(environmentLeases)
     .where(and(eq(environmentLeases.status, "active"),
       sql`${environmentLeases.metadata}->>'atlasM3WorkspacePath' = ${checkoutPath}`,
       leaseId ? ne(environmentLeases.id, leaseId) : undefined))
     .limit(1);
-  if (holder) throw new EnvironmentCapacityExhaustedError(environmentId);
+  if (holder) throw new AtlasM3CheckoutBusyError(holder.claim);
 }
 
 export function environmentService(db: Db) {
@@ -1539,7 +1563,7 @@ export function environmentService(db: Db) {
       const { environmentId, heartbeatRunId } = lease;
       if (!environmentId || !heartbeatRunId) throw new Error("Atlas M3 worktree requires a run lease");
       await db.transaction(async (tx) => {
-        await assertAtlasM3CheckoutAvailable(tx, environmentId, path, lease.id);
+        await assertAtlasM3CheckoutAvailable(tx, lease.companyId, path, lease.id);
         const [claimed] = await tx.update(environmentLeases).set({
           metadata: sql`${environmentLeases.metadata} || ${JSON.stringify({
             atlasM3WorkspacePath: path,
@@ -1599,6 +1623,8 @@ export function environmentService(db: Db) {
        */
       maxConcurrentRuns?: number;
       atlasM3Workspace?: string;
+      /** Check intended destinations (in lock order) without claiming a not-yet-realized worktree. */
+      atlasM3IntendedWorkspaces?: readonly string[];
     }): Promise<EnvironmentLease> => {
       if (input.creationOperationId) {
         const { creationOperationId, ...leaseInput } = input;
@@ -1664,7 +1690,8 @@ export function environmentService(db: Db) {
         input.replacesReusableLeaseId ||
         input.reusesReusableLeaseId ||
         input.maxConcurrentRuns !== undefined ||
-        input.atlasM3Workspace
+        input.atlasM3Workspace ||
+        input.atlasM3IntendedWorkspaces
           ? await db.transaction(async (tx) => {
               if (input.heartbeatRunId) await notifyNativeEnvironmentSettlement(tx, {
                 companyId: input.companyId, runId: input.heartbeatRunId,
@@ -1678,6 +1705,13 @@ export function environmentService(db: Db) {
                   .where(eq(environments.id, input.environmentId))
                   .for("update");
               }
+              if (input.atlasM3Workspace) {
+                await assertAtlasM3CheckoutAvailable(tx, input.companyId, input.atlasM3Workspace);
+              } else if (input.atlasM3IntendedWorkspaces) {
+                for (const checkout of input.atlasM3IntendedWorkspaces) {
+                  await assertAtlasM3CheckoutAvailable(tx, input.companyId, checkout);
+                }
+              }
               if (input.maxConcurrentRuns !== undefined) {
                 const active = await tx
                   .select({ count: sql<number>`count(*)::int` })
@@ -1690,9 +1724,6 @@ export function environmentService(db: Db) {
                 if (countFromRows(active) >= input.maxConcurrentRuns) {
                   throw new EnvironmentCapacityExhaustedError(input.environmentId);
                 }
-              }
-              if (input.atlasM3Workspace) {
-                await assertAtlasM3CheckoutAvailable(tx, input.environmentId, input.atlasM3Workspace);
               }
               if (input.replacesReusableLeaseId) {
                 await notifyChatInboundWakeNotices(tx, { companyId: input.companyId });

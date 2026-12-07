@@ -118,6 +118,27 @@ describe("declarative startup credentials", () => {
     expect(deploymentDescriptorSchema.safeParse({ ...descriptor, executionProfile: "remote-only" }).success).toBe(true);
   });
 
+  it("keeps the Atlas M3 signing key path in controller policy, not the child environment", () => {
+    const base = { version: 1 as const, home: "/var/lib/paperclip", instance: "one", configFile: "/config.json",
+      credentialFiles: {}, serverCredentials: {} };
+    const policy = { admissions: [], m3AdmissionPrivateKeyFile: "/run/paperclip/m3-signing-key" };
+    const inherited = { PAPERCLIP_M3_ADMISSION_PRIVATE_KEY_FILE: "/run/paperclip/alternate-key" };
+    const descriptor = { ...base, executionProfile: "atlas-ssh" as const, atlasExecutionPolicy: policy };
+    for (const bad of ["relative.pem", "/nix/store/signing-key"]) {
+      expect(deploymentDescriptorSchema.safeParse({ ...descriptor, atlasExecutionPolicy: { ...policy, m3AdmissionPrivateKeyFile: bad } }).success)
+        .toBe(false);
+    }
+    try {
+      expect(deploymentEnvironment(deploymentDescriptorSchema.parse(descriptor), inherited))
+        .not.toHaveProperty("PAPERCLIP_M3_ADMISSION_PRIVATE_KEY_FILE");
+      expect(atlasExecutionPolicy()?.m3AdmissionPrivateKeyFile).toBe(policy.m3AdmissionPrivateKeyFile);
+      deploymentEnvironment({ ...descriptor, atlasExecutionPolicy: { admissions: [] } }, inherited);
+      expect(atlasExecutionPolicy()?.m3AdmissionPrivateKeyFile).toBeUndefined();
+    } finally {
+      deploymentEnvironment(base, {});
+    }
+  });
+
   it("admits only explicit, strictly pinned Atlas OpenCode bindings", () => {
     const descriptor = { version: 1, home: "/var/lib/paperclip", instance: "one", configFile: "/config.json",
       executionProfile: "atlas-ssh", credentialFiles: { worker: "/run/paperclip/key" } };

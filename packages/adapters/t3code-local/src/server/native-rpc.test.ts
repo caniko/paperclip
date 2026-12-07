@@ -4,7 +4,7 @@ import path from "node:path";
 import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { WebSocketServer } from "ws";
-import { confirmPinnedThreadIdle, inspectPinnedThread, isNativeThreadStopped, resolvePinnedProject, stopNativeThread } from "./native-rpc.js";
+import { inspectPinnedThread, isNativeThreadStopped, resolvePinnedProject, stopNativeThread } from "./native-rpc.js";
 
 const FAKE_T3 = `#!/usr/bin/env node
 const fs = require("fs");
@@ -302,15 +302,15 @@ describe("native T3 RPC stop", () => {
   });
 
   it.each([
-    [[{ id: "different-run", status: "completed" }], false],
-    [[{ id: "known-run", status: "queued" }], false],
-    [[{ id: "known-run", status: "completed" }], true],
-  ] as const)("requires terminal evidence for the exact daemon run (%j)", async (runs, verified) => {
+    [[{ id: "different-run", status: "completed" }], "projection_mismatch"],
+    [[{ id: "known-run", status: "queued" }], "active_work"],
+    [[{ id: "known-run", status: "completed" }], null],
+  ] as const)("requires terminal evidence for the exact daemon run (%j)", async (runs, stopFailureReason) => {
     const env = await setup();
     env.serve([{ ...stopped, runs, thread: { id: "thr-1" }, providerThreads: [], turnItems: [] }]);
-    expect(await confirmPinnedThreadIdle({
+    expect(await inspectPinnedThread({
       runId: "paperclip-run", command: env.command, cwd: env.home, env: env.env,
-    }, "thr-1", "known-run")).toBe(verified);
+    }, "thr-1", "known-run")).toEqual({ stopped: stopFailureReason === null, stopFailureReason, launchVerified: true });
     expect(env.frames.map(({ tag }) => tag)).toEqual(["orchestration.getThreadProjection"]);
   });
 
@@ -331,7 +331,7 @@ describe("native T3 RPC stop", () => {
     await fs.writeFile(path.join(env.home, "userdata", "server-runtime.json"), JSON.stringify({ origin, pid: process.pid }));
     const ctx = { runId: "paperclip-run", command: env.command, cwd: env.home, env: env.env };
     expect(await resolvePinnedProject(ctx, [env.home])).toBeNull();
-    expect(await confirmPinnedThreadIdle(ctx, "thr-1", "run-1")).toBe(false);
+    expect(await inspectPinnedThread(ctx, "thr-1", "run-1")).toBeNull();
     expect(await stopNativeThread({ ...ctx, pinned: true, threadId: "thr-1", daemonRunId: "run-1",
       deadline: Date.now() + 2_000 })).toContain("Could not find the running T3 Code server");
     expect(await env.authCalls()).toEqual([]);

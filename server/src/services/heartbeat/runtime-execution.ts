@@ -37,7 +37,7 @@ import {
   attachPaperclipSessionMetadataToSessionParams,
 } from "./workspaces.js";
 import { recordLegacyWorkspaceRestoreFailure } from "../legacy-execution-recovery.js";
-import { isAtlasT3CodeAdmission } from "../../deployment/runtime.js";
+import { atlasExecutionPolicy, isAtlasT3CodeAdmission } from "../../deployment/runtime.js";
 import { assertAtlasDispatch, assertAtlasEnvironment, atlasAdmissionForAgent, pinnedAtlasT3Config, resolveAtlasT3Workspace, type AtlasT3WorkspaceSelection } from "./atlas-execution.js";
 import { isDeepStrictEqual } from "node:util";
 import { configuredEnvironmentProjection } from "../../vendor/paperclip-runner/index.js";
@@ -1030,7 +1030,9 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               agent,
               runtime: runtimeForAdapter,
               executionAffinity,
-              config: dispatchConfig,
+              config: pinnedM3
+                ? { ...dispatchConfig, admissionPrivateKeyFile: atlasExecutionPolicy()?.m3AdmissionPrivateKeyFile }
+                : dispatchConfig,
               context: adapterContext,
               executionContinuation: executionContinuation ?? null,
               runtimeCommandSpec:

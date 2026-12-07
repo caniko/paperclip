@@ -406,14 +406,17 @@ export function isNativeThreadStopped(projection: unknown): boolean {
     && backgroundWorkIsDrained(record);
 }
 
-function isPinnedThreadStopped(projection: unknown, threadId: string, daemonRunId?: string | null): boolean {
+function pinnedStopFailure(
+  projection: unknown, threadId: string, daemonRunId?: string | null,
+): "projection_mismatch" | "active_work" | null {
   const record = asRecord(projection);
   const thread = asRecord(record?.thread);
-  return thread?.id === threadId
-    && Array.isArray(record?.providerThreads) && Array.isArray(record?.turnItems) && Array.isArray(record.runs)
-    && !record.runs.some(run => asRecord(run)?.status === "queued")
-    && Boolean(daemonRunId && record.runs.some(run => asRecord(run)?.id === daemonRunId))
-    && isNativeThreadStopped(projection);
+  if (thread?.id !== threadId ||
+      !Array.isArray(record?.providerThreads) || !Array.isArray(record?.turnItems) || !Array.isArray(record.runs) ||
+      !Array.isArray(record.providerTurns) || !Array.isArray(record.subagents) ||
+      !daemonRunId || !record.runs.some(run => asRecord(run)?.id === daemonRunId)) return "projection_mismatch";
+  if (record.runs.some(run => asRecord(run)?.status === "queued") || !isNativeThreadStopped(projection)) return "active_work";
+  return null;
 }
 
 export async function inspectPinnedThread(
@@ -429,8 +432,10 @@ export async function inspectPinnedThread(
     const projection = await rpc.request(GET_THREAD_PROJECTION, { threadId }, RPC_OPEN_TIMEOUT_MS);
     const thread = asRecord(asRecord(projection)?.thread);
     const project = launch && await readPinnedProject(ctx, launch.roots, origin, token).catch(() => null);
+    const stopFailureReason = pinnedStopFailure(projection, threadId, daemonRunId);
     return {
-      stopped: isPinnedThreadStopped(projection, threadId, daemonRunId),
+      stopped: stopFailureReason === null,
+      stopFailureReason,
       launchVerified: !launch || (thread?.id === threadId && thread.projectId === launch.project.id && thread.worktreePath === null
         && project?.id === launch.project.id && project.updatedAt === launch.project.updatedAt),
     };
@@ -440,10 +445,6 @@ export async function inspectPinnedThread(
     rpc?.close();
     await reader.revoke();
   }
-}
-
-export async function confirmPinnedThreadIdle(ctx: NativeSessionContext, threadId: string, daemonRunId: string) {
-  return (await inspectPinnedThread(ctx, threadId, daemonRunId))?.stopped === true;
 }
 
 function remainingTimeoutMs(deadline: number): number {
@@ -522,7 +523,7 @@ export async function stopNativeThread(input: NativeStopInput): Promise<string |
           { threadId: input.threadId },
           remainingTimeoutMs(input.deadline),
         );
-        if (input.pinned ? isPinnedThreadStopped(projection, input.threadId, input.daemonRunId) : isNativeThreadStopped(projection)) return null;
+        if (input.pinned ? pinnedStopFailure(projection, input.threadId, input.daemonRunId) === null : isNativeThreadStopped(projection)) return null;
       } catch (err) {
         const reason = redactToken(err instanceof Error ? err.message : String(err), issued?.token ?? null);
         if (Date.now() >= input.deadline) {
