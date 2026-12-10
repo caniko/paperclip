@@ -3,6 +3,7 @@ import { readFileSync, realpathSync, statSync } from "node:fs";
 import { isAbsolute, normalize } from "node:path";
 import { z } from "zod";
 import { readT3Options, T3_OPTIONS_INVALID } from "@paperclipai/adapter-t3code-local/options";
+import { nativeProduct } from "@paperclipai/adapter-t3code-local/admission";
 import { paperclipConfigSchema, deploymentManifestSchema, instanceGeneralSettingsSchema } from "@paperclipai/shared";
 import { SECRET_PAYLOAD_KEY_RE } from "../redaction.js";
 import { parseManagedConfigEnv } from "../services/managed-config.js";
@@ -61,6 +62,8 @@ const atlasAdmissionSchema = z.discriminatedUnion("adapterType", [
     environmentId: atlasAdmissionFields.environmentId,
     command: executablePath,
     baseDir: runtimeFile,
+    product: z.enum(["canicode", "m3", "t3"]).optional(),
+    canicodeEnvironmentId: z.string().trim().min(1).max(256).optional(),
     provider: z.string().min(1).max(128).regex(/^[A-Za-z0-9._-]+$/),
     model: z.string().min(1).max(256).regex(/^(?!-)(?:[^/\s\p{C}#]+\/)*[^/\s\p{C}#]+$/u),
     options: t3OptionsSchema.optional(),
@@ -75,14 +78,35 @@ export type AtlasSshAdmission = Exclude<AtlasAdmission, AtlasT3CodeAdmission>;
 export function isAtlasT3CodeAdmission(binding: AtlasAdmission): binding is AtlasT3CodeAdmission {
   return binding.adapterType === "t3code_local";
 }
+function admissionProduct(binding: AtlasAdmission): "canicode" | "m3" | "t3" | null {
+  if (!isAtlasT3CodeAdmission(binding)) return null;
+  try {
+    return nativeProduct(binding.command, {}, binding.product);
+  } catch {
+    return null;
+  }
+}
 const atlasExecutionPolicySchema = z.object({
   admissions: z.array(atlasAdmissionSchema),
   m3AdmissionPrivateKeyFile: runtimeFile.optional(),
+  canicodeAdmissionPrivateKeyFile: runtimeFile.optional(),
 }).strict()
   .refine(({ admissions }) => new Set(admissions.map(({ agentId }) => agentId)).size === admissions.length)
+  .refine(({ admissions }) => admissions.every(binding => {
+    if (!isAtlasT3CodeAdmission(binding)) return true;
+    const product = admissionProduct(binding);
+    return product !== null && (binding.canicodeEnvironmentId === undefined || product === "canicode");
+  }), "Contradictory Atlas daemon product configuration")
   .refine(({ admissions, m3AdmissionPrivateKeyFile }) => m3AdmissionPrivateKeyFile !== undefined
-    || !admissions.some(isAtlasT3CodeAdmission), {
+    || !admissions.some(binding => {
+      const product = admissionProduct(binding);
+      return product !== null && product !== "canicode";
+    }), {
       path: ["m3AdmissionPrivateKeyFile"], error: "Pinned M3 admissions require m3AdmissionPrivateKeyFile",
+    })
+  .refine(({ admissions, canicodeAdmissionPrivateKeyFile }) => canicodeAdmissionPrivateKeyFile !== undefined
+    || !admissions.some(binding => admissionProduct(binding) === "canicode"), {
+      path: ["canicodeAdmissionPrivateKeyFile"], error: "Pinned Canicode admissions require canicodeAdmissionPrivateKeyFile",
     });
 
 const inheritedEnvironment = [
@@ -142,9 +166,14 @@ let atlasDeployment: {
   readonly home: string;
   readonly credentialFiles: Readonly<Record<string, string>>;
   readonly m3AdmissionPrivateKeyFile?: string;
+  readonly canicodeAdmissionPrivateKeyFile?: string;
 } | null = null;
 export function atlasExecutionPolicy() {
   return atlasDeployment;
+}
+
+export function atlasLocalWritableRoots(admissions: readonly AtlasAdmission[]): string[] {
+  return [...new Set(admissions.filter(isAtlasT3CodeAdmission).flatMap(binding => binding.allowedWorkspaceRoots))];
 }
 
 export class UnqualifiedRemoteExecutionError extends Error {
@@ -315,29 +344,32 @@ export function deploymentEnvironment(d: DeploymentDescriptor, inherited: NodeJS
     readCredential(d.serverCredentials.encryption);
     env.PAPERCLIP_SECRETS_MASTER_KEY_FILE = d.serverCredentials.encryption;
   }
-  const m3AdmissionPrivateKeyFile = d.atlasExecutionPolicy?.m3AdmissionPrivateKeyFile;
-  if (m3AdmissionPrivateKeyFile) {
+  const { m3AdmissionPrivateKeyFile, canicodeAdmissionPrivateKeyFile } = d.atlasExecutionPolicy ?? {};
+  for (const admissionKeyFile of [m3AdmissionPrivateKeyFile, canicodeAdmissionPrivateKeyFile]) {
+    if (!admissionKeyFile) continue;
     try {
-      if (createPrivateKey(readCredential(m3AdmissionPrivateKeyFile, true)).asymmetricKeyType !== "ed25519") throw new Error();
+      if (createPrivateKey(readCredential(admissionKeyFile, true)).asymmetricKeyType !== "ed25519") throw new Error();
     } catch {
       throw new DeploymentPolicyError("invalidM3SigningKey");
     }
   }
   atlasDeployment = d.executionProfile === "atlas-ssh" ? Object.freeze({
     home: d.home,
-    admissions: Object.freeze(d.atlasExecutionPolicy!.admissions.map((binding) => isAtlasT3CodeAdmission(binding)
-      ? Object.freeze({
-        ...binding,
-        allowedWorkspaceRoots: Object.freeze(binding.allowedWorkspaceRoots.map((root) => {
-          const canonical = runtimeFile.parse(realpathSync(root));
-          if (!statSync(canonical).isDirectory()) throw new Error(`Atlas M3 workspace root is not a directory: ${root}`);
-          return canonical;
-        })),
+    admissions: Object.freeze(d.atlasExecutionPolicy!.admissions.map(binding => {
+      if (!isAtlasT3CodeAdmission(binding)) return Object.freeze({ ...binding });
+      const allowedWorkspaceRoots = Object.freeze(binding.allowedWorkspaceRoots.map(root => {
+        const canonical = runtimeFile.parse(realpathSync(root));
+        if (!statSync(canonical).isDirectory()) throw new Error(`Atlas workspace root is not a directory: ${root}`);
+        return canonical;
+      }));
+      return Object.freeze({
+        ...binding, allowedWorkspaceRoots,
         ...(binding.options ? { options: Object.freeze({ ...binding.options }) } : {}),
-      })
-      : Object.freeze({ ...binding }))),
+      });
+    })),
     credentialFiles: Object.freeze({ ...d.credentialFiles }),
     ...(m3AdmissionPrivateKeyFile ? { m3AdmissionPrivateKeyFile } : {}),
+    ...(canicodeAdmissionPrivateKeyFile ? { canicodeAdmissionPrivateKeyFile } : {}),
   }) : null;
   serverCredentials = credentials;
   return env;

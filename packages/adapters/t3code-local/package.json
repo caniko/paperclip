@@ -15,6 +15,7 @@
   "exports": {
     ".": "./src/index.ts",
     "./server": "./src/server/index.ts",
+    "./admission": "./src/server/admission.ts",
     "./options": "./src/server/options.ts",
     "./ui": "./src/ui/index.ts",
     "./cli": "./src/cli/index.ts"
@@ -29,6 +30,10 @@
       "./server": {
         "types": "./dist/server/index.d.ts",
         "import": "./dist/server/index.js"
+      },
+      "./admission": {
+        "types": "./dist/server/admission.d.ts",
+        "import": "./dist/server/admission.js"
       },
       "./options": {
         "types": "./dist/server/options.d.ts",

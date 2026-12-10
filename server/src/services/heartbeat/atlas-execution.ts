@@ -7,12 +7,12 @@ import path from "node:path";
 import { promisify } from "node:util";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import { readT3Options } from "@paperclipai/adapter-t3code-local/options";
-import { canonicalT3Workspace } from "@paperclipai/adapter-t3code-local/server";
+import { canonicalT3Workspace, nativeProduct, pinnedNativeHomeEnv } from "@paperclipai/adapter-t3code-local/server";
 import { parseObject } from "../../adapters/utils.js";
 import { issues, projects, projectWorkspaces, type Db, type agents } from "@paperclipai/db";
 import { and, eq } from "drizzle-orm";
 import { readRemoteWorkspaceAuthority, type Environment, type ExecutionWorkspace } from "@paperclipai/shared";
-import { atlasExecutionPolicy, isAtlasT3CodeAdmission, readCredential, type AtlasAdmission, type AtlasSshAdmission, type AtlasT3CodeAdmission } from "../../deployment/runtime.js";
+import { atlasExecutionPolicy, atlasLocalWritableRoots, isAtlasT3CodeAdmission, readCredential, type AtlasAdmission, type AtlasSshAdmission, type AtlasT3CodeAdmission } from "../../deployment/runtime.js";
 import { forbidden } from "../../errors.js";
 import { AtlasM3CheckoutBusyError, type environmentService } from "../environments.js";
 import type { executionWorkspaceService } from "../execution-workspaces.js";
@@ -34,10 +34,6 @@ type Agent = Pick<typeof agents.$inferSelect, "id" | "companyId" | "adapterType"
 const ATLAS_T3_CONFIG_KEYS = ["command", "provider", "model", "options", "timeoutSec", "graceSec", "instructionsFilePath", "cwd", "env"];
 const execFileAsync = promisify(execFile);
 
-function atlasT3Environment(binding: AtlasT3CodeAdmission): Record<string, string> {
-  return { M3CODE_BASE_DIR: binding.baseDir, T3CODE_HOME: binding.baseDir, M3CODE_HOME: path.join(binding.baseDir, "m3") };
-}
-
 export function pinnedAtlasT3Config(binding: AtlasT3CodeAdmission, saved: Record<string, unknown>, dispatchCwd?: string) {
   return {
     command: binding.command, provider: binding.provider, model: binding.model,
@@ -47,7 +43,18 @@ export function pinnedAtlasT3Config(binding: AtlasT3CodeAdmission, saved: Record
     ...(typeof saved.graceSec === "number" ? { graceSec: saved.graceSec } : {}),
     cwd: dispatchCwd ?? (typeof saved.cwd === "string" ? saved.cwd : binding.allowedWorkspaceRoots[0]!),
     ...(dispatchCwd === undefined ? {} : { allowedWorkspaceRoots: binding.allowedWorkspaceRoots, enforcePinnedSession: true }),
-    env: atlasT3Environment(binding),
+    env: pinnedNativeHomeEnv(binding.command, binding.baseDir, binding.product),
+  };
+}
+
+export function atlasSignedAdmissionConfig(binding: AtlasT3CodeAdmission) {
+  const product = nativeProduct(binding.command, {}, binding.product);
+  const policy = atlasExecutionPolicy();
+  return {
+    product,
+    launcherExcludedWorkspaceRoots: atlasLocalWritableRoots(policy?.admissions ?? []),
+    admissionPrivateKeyFile: product === "canicode" ? policy?.canicodeAdmissionPrivateKeyFile : policy?.m3AdmissionPrivateKeyFile,
+    ...(product === "canicode" ? { canicodeEnvironmentId: binding.canicodeEnvironmentId } : {}),
   };
 }
 
@@ -63,7 +70,7 @@ function matchesAtlasT3Config(binding: AtlasT3CodeAdmission, config: Record<stri
   const actualOptions = readT3Options(config.options);
   if (actualOptions === null || JSON.stringify(actualOptions) !== JSON.stringify(readT3Options(binding.options))) return false;
   if (config.env === undefined) return !dispatch;
-  const env = atlasT3Environment(binding);
+  const env = pinnedNativeHomeEnv(binding.command, binding.baseDir, binding.product);
   // A server URL is not pinned by this admission; do not accept it as an override.
   return typeof config.env === "object" && config.env !== null && Object.getPrototypeOf(config.env) === Object.prototype &&
     (!dispatch || Object.keys(config.env).length === Object.keys(env).length) &&

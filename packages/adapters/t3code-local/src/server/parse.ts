@@ -9,6 +9,7 @@ export type T3RunStatus =
 export interface T3RunResult {
   threadId: string;
   runId: string | null;
+  admittedRunId?: string;
   status: T3RunStatus | string;
   reply: string | null;
   error: string | null;
@@ -31,15 +32,26 @@ function parseJsonObject(line: string): Record<string, unknown> | null {
   }
 }
 
+export function parseT3AdmissionReceipt(line: string) {
+  const record = parseJsonObject(line);
+  if (record?.event !== "admitted" || typeof record.threadId !== "string" || !record.threadId ||
+      typeof record.admittedRunId !== "string" || !record.admittedRunId) return null;
+  return { threadId: record.threadId, admittedRunId: record.admittedRunId };
+}
+
 export function parseT3RunResult(stdout: string): T3RunResult | null {
   const lines = stdout.split(/\r?\n/);
   for (let index = lines.length - 1; index >= 0; index -= 1) {
     const record = parseJsonObject(lines[index]!);
-    if (!record || typeof record.threadId !== "string" || typeof record.status !== "string") continue;
+    if (!record || record.event === "admitted" || typeof record.threadId !== "string") continue;
+    const status = asNullableString(record.status);
+    const admittedRunId = asNullableString(record.admittedRunId);
+    if (status === null) continue;
     return {
       threadId: record.threadId,
       runId: asNullableString(record.runId),
-      status: record.status,
+      ...(admittedRunId ? { admittedRunId } : {}),
+      status,
       reply: asNullableString(record.reply),
       error: asNullableString(record.error),
     };
@@ -84,6 +96,11 @@ export function isT3ProjectNotFound(text: string): boolean {
 
 export function isT3ThreadNotFound(text: string): boolean {
   return /thread\b[^\n]*\bwas not found|is not a thread id/i.test(text);
+}
+
+export function isPaperclipAdmissionDaemonError(text: string): boolean {
+  return /^The (?:Canicode|M3) daemon rejected the Paperclip launch admission\.$/.test(text)
+    || /^The running (?:Canicode|M3) daemon does not enforce Paperclip launch admission\.$/.test(text);
 }
 
 export function firstNonEmptyLine(text: string): string {

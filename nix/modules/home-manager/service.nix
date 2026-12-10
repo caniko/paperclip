@@ -184,7 +184,30 @@
     } // nonNull {inherit (cfg.secrets) strictMode;};
   }
   // lib.optionalAttrs (cfg.telemetry.enabled != null) {inherit (cfg) telemetry;});
-  descriptor = json.generate "paperclip-${cfg.instance}-deployment.json" ({
+  atlasExecutionPolicy =
+    lib.filterAttrs (
+      name: value:
+        value != null || !(lib.elem name ["m3AdmissionPrivateKeyFile" "canicodeAdmissionPrivateKeyFile"])
+    ) (
+      if cfg.atlasExecutionPolicy == null
+      then {}
+      else cfg.atlasExecutionPolicy
+    )
+    // lib.optionalAttrs (cfg.m3AdmissionPrivateKeyFile != null) {inherit (cfg) m3AdmissionPrivateKeyFile;}
+    // lib.optionalAttrs (cfg.canicodeAdmissionPrivateKeyFile != null) {inherit (cfg) canicodeAdmissionPrivateKeyFile;};
+  admissionKeysAreRuntimeFiles = lib.all (file:
+    file == null || (
+      builtins.isString file && !(builtins.hasContext file)
+      && runtimePath.check file && file != builtins.storeDir && !(lib.hasPrefix "${builtins.storeDir}/" file)
+      && lib.all (segment: segment != "" && segment != "." && segment != "..")
+        (lib.splitString "/" (lib.removePrefix "/" file))
+    )
+  ) [
+    (atlasExecutionPolicy.m3AdmissionPrivateKeyFile or null)
+    (atlasExecutionPolicy.canicodeAdmissionPrivateKeyFile or null)
+  ];
+  admissionKeyError = "Paperclip admission keys must be canonical absolute runtime file strings outside the Nix store.";
+  descriptor = json.generate "paperclip-${cfg.instance}-deployment.json" (assert lib.assertMsg admissionKeysAreRuntimeFiles admissionKeyError; {
     version = 1;
     home = cfg.dataDir;
     inherit (cfg) instance;
@@ -226,9 +249,7 @@
     extraEnv = lib.sort builtins.lessThan (lib.unique (lib.attrNames moduleEnv ++ lib.attrNames cfg.extraEnv));
   }
   // lib.optionalAttrs (cfg.atlasExecutionPolicy != null) {
-    atlasExecutionPolicy = cfg.atlasExecutionPolicy // lib.optionalAttrs (cfg.m3AdmissionPrivateKeyFile != null) {
-      inherit (cfg) m3AdmissionPrivateKeyFile;
-    };
+    inherit atlasExecutionPolicy;
   });
 in {
   options.services.paperclip = {
@@ -390,6 +411,11 @@ in {
       default = null;
       description = "Protected runtime file holding the Ed25519 PKCS#8 private key for signing pinned M3 launches. The matching public key is configured on the M3 server.";
     };
+    canicodeAdmissionPrivateKeyFile = lib.mkOption {
+      type = lib.types.nullOr runtimePath;
+      default = null;
+      description = "Protected runtime file holding the Ed25519 PKCS#8 private key for signing pinned Canicode launches. The matching public key is configured on the Canicode server.";
+    };
     manifest = lib.mkOption {
       inherit (json) type;
       default =
@@ -523,6 +549,7 @@ in {
           ++ lib.attrValues cfg.operatorKeys
           ++ lib.optional (cfg.oidc != null) cfg.oidc.secretFile
           ++ lib.optional (cfg.m3AdmissionPrivateKeyFile != null) cfg.m3AdmissionPrivateKeyFile
+          ++ lib.optional (cfg.canicodeAdmissionPrivateKeyFile != null) cfg.canicodeAdmissionPrivateKeyFile
           ++ lib.attrValues (nonNull {
             inherit (cfg.database) connectionStringFile migrationUrlFile;
           })
@@ -531,8 +558,13 @@ in {
         message = "Paperclip credentials must be runtime files outside the Nix store.";
       }
       {
-        assertion = cfg.m3AdmissionPrivateKeyFile == null || (cfg.executionProfile == "atlas-ssh" && cfg.atlasExecutionPolicy != null);
-        message = "Paperclip's M3 admission private key requires an Atlas execution policy.";
+        assertion = admissionKeysAreRuntimeFiles;
+        message = admissionKeyError;
+      }
+      {
+        assertion = (cfg.m3AdmissionPrivateKeyFile == null && cfg.canicodeAdmissionPrivateKeyFile == null)
+          || (cfg.executionProfile == "atlas-ssh" && cfg.atlasExecutionPolicy != null);
+        message = "Paperclip's M3 and Canicode admission private keys require an Atlas execution policy.";
       }
       {
         assertion = lib.all (key: builtins.match "[a-z][a-z0-9_-]{0,53}" key != null && !(cfg.credentialFiles ? "operator-${key}")) (lib.attrNames cfg.operatorKeys);

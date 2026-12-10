@@ -2,9 +2,10 @@ import fs from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
-import { runChildProcess } from "@paperclipai/adapter-utils/server-utils";
+import { resolveCommandForLogs, runChildProcess } from "@paperclipai/adapter-utils/server-utils";
 import { WebSocket } from "ws";
 import { canonicalT3Workspace } from "./workspace.js";
+import { canicodeChannelSuffix, nativeProduct } from "./admission.js";
 
 const HELPER_TIMEOUT_SEC = 30;
 const STOP_POLL_MS = 1000;
@@ -15,6 +16,9 @@ const NATIVE_RPC_PROTOCOL_VERSION = "2";
 // (ORCHESTRATION_V2_WS_METHODS) in T3 Code.
 const DISPATCH_COMMAND = "orchestration.dispatchCommand";
 const GET_THREAD_PROJECTION = "orchestration.getThreadProjection";
+const GET_ADMISSION_STATUS = "orchestration.getPaperclipAdmissionStatus";
+const GET_ADMISSION_RECEIPT = "orchestration.getPaperclipAdmissionReceipt";
+const GET_RUN_DRAIN_STATE = "orchestration.getPaperclipRunDrainState";
 
 // Inactive statuses from OrchestrationV2RunStatus, OrchestrationV2ProviderTurn,
 // and OrchestrationV2Subagent in packages/contracts/src/orchestrationV2.ts.
@@ -76,6 +80,8 @@ export interface NativeSessionContext {
   command: string;
   cwd: string;
   env: Record<string, string>;
+  executable?: string;
+  product?: unknown;
 }
 
 function asRecord(value: unknown): JsonRecord | null {
@@ -84,12 +90,21 @@ function asRecord(value: unknown): JsonRecord | null {
     : null;
 }
 
+export function pinnedNativeHomeEnv(command: string, baseDir: string, product?: unknown): Record<string, string> {
+  const resolved = nativeProduct(command, {}, product);
+  return resolved === "canicode"
+    ? { CANICODE_HOME: baseDir, M3CODE_BASE_DIR: "", M3CODE_HOME: "", T3CODE_HOME: "" }
+    : resolved === "m3" ? { CANICODE_HOME: "", M3CODE_BASE_DIR: baseDir, T3CODE_HOME: baseDir, M3CODE_HOME: path.join(baseDir, "m3") }
+    : { CANICODE_HOME: "", M3CODE_BASE_DIR: "", M3CODE_HOME: "", T3CODE_HOME: baseDir };
+}
+
 function processIsAlive(pid: number): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
   try {
     process.kill(pid, 0);
     return true;
-  } catch {
-    return false;
+  } catch (error) {
+    return error instanceof Error && "code" in error && error.code === "EPERM";
   }
 }
 
@@ -99,9 +114,53 @@ function expandHomePath(input: string, home: string): string {
   return input;
 }
 
-function nativeBase(command: string, env: Record<string, string>, cwd: string) {
+const SEMVER_TOKEN =
+  /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*)?(?:\+[0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*)?$/;
+
+function parseSemverVersion(raw: string): string | null {
+  const token = raw.trim().split(/\s+/).at(-1) ?? "";
+  return SEMVER_TOKEN.test(token) ? token : null;
+}
+
+async function canicodeLauncherVersion(
+  runId: string,
+  command: string,
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+): Promise<string | null> {
+  const resolved = await resolveCommandForLogs(command, cwd, env);
+  const launcher = await fs.realpath(path.resolve(cwd, resolved)).catch(() => null);
+  if (launcher) {
+    for (let dir = path.dirname(launcher); dir !== path.dirname(dir); dir = path.dirname(dir)) {
+      const manifest = await fs.readFile(path.join(dir, "package.json"), "utf8")
+        .then(text => asRecord(JSON.parse(text))).catch(() => null);
+      const name = manifest?.name;
+      if (name === "@canicode/cli" || typeof name === "string" && name.startsWith("@canicode/native-")) {
+        return typeof manifest?.version === "string" && SEMVER_TOKEN.test(manifest.version)
+          ? manifest.version
+          : null;
+      }
+    }
+  }
+  const proc = await runChildProcess(`${runId}:native-version:${randomUUID()}`, command, ["--version"], {
+    cwd,
+    env: Object.fromEntries(
+      Object.entries(env).filter((entry): entry is [string, string] => typeof entry[1] === "string"),
+    ),
+    timeoutSec: 2,
+    graceSec: 1,
+    onLog: async () => {},
+  }).catch(() => null);
+  if (!proc || proc.exitCode !== 0 || proc.timedOut) return null;
+  const firstLine = proc.stdout.split(/\r?\n/).find(line => line.trim().length > 0) ?? "";
+  return parseSemverVersion(firstLine);
+}
+
+async function nativeBase({ runId, command, executable, env, cwd, product: explicit }: NativeSessionContext) {
   const envValue = (key: string) => env[key] ?? process.env[key] ?? "";
-  if (path.basename(command) === "m3") {
+  const effectiveEnv = { ...process.env, ...env };
+  const product = nativeProduct(command, effectiveEnv, explicit);
+  if (product === "m3") {
     // bin/m3 strips empty and "." segments, but deliberately preserves "..".
     const absolute = (value: string) => value.startsWith("/")
       ? `/${value.split("/").filter(segment => segment && segment !== ".").join("/")}` : "";
@@ -111,25 +170,66 @@ function nativeBase(command: string, env: Record<string, string>, cwd: string) {
     return {
       baseDir: absolute(envValue("M3CODE_BASE_DIR")) || (m3Home.endsWith("/m3") ? m3Home.slice(0, -3) || "/" : m3Home) ||
         (path.basename(t3Home) === "m3code-native" ? t3Home : "") || `${xdg}/m3code-native`,
-      profile: "userdata",
+      stateFile: "userdata/server-runtime.json",
     };
   }
   const home = envValue("HOME").trim() || os.homedir();
+  if (product === "canicode") {
+    const configuredHome = envValue("CANICODE_HOME").trim();
+    if (!configuredHome) {
+      const version = await canicodeLauncherVersion(runId, executable ?? command, cwd, effectiveEnv);
+      if (!version) return null;
+      return {
+        baseDir: path.join(home, ".canicode-v2" + canicodeChannelSuffix(version)),
+        stateFile: envValue("VITE_DEV_SERVER_URL") ? "dev/server.json" : "userdata/server.json",
+      };
+    }
+    return {
+      baseDir: path.resolve(cwd, expandHomePath(configuredHome, home)),
+      stateFile: "userdata/server.json",
+    };
+  }
   const configuredHome = envValue("T3CODE_HOME").trim();
   return {
     baseDir: configuredHome ? path.resolve(cwd, expandHomePath(configuredHome, home)) : path.join(home, ".t3"),
-    profile: !configuredHome && envValue("VITE_DEV_SERVER_URL").trim() ? "dev" : "userdata",
+    stateFile: !configuredHome && envValue("VITE_DEV_SERVER_URL").trim()
+      ? "dev/server-runtime.json" : "userdata/server-runtime.json",
   };
 }
 
+function validCanicodeRuntimeOptions(state: JsonRecord): boolean {
+  for (const key of ["ownerId", "host", "edgeUrl", "wgInterface", "devUrl", "serverVersion"]) {
+    if (Object.hasOwn(state, key) && typeof state[key] !== "string") return false;
+  }
+  for (const key of ["privateNetworkOnly", "tlsEnabled", "serviceManaged"]) {
+    if (Object.hasOwn(state, key) && typeof state[key] !== "boolean") return false;
+  }
+  if (!Object.hasOwn(state, "managedPolicy") || state.managedPolicy === null) return true;
+  const policy = asRecord(state.managedPolicy);
+  return policy !== null && typeof policy.source === "string" &&
+    typeof policy.organization === "string" && typeof policy.fingerprint === "string";
+}
+
 export async function readNativeServerOrigin(ctx: NativeSessionContext): Promise<string | null> {
-  const { baseDir, profile } = nativeBase(ctx.command, ctx.env, ctx.cwd);
+  const base = await nativeBase(ctx);
+  if (!base) return null;
+  const { baseDir, stateFile } = base;
+  const canicodeState = stateFile.endsWith("/server.json");
   try {
-    const state = asRecord(JSON.parse(await fs.readFile(`${baseDir}/${profile}/server-runtime.json`, "utf8")));
+    const state = asRecord(JSON.parse(await fs.readFile(`${baseDir}/${stateFile}`, "utf8")));
     if (!state || typeof state.origin !== "string") return null;
-    if (typeof state.pid === "number" && !processIsAlive(state.pid)) return null;
+    if (typeof state.pid === "number" ? !processIsAlive(state.pid) : canicodeState) return null;
     if (!/^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?\/?(?![\s\S])/i.test(state.origin)) return null;
-    return new URL(state.origin).origin;
+    const origin = new URL(state.origin);
+    if (canicodeState) {
+      // The current producer uses version 1 for the persisted record.
+      if (!(state.version === 1 || typeof state.version === "string" && state.version.trim()) ||
+          typeof state.startedAt !== "string" || !state.startedAt.trim() ||
+          typeof state.port !== "number" || !Number.isInteger(state.port) || state.port < 1 || state.port > 65535 ||
+          state.port !== Number(origin.port || (origin.protocol === "https:" ? 443 : 80)) ||
+          !validCanicodeRuntimeOptions(state)) return null;
+    }
+    return origin.origin;
   } catch {
     return null;
   }
@@ -154,7 +254,7 @@ async function issueNativeSession(
   timeoutSec = HELPER_TIMEOUT_SEC,
   operate = true,
 ): Promise<IssuedSession> {
-  const proc = await runChildProcess(`${ctx.runId}:native-auth-issue`, ctx.command, [
+  const proc = await runChildProcess(`${ctx.runId}:native-auth-issue`, ctx.executable ?? ctx.command, [
     "auth", "session", "issue",
     // RPC_REQUIRED_SCOPES in apps/server/src/auth/RpcAuthorization.ts: dispatchCommand
     // needs orchestration:operate and getThreadProjection needs orchestration:read.
@@ -178,7 +278,7 @@ async function issueNativeSession(
 }
 
 async function revokeNativeSession(ctx: NativeSessionContext, sessionId: string): Promise<void> {
-  await runChildProcess(`${ctx.runId}:native-auth-revoke`, ctx.command, [
+  await runChildProcess(`${ctx.runId}:native-auth-revoke`, ctx.executable ?? ctx.command, [
     "auth", "session", "revoke", sessionId,
   ], {
     cwd: ctx.cwd,
@@ -310,16 +410,87 @@ async function openNativeRpc(
   };
 }
 
-async function openNativeRead(ctx: NativeSessionContext) {
-  const origin = await readNativeServerOrigin(ctx);
+async function beforeDeadline<T>(promise: Promise<T>, deadline: number): Promise<T | null> {
+  let timer: ReturnType<typeof setTimeout>;
+  const expired = new Promise<null>(resolve => {
+    timer = setTimeout(resolve, Math.max(0, deadline - Date.now()), null);
+  });
+  try {
+    return await Promise.race([promise, expired]);
+  } finally {
+    clearTimeout(timer!);
+  }
+}
+
+async function issueWithinDeadline(ctx: NativeSessionContext, deadline: number, operate: boolean) {
+  if (Date.now() >= deadline) return null;
+  const issuing = issueNativeSession(ctx, Math.min(HELPER_TIMEOUT_SEC, Math.ceil((deadline - Date.now()) / 1000)), operate);
+  const session = await beforeDeadline(issuing, deadline);
+  if (!session) void issuing.then(late => revokeNativeSession(ctx, late.sessionId), () => undefined);
+  return session;
+}
+
+async function openNativeRead(ctx: NativeSessionContext, deadline?: number) {
+  const origin = await (deadline === undefined ? readNativeServerOrigin(ctx)
+    : beforeDeadline(readNativeServerOrigin(ctx), deadline));
   if (!origin) return null;
-  const session = await issueNativeSession(ctx, undefined, false).catch(() => null);
+  const session = await (deadline === undefined
+    ? issueNativeSession(ctx, undefined, false)
+    : issueWithinDeadline(ctx, deadline, false)).catch(() => null);
   if (!session) return null;
   let revocation: Promise<void> | undefined;
   return {
     origin, token: session.token,
     revoke: () => revocation ??= revokeNativeSession(ctx, session.sessionId),
   };
+}
+
+async function withNativeRead<T>(
+  ctx: NativeSessionContext,
+  read: (rpc: NativeRpcConnection, origin: string, token: string) => Promise<T>,
+  deadline?: number,
+): Promise<T | null> {
+  const reader = await openNativeRead(ctx, deadline);
+  if (!reader) return null;
+  let rpc: NativeRpcConnection | undefined;
+  try {
+    if (deadline !== undefined && Date.now() >= deadline) return null;
+    rpc = await openNativeRpc(reader.origin, reader.token,
+      deadline === undefined ? RPC_OPEN_TIMEOUT_MS : Math.min(RPC_OPEN_TIMEOUT_MS, remainingTimeoutMs(deadline)));
+    return await read(rpc, reader.origin, reader.token);
+  } catch {
+    return null;
+  } finally {
+    rpc?.close();
+    // A deadline-bound receipt read hands that same deadline to Stop.
+    if (deadline === undefined) await reader.revoke();
+    else void reader.revoke();
+  }
+}
+
+export type AdmissionLookup = { action: "start"; requestId: string }
+  | { action: "send"; requestId: string; threadId: string };
+
+export function recoverPaperclipAdmission(ctx: NativeSessionContext, lookup: AdmissionLookup, deadline?: number) {
+  return withNativeRead(ctx, async rpc => {
+    while (deadline === undefined || Date.now() < deadline) {
+      const receipt = asRecord(await rpc.request(GET_ADMISSION_RECEIPT, lookup,
+        deadline === undefined ? RPC_OPEN_TIMEOUT_MS : remainingTimeoutMs(deadline)));
+      if (receipt?.found === true && typeof receipt.threadId === "string" && receipt.threadId &&
+          typeof receipt.admittedRunId === "string" && receipt.admittedRunId) {
+        return lookup.action === "send" && receipt.threadId !== lookup.threadId
+          ? null : { threadId: receipt.threadId, admittedRunId: receipt.admittedRunId };
+      }
+      if (deadline === undefined || (receipt?.found !== false && receipt?.found !== true)) return null;
+      const remaining = deadline - Date.now();
+      if (remaining > 0) await sleep(Math.min(STOP_POLL_MS, remaining));
+    }
+    return null;
+  }, deadline);
+}
+
+export function readPaperclipAdmissionStatus(ctx: NativeSessionContext) {
+  return withNativeRead(ctx, async rpc => asRecord(await rpc.request(GET_ADMISSION_STATUS, {}, RPC_OPEN_TIMEOUT_MS)));
 }
 
 export interface PinnedProject {
@@ -338,7 +509,9 @@ async function readPinnedProject(ctx: NativeSessionContext, roots: readonly unkn
   if (!Array.isArray(projects)) return null;
   // a330e6230a recognizes Scratch by workspaceRoot, including the registered
   // realpath of a symlinked <baseDir>/scratch, not by title or a special ID.
-  const scratch = `${nativeBase(ctx.command, ctx.env, ctx.cwd).baseDir}/scratch`;
+  const base = await nativeBase(ctx);
+  if (!base) return null;
+  const scratch = `${base.baseDir}/scratch`;
   if (path.resolve(scratch) === ctx.cwd || await fs.realpath(scratch).catch(() => null) === ctx.cwd) return null;
   const matches = projects.map(asRecord).filter(project =>
     typeof project?.workspaceRoot === "string" && project.archivedAt == null && project.deletedAt == null
@@ -406,45 +579,50 @@ export function isNativeThreadStopped(projection: unknown): boolean {
     && backgroundWorkIsDrained(record);
 }
 
-function pinnedStopFailure(
-  projection: unknown, threadId: string, daemonRunId?: string | null,
-): "projection_mismatch" | "active_work" | null {
+function pinnedProjectionState(projection: unknown, threadId: string, daemonRunId: string) {
   const record = asRecord(projection);
   const thread = asRecord(record?.thread);
-  if (thread?.id !== threadId ||
-      !Array.isArray(record?.providerThreads) || !Array.isArray(record?.turnItems) || !Array.isArray(record.runs) ||
-      !Array.isArray(record.providerTurns) || !Array.isArray(record.subagents) ||
-      !daemonRunId || !record.runs.some(run => asRecord(run)?.id === daemonRunId)) return "projection_mismatch";
-  if (record.runs.some(run => asRecord(run)?.status === "queued") || !isNativeThreadStopped(projection)) return "active_work";
-  return null;
+  const runs = record?.runs;
+  const run = Array.isArray(runs) ? runs.map(asRecord).find(run => run?.id === daemonRunId) : null;
+  const present = thread?.id === threadId && Boolean(run);
+  return {
+    present, queued: present && run?.status === "queued", status: run?.status,
+    drained: present && Array.isArray(record?.providerThreads) && Array.isArray(record?.turnItems) &&
+      Array.isArray(runs) && !runs.some(item => asRecord(item)?.status === "queued") && isNativeThreadStopped(projection),
+    projectId: thread?.projectId, worktreePath: thread?.worktreePath,
+  };
+}
+
+async function readPinnedRunState(rpc: NativeRpcConnection, canicode: boolean, threadId: string, admittedRunId: string, timeout: number) {
+  if (!canicode) {
+    return pinnedProjectionState(await rpc.request(GET_THREAD_PROJECTION, { threadId }, timeout), threadId, admittedRunId);
+  }
+  const state = asRecord(await rpc.request(GET_RUN_DRAIN_STATE, { threadId, admittedRunId }, timeout));
+  const present = state?.threadExists === true && state.admittedRunPresent === true;
+  const queued = present && state.admittedRunStatus === "queued";
+  return {
+    present, queued, status: state?.admittedRunStatus,
+    drained: present && !queued && state.drained === true,
+    projectId: state?.projectId, worktreePath: state?.worktreePath,
+  };
 }
 
 export async function inspectPinnedThread(
   ctx: NativeSessionContext, threadId: string, daemonRunId?: string | null,
   launch?: { project: PinnedProject; roots: readonly unknown[] },
 ) {
-  const reader = await openNativeRead(ctx);
-  if (!reader) return null;
-  const { origin, token } = reader;
-  let rpc: NativeRpcConnection | undefined;
-  try {
-    rpc = await openNativeRpc(origin, token, RPC_OPEN_TIMEOUT_MS);
-    const projection = await rpc.request(GET_THREAD_PROJECTION, { threadId }, RPC_OPEN_TIMEOUT_MS);
-    const thread = asRecord(asRecord(projection)?.thread);
+  if (!daemonRunId) return null;
+  const canicode = nativeProduct(ctx.command, { ...process.env, ...ctx.env }, ctx.product) === "canicode";
+  return withNativeRead(ctx, async (rpc, origin, token) => {
+    const state = await readPinnedRunState(rpc, canicode, threadId, daemonRunId, RPC_OPEN_TIMEOUT_MS);
     const project = launch && await readPinnedProject(ctx, launch.roots, origin, token).catch(() => null);
-    const stopFailureReason = pinnedStopFailure(projection, threadId, daemonRunId);
     return {
-      stopped: stopFailureReason === null,
-      stopFailureReason,
-      launchVerified: !launch || (thread?.id === threadId && thread.projectId === launch.project.id && thread.worktreePath === null
+      stopped: state.drained,
+      stopFailureReason: !state.present ? "projection_mismatch" as const : !state.drained ? "active_work" as const : null,
+      launchVerified: !launch || (state.present && state.projectId === launch.project.id && state.worktreePath === null
         && project?.id === launch.project.id && project.updatedAt === launch.project.updatedAt),
     };
-  } catch {
-    return null;
-  } finally {
-    rpc?.close();
-    await reader.revoke();
-  }
+  });
 }
 
 function remainingTimeoutMs(deadline: number): number {
@@ -483,7 +661,7 @@ export async function stopNativeThread(input: NativeStopInput): Promise<string |
     return `Could not verify the stop of T3 Code thread ${input.threadId}: no exact daemon run ID was returned.`;
   }
   if (Date.now() >= input.deadline) return notConfirmed();
-  const origin = await readNativeServerOrigin(input);
+  const origin = await beforeDeadline(readNativeServerOrigin(input), input.deadline);
   if (!origin) {
     return "Could not find the running T3 Code server for this user; the run may still be active in T3 Code.";
   }
@@ -492,38 +670,58 @@ export async function stopNativeThread(input: NativeStopInput): Promise<string |
   let rpc: NativeRpcConnection | null = null;
   try {
     // The helper's whole-second timeout and kill grace can outlast the deadline.
-    // Stop waiting at the deadline and revoke a session that is issued later.
-    const issuing = issueNativeSession(
-      input,
-      Math.min(HELPER_TIMEOUT_SEC, Math.max(1, Math.ceil((input.deadline - Date.now()) / 1000))),
-    );
-    const onTime = await Promise.race([issuing, sleep(Math.max(0, input.deadline - Date.now())).then(() => null)]);
-    if (!onTime) {
-      issuing.then((late) => revokeNativeSession(input, late.sessionId), () => undefined);
-      return notConfirmed();
-    }
-    issued = onTime;
+    issued = await issueWithinDeadline(input, input.deadline, true);
+    if (!issued || Date.now() >= input.deadline) return notConfirmed();
     rpc = await openNativeRpc(origin, issued.token, Math.min(RPC_OPEN_TIMEOUT_MS, Math.max(1, input.deadline - Date.now())));
+    const canicode = nativeProduct(input.command, { ...process.env, ...input.env }, input.product) === "canicode";
+    const readState = input.pinned && input.daemonRunId
+      ? () => readPinnedRunState(rpc!, canicode, input.threadId, input.daemonRunId!, remainingTimeoutMs(input.deadline))
+      : null;
+    const state = await readState?.();
+    if (state && !state.present) return `Could not stop T3 Code thread ${input.threadId}: projection_mismatch`;
+    if (state?.drained) return null;
+    if (Date.now() >= input.deadline) return notConfirmed();
+    const stopThread = () => rpc!.request(DISPATCH_COMMAND, {
+      type: "thread.stop",
+      commandId: randomUUID(),
+      threadId: input.threadId,
+      reason: "Paperclip stopped this run.",
+      ...(canicode && readState ? { expectedRunId: input.daemonRunId } : {}),
+    }, remainingTimeoutMs(input.deadline));
     try {
-      await rpc.request(DISPATCH_COMMAND, {
-        type: "thread.stop",
-        commandId: randomUUID(),
-        threadId: input.threadId,
-        reason: "Paperclip stopped this run.",
-      }, remainingTimeoutMs(input.deadline));
-    } catch (err) {
-      const reason = redactToken(err instanceof Error ? err.message : String(err), issued.token);
+      if (state?.queued && readState) {
+        try {
+          await rpc.request(DISPATCH_COMMAND, {
+            type: "queued-run.cancel",
+            commandId: randomUUID(),
+            threadId: input.threadId,
+            runId: input.daemonRunId,
+          }, remainingTimeoutMs(input.deadline));
+        } catch (error) {
+          if (Date.now() >= input.deadline) return notConfirmed();
+          const current = await readState();
+          if (!current.present) return `Could not stop T3 Code thread ${input.threadId}: projection_mismatch`;
+          if (current.drained) return null;
+          if (Date.now() >= input.deadline) return notConfirmed();
+          if (!canicode && current.status !== "preparing" && current.status !== "starting" &&
+              current.status !== "running" && current.status !== "waiting") throw error;
+          await stopThread();
+        }
+      } else {
+        await stopThread();
+      }
+    } catch (error) {
+      const reason = redactToken(error instanceof Error ? error.message : String(error), issued.token);
       return `Could not stop T3 Code thread ${input.threadId}: ${reason}`;
     }
     for (;;) {
       if (Date.now() >= input.deadline) return notConfirmed();
       try {
-        const projection = await rpc.request(
-          GET_THREAD_PROJECTION,
-          { threadId: input.threadId },
-          remainingTimeoutMs(input.deadline),
-        );
-        if (input.pinned ? pinnedStopFailure(projection, input.threadId, input.daemonRunId) === null : isNativeThreadStopped(projection)) return null;
+        if (readState) {
+          if ((await readState()).drained) return null;
+        } else if (isNativeThreadStopped(await rpc.request(
+          GET_THREAD_PROJECTION, { threadId: input.threadId }, remainingTimeoutMs(input.deadline),
+        ))) return null;
       } catch (err) {
         const reason = redactToken(err instanceof Error ? err.message : String(err), issued?.token ?? null);
         if (Date.now() >= input.deadline) {
@@ -544,10 +742,7 @@ export async function stopNativeThread(input: NativeStopInput): Promise<string |
     // Revocation must not stretch the stop window. It keeps running after the
     // deadline, and the session's 5-minute TTL bounds a revocation that fails.
     if (issued) {
-      await Promise.race([
-        revokeNativeSession(input, issued.sessionId),
-        sleep(Math.max(0, input.deadline - Date.now())),
-      ]);
+      await beforeDeadline(revokeNativeSession(input, issued.sessionId), input.deadline);
     }
   }
 }

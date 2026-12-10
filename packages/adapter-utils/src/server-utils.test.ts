@@ -15,6 +15,7 @@ import {
   buildPersistentSkillSnapshot,
   buildRuntimeMountedSkillSnapshot,
   buildInvocationEnvForLogs,
+  ChildProcessDidNotStartError,
   buildPaperclipEnv,
   buildRuntimeToolsEnv,
   DEFAULT_PAPERCLIP_AGENT_PROMPT_TEMPLATE,
@@ -836,8 +837,39 @@ describe("runChildProcess", () => {
 
     expect(result.exitCode).toBe(0);
     expect(result.stdout).toBe("hello from stdin");
+    expect(result.stdinWriteAttempted).toBe(true);
     expect(onSpawnCompletedAt).toBeGreaterThanOrEqual(startedAt + spawnDelayMs);
     expect(finishedAt - startedAt).toBeGreaterThanOrEqual(spawnDelayMs);
+  });
+
+  it("reports an aborted spawn callback without attempting a stdin write", async () => {
+    const controller = new AbortController();
+    const result = await runChildProcess(randomUUID(), process.execPath, ["-e", "process.stdin.pipe(process.stdout)"], {
+      cwd: process.cwd(), env: {}, stdin: "must not be delivered", timeoutSec: 5, graceSec: 1,
+      onLog: async () => {}, signal: controller.signal, onSpawn: async () => {
+        await Promise.resolve();
+        controller.abort();
+      },
+    });
+    expect(result).toMatchObject({ stdinWriteAttempted: false, stdout: "", signal: "SIGTERM" });
+  });
+
+  it.each(["ENOENT", "EACCES", "ENOTDIR"])("records definite pre-exec %s without reporting a spawn", async code => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-spawn-error-"));
+    try {
+      const file = path.join(root, "file");
+      await fs.writeFile(file, "#!/bin/sh\n", { mode: 0o600 });
+      const command = code === "ENOENT" ? path.join(root, "missing") : code === "ENOTDIR" ? path.join(file, "child") : file;
+      let spawned = false;
+      const result = runChildProcess(randomUUID(), command, [], {
+        cwd: root, env: {}, timeoutSec: 1, graceSec: 1, onLog: async () => {}, onSpawn: async () => { spawned = true; },
+      });
+      await expect(result).rejects.toBeInstanceOf(ChildProcessDidNotStartError);
+      await expect(result).rejects.toMatchObject({ cause: { code } });
+      expect(spawned).toBe(false);
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
   });
 
   it("strips systemd service-manager vars (NOTIFY_SOCKET/LISTEN_FDS/LISTEN_PID/LISTEN_FDNAMES) from both inherited and caller-supplied env", async () => {

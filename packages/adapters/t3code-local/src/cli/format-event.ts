@@ -1,9 +1,14 @@
 import pc from "picocolors";
-import { parseT3RunResult } from "../server/parse.js";
+import { parseT3AdmissionReceipt, parseT3RunResult } from "../server/parse.js";
 
 export function printT3CodeStreamEvent(raw: string, _debug: boolean): void {
   const line = raw.trim();
   if (!line) return;
+  const receipt = parseT3AdmissionReceipt(line);
+  if (receipt) {
+    console.log(pc.blue(`T3 Code thread ${receipt.threadId}: admitted`));
+    return;
+  }
   const result = parseT3RunResult(line);
   if (!result) {
     console.log(line);

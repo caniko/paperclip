@@ -6,7 +6,8 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { chmodSync } from "node:fs";
 import { atlasExecutionPolicy, deploymentDescriptorSchema, deploymentEnvironment, deploymentServerCredential, isAtlasT3CodeAdmission, loadDeploymentDescriptor, readCredential, validateDeploymentConfig } from "./runtime.js";
-import { prepareAtlasT3Target } from "../services/heartbeat/atlas-execution.js";
+import { atlasSignedAdmissionConfig, pinnedAtlasT3Config, prepareAtlasT3Target } from "../services/heartbeat/atlas-execution.js";
+import { testEnvironment } from "@paperclipai/adapter-t3code-local/server";
 import { getManagedInstanceConfig } from "../services/managed-config.js";
 import { isCloudManagedInstance } from "../services/cloud-instance.js";
 import { managedPluginEnabledCompanies, managedPluginWorkerEnvGrant } from "../services/managed-plugin-worker-env.js";
@@ -231,20 +232,25 @@ describe("declarative startup credentials", () => {
     expect(deploymentDescriptorSchema.safeParse({ ...descriptor, executionProfile: "remote-only" }).success).toBe(true);
   });
 
-  it("keeps the Atlas M3 signing key path in controller policy, not the child environment", () => {
+  it("keeps the separate Atlas M3 and Canicode signing keys in controller policy, not the child environment", () => {
     const home = mkdtempSync(join(tmpdir(), "paperclip-m3-key-")); dirs.push(home);
     const base = { version: 1 as const, home: "/var/lib/paperclip", instance: "one", configFile: "/config.json",
       credentialFiles: {}, serverCredentials: {} };
-    const policy = { admissions: [], m3AdmissionPrivateKeyFile: join(home, "signing-key") };
-    const inherited = { PAPERCLIP_M3_ADMISSION_PRIVATE_KEY_FILE: "/run/paperclip/alternate-key" };
+    const policy = { admissions: [], m3AdmissionPrivateKeyFile: join(home, "m3-signing-key"),
+      canicodeAdmissionPrivateKeyFile: join(home, "canicode-signing-key") };
+    const inherited = { PAPERCLIP_M3_ADMISSION_PRIVATE_KEY_FILE: "/run/paperclip/alternate-key",
+      PAPERCLIP_CANICODE_ADMISSION_PRIVATE_KEY_FILE: "/run/paperclip/alternate-canicode-key" };
     const descriptor = { ...base, executionProfile: "atlas-ssh" as const, atlasExecutionPolicy: policy };
-    for (const bad of ["relative.pem", "/nix/store/signing-key"]) {
-      expect(deploymentDescriptorSchema.safeParse({ ...descriptor, atlasExecutionPolicy: { ...policy, m3AdmissionPrivateKeyFile: bad } }).success)
-        .toBe(false);
+    for (const key of ["m3AdmissionPrivateKeyFile", "canicodeAdmissionPrivateKeyFile"] as const) {
+      for (const bad of ["relative.pem", "/nix/store", "/nix/store/signing-key"]) {
+        expect(deploymentDescriptorSchema.safeParse({ ...descriptor, atlasExecutionPolicy: { ...policy, [key]: bad } }).success)
+          .toBe(false);
+      }
     }
     const preflight = () => deploymentEnvironment(deploymentDescriptorSchema.parse(descriptor), inherited);
     expect(preflight).toThrow("protected Ed25519 admission private key");
     writeFileSync(policy.m3AdmissionPrivateKeyFile, "not a private key", { mode: 0o600 });
+    writeFileSync(policy.canicodeAdmissionPrivateKeyFile, privateKeyPem("ed25519"), { mode: 0o600 });
     expect(preflight).toThrow("protected Ed25519 admission private key");
     writeFileSync(policy.m3AdmissionPrivateKeyFile, privateKeyPem("x25519"));
     expect(preflight).toThrow("protected Ed25519 admission private key");
@@ -252,12 +258,16 @@ describe("declarative startup credentials", () => {
     chmodSync(policy.m3AdmissionPrivateKeyFile, 0o640);
     expect(preflight).toThrow("protected Ed25519 admission private key");
     chmodSync(policy.m3AdmissionPrivateKeyFile, 0o600);
+    chmodSync(policy.canicodeAdmissionPrivateKeyFile, 0o640);
+    expect(preflight).toThrow("protected Ed25519 admission private key");
+    chmodSync(policy.canicodeAdmissionPrivateKeyFile, 0o600);
     try {
-      expect(preflight())
-        .not.toHaveProperty("PAPERCLIP_M3_ADMISSION_PRIVATE_KEY_FILE");
-      expect(atlasExecutionPolicy()?.m3AdmissionPrivateKeyFile).toBe(policy.m3AdmissionPrivateKeyFile);
+      const env = preflight();
+      for (const key of Object.keys(inherited)) expect(env).not.toHaveProperty(key);
+      expect(atlasExecutionPolicy()).toMatchObject(policy);
       deploymentEnvironment({ ...descriptor, atlasExecutionPolicy: { admissions: [] } }, inherited);
       expect(atlasExecutionPolicy()?.m3AdmissionPrivateKeyFile).toBeUndefined();
+      expect(atlasExecutionPolicy()?.canicodeAdmissionPrivateKeyFile).toBeUndefined();
     } finally {
       deploymentEnvironment(base, {});
     }
@@ -356,6 +366,14 @@ describe("declarative startup credentials", () => {
       ...descriptor, atlasExecutionPolicy: { m3AdmissionPrivateKeyFile, admissions: [{ ...m3, options: { " fast ": " true ", thought_level: " high " } }] },
     }).atlasExecutionPolicy!.admissions[0];
     expect(normalized).toMatchObject({ options: { fast: true, thought_level: "high" } });
+    expect(accepts([{ ...m3, command: "/opt/canicode/C2.EXE", product: "canicode" }])).toBe(false);
+    expect(deploymentDescriptorSchema.safeParse({
+      ...descriptor,
+      atlasExecutionPolicy: {
+        admissions: [{ ...m3, command: "/opt/canicode/C2.EXE", product: "canicode" }],
+        canicodeAdmissionPrivateKeyFile: "/run/paperclip/canicode-signing-key",
+      },
+    }).success).toBe(true);
     for (const change of [
       { environmentId: "local" }, { host: "127.0.0.1" }, { privateKeyCredential: "worker" }, { baseDir: "relative" },
       { baseDir: "/nix/store" }, { provider: "codex fast" }, { model: "-fast" }, { model: "vendor/" }, { model: "model#high" },
@@ -363,6 +381,7 @@ describe("declarative startup credentials", () => {
       { options: { fast: " " } }, { options: { fast: "no\0nul" } }, { options: { fast: true, " fast ": false } },
       { allowedWorkspaceRoots: ["/"] }, { allowedWorkspaceRoots: ["/srv/../etc"] }, { allowedWorkspaceRoots: ["/nix/store/foo"] },
       { instructionsFilePath: "/tmp/agent.md" },
+      { product: "canicode" }, { canicodeEnvironmentId: "canicode-daemon" },
     ]) expect(accepts([{ ...m3, ...change }]), JSON.stringify(change)).toBe(false);
   });
 
@@ -373,12 +392,14 @@ describe("declarative startup credentials", () => {
     mkdirSync(original); mkdirSync(outside); symlinkSync(original, alias);
     const auth = join(home, "auth");
     writeFileSync(auth, "x".repeat(32), { mode: 0o600 });
+    const launcher = join(home, "m3");
+    writeFileSync(launcher, "#!/bin/sh\nexit 0\n", { mode: 0o700 });
     const base = { version: 1 as const, home, instance: "one", configFile: "/config.json", credentialFiles: {}, serverCredentials: { auth } };
     const descriptor = deploymentDescriptorSchema.parse({
       ...base, executionProfile: "atlas-ssh", atlasExecutionPolicy: { m3AdmissionPrivateKeyFile: join(home, "signing-key"), admissions: [{
         companyId: "01c386b4-02a5-4071-9e07-bea5d4f2824d", agentId: "978d03ab-e5da-44f8-9b88-2f614bf5f047",
         environmentId: "91b06dd5-36df-45f8-94aa-d63c03436aeb", adapterType: "t3code_local",
-        command: "/opt/m3/bin/m3", baseDir: home, provider: "codex", model: "vendor/model", allowedWorkspaceRoots: [alias],
+        command: launcher, baseDir: home, provider: "codex", model: "vendor/model", allowedWorkspaceRoots: [alias],
       }] },
     });
     writeFileSync(join(home, "signing-key"), privateKeyPem("ed25519"), { mode: 0o600 });
@@ -392,6 +413,40 @@ describe("declarative startup credentials", () => {
       expect(() => prepareAtlasT3Target(admission, alias, "lease")).toThrow("allowed workspace root");
       unlinkSync(alias);
       expect(() => deploymentEnvironment(descriptor, {})).toThrow(/ENOENT/);
+    } finally {
+      deploymentEnvironment(base, {});
+    }
+  });
+
+  it("starts with an unavailable Canicode launcher and fails only that binding at probe time", async () => {
+    const home = mkdtempSync(join(tmpdir(), "paperclip-atlas-unavailable-"));
+    dirs.push(home);
+    const workspace = join(home, "workspace"), m3 = join(home, "m3"), canicode = join(home, "canicode");
+    const key = join(home, "admission.pem");
+    mkdirSync(workspace);
+    writeFileSync(m3, "#!/bin/sh\nprintf '[]\\n'\n", { mode: 0o700 });
+    writeFileSync(key, generateKeyPairSync("ed25519").privateKey.export({ type: "pkcs8", format: "pem" }), { mode: 0o600 });
+    const base = { version: 1 as const, home, instance: "one", configFile: "/config.json", credentialFiles: {}, serverCredentials: {} };
+    const common = { companyId: "01c386b4-02a5-4071-9e07-bea5d4f2824d", environmentId: "91b06dd5-36df-45f8-94aa-d63c03436aeb",
+      adapterType: "t3code_local", baseDir: home, provider: "ohmypi", model: "openai-codex/gpt-6.2-sol", allowedWorkspaceRoots: [workspace] };
+    try {
+      deploymentEnvironment(deploymentDescriptorSchema.parse({
+        ...base, executionProfile: "atlas-ssh", atlasExecutionPolicy: {
+          admissions: [{ ...common, command: canicode, agentId: "978d03ab-e5da-44f8-9b88-2f614bf5f047" },
+            { ...common, command: m3, agentId: "5fd7a6a4-7e54-4970-830d-0a57b457dc87" }],
+          m3AdmissionPrivateKeyFile: key, canicodeAdmissionPrivateKeyFile: key,
+        },
+      }), {});
+      const bindings = atlasExecutionPolicy()!.admissions.filter(isAtlasT3CodeAdmission);
+      expect(bindings.map(binding => binding.command)).toEqual([canicode, m3]);
+      const results = await Promise.all(bindings.map(binding => testEnvironment({
+        companyId: binding.companyId, adapterType: "t3code_local",
+        config: { ...pinnedAtlasT3Config(binding, {}, workspace), ...atlasSignedAdmissionConfig(binding) },
+      })));
+      expect(results).toMatchObject([
+        { status: "fail", checks: [{ code: "t3code_admission_unverified", message: "Admission launcher must be a regular executable file" }] },
+        { status: "pass" },
+      ]);
     } finally {
       deploymentEnvironment(base, {});
     }

@@ -4,13 +4,18 @@ import path from "node:path";
 import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { WebSocketServer } from "ws";
-import { inspectPinnedThread, isNativeThreadStopped, resolvePinnedProject, stopNativeThread } from "./native-rpc.js";
+import { nativeProduct } from "./admission.js";
+import { inspectPinnedThread, isNativeThreadStopped, readNativeServerOrigin, resolvePinnedProject, stopNativeThread } from "./native-rpc.js";
 
 const FAKE_T3 = `#!/usr/bin/env node
 const fs = require("fs");
 const path = require("path");
 const dir = process.env.T3_FAKE_DIR;
 const args = process.argv.slice(2);
+if (args[0] === "--version") {
+  process.stdout.write("canicode 0.1.13\\n");
+  process.exit(0);
+}
 fs.appendFileSync(path.join(dir, "auth-calls.jsonl"), JSON.stringify({ args }) + "\\n");
 if (args[0] === "auth" && args[1] === "session" && args[2] === "issue") {
   setTimeout(() => {
@@ -29,7 +34,7 @@ const tempRoots: string[] = [];
 const servers: WebSocketServer[] = [];
 
 async function setup(options: {
-  commandName?: "m3" | "t3";
+  commandName?: "m3" | "m3code" | "t3" | "canicode" | "C2.exe";
   authExit?: number;
   runtime?: boolean;
   requireToken?: string;
@@ -38,6 +43,7 @@ async function setup(options: {
   env?: Record<string, string>;
   stateFile?: (home: string) => string;
   dispatchError?: unknown;
+  rejectQueuedCancel?: boolean;
   projectionError?: unknown;
 } = {}) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-t3-native-rpc-"));
@@ -66,7 +72,7 @@ async function setup(options: {
     await fs.mkdir(path.dirname(statePath), { recursive: true });
     await fs.writeFile(
       statePath,
-      JSON.stringify({ version: 1, pid: process.pid, port, origin: `http://127.0.0.1:${port}` }),
+      JSON.stringify({ version: 1, startedAt: "2026-12-01T00:00:00Z", pid: process.pid, port, origin: `http://127.0.0.1:${port}` }),
     );
   }
 
@@ -103,7 +109,8 @@ async function setup(options: {
           const request = JSON.parse(data.toString()) as StopFrame & { _tag: string; id: string };
           frames.push({ tag: request.tag, payload: request.payload });
           const failure = request.tag === "orchestration.dispatchCommand"
-            ? options.dispatchError
+            ? options.rejectQueuedCancel && request.payload.type === "queued-run.cancel"
+              ? { message: "run already promoted" } : options.dispatchError
             : request.tag === "orchestration.getThreadProjection"
               ? options.projectionError
               : undefined;
@@ -262,6 +269,7 @@ describe("native T3 RPC stop", () => {
     ["M3CODE_BASE_DIR overrides both homes", "m3", "runtime/userdata", { M3CODE_BASE_DIR: "$HOME/runtime", T3CODE_HOME: "$HOME/ignored/m3code-native", M3CODE_HOME: "$HOME/also-ignored/m3" }],
     ["M3CODE_HOME overrides T3CODE_HOME and XDG", "m3", "runtime/userdata", { T3CODE_HOME: "$HOME/ignored/m3code-native", M3CODE_HOME: "$HOME/runtime/m3/./" }],
     ["plain T3 ignores M3 homes", "t3", "runtime/userdata", { T3CODE_HOME: "~/runtime", M3CODE_HOME: "~/ignored" }],
+    ["m3code uses M3CODE_HOME", "m3code", "runtime/userdata", { M3CODE_HOME: "$HOME/runtime/m3" }],
     ["M3 accepts T3CODE_HOME named m3code-native", "m3", "other/m3code-native/userdata", { T3CODE_HOME: "$HOME/other/m3code-native" }],
     ["M3 ignores an unrelated T3CODE_HOME and falls back to XDG", "m3", "data/m3code-native/userdata", { T3CODE_HOME: "/some/other/t3code-native" }],
     ["M3 uses the XDG default with no explicit home", "m3", "data/m3code-native/userdata", { T3CODE_HOME: "" }],
@@ -287,6 +295,115 @@ describe("native T3 RPC stop", () => {
   });
 
   it.each([
+    ["runtime", "userdata", { CANICODE_HOME: "~/runtime" }, "canicode"],
+    [".canicode-v2", "dev", { CANICODE_HOME: "", XDG_DATA_HOME: "data" }, "C2.exe"],
+    [".canicode-v2", "userdata", { CANICODE_HOME: "", VITE_DEV_SERVER_URL: "" }, "canicode"],
+    [".", "userdata", { CANICODE_HOME: "~" }, "canicode"],
+  ] as const)("reads Canicode runtime under %s/%s", async (base, stateDir, overrides, commandName) => {
+    const env = await setup({
+      commandName, homeOverride: true, useT3Home: false,
+      env: { T3CODE_HOME: "", XDG_DATA_HOME: "", VITE_DEV_SERVER_URL: "http://localhost:5173", ...overrides },
+      stateFile: (home) => path.join(home, base, stateDir, "server-runtime.json"),
+    });
+    const ctx = { runId: "paperclip-run", command: env.command, cwd: env.home, env: env.env };
+    expect(await readNativeServerOrigin(ctx)).toBeNull();
+    const file = path.join(env.home, base, stateDir, "server.json");
+    const otherDir = stateDir === "dev" ? "userdata" : "dev";
+    await fs.mkdir(path.join(env.home, base, otherDir), { recursive: true });
+    await fs.writeFile(path.join(env.home, base, otherDir, "server.json"), JSON.stringify({
+      origin: "http://127.0.0.1:7777", version: 1, port: 7777, pid: process.pid, startedAt: "2026-12-01T00:00:00Z",
+    }));
+    expect(await readNativeServerOrigin(ctx)).toBeNull();
+    const origin = "http://127.0.0.1:3794";
+    const valid = { origin, version: 1, port: 3794, pid: process.pid, startedAt: "2026-12-01T00:00:00Z" };
+    for (const state of [
+      { ...valid, pid: undefined }, { ...valid, pid: 0 }, { ...valid, pid: -1 }, { ...valid, pid: 2147483647 },
+      { ...valid, origin: "http://192.0.2.1:3794" }, { ...valid, version: "" },
+      { ...valid, port: 3795 }, { ...valid, port: 65536 }, { ...valid, port: 3794.5 }, { ...valid, startedAt: "" },
+      { ...valid, ownerId: 42 }, { ...valid, host: 123 }, { ...valid, privateNetworkOnly: "false" },
+      { ...valid, edgeUrl: true }, { ...valid, wgInterface: null }, { ...valid, tlsEnabled: "false" },
+      { ...valid, devUrl: 1 }, { ...valid, serviceManaged: 1 }, { ...valid, serverVersion: {} },
+      { ...valid, managedPolicy: [] }, { ...valid, managedPolicy: { source: "policy", organization: "atlas", fingerprint: false } },
+    ]) {
+      await fs.writeFile(file, JSON.stringify(state));
+      expect(await readNativeServerOrigin(ctx)).toBeNull();
+    }
+    for (const version of [1, "canicode-version"]) {
+      await fs.writeFile(file, JSON.stringify({ ...valid, version, host: "localhost", tlsEnabled: false,
+        managedPolicy: version === 1 ? null : { source: "policy", organization: "atlas", fingerprint: "key" } }));
+      expect(await readNativeServerOrigin(ctx)).toBe(origin);
+    }
+  });
+
+  it.each([
+    ["0.1.13", ".canicode-v2"],
+    ["0.1.13-nightly.20261210", ".canicode-v2-nightly"],
+    ["0.1.13-preview.42", ".canicode-v2-preview"],
+    ["0.1.13-pr.42", ".canicode-v2-preview"],
+  ])("reads implicit Canicode home for launcher version %s", async (version, base) => {
+    const env = await setup({ commandName: "canicode", homeOverride: true, useT3Home: false,
+      env: { CANICODE_HOME: "", M3CODE_BASE_DIR: "", M3CODE_HOME: "", T3CODE_HOME: "", VITE_DEV_SERVER_URL: "" },
+      stateFile: home => path.join(home, base, "userdata", "server.json") });
+    await fs.writeFile(path.join(path.dirname(env.command), "package.json"), JSON.stringify({ name: "@canicode/cli", version }));
+    const executable = path.join(env.home, "c2");
+    await fs.symlink(env.command, executable);
+    const state = JSON.parse(await fs.readFile(path.join(env.home, base, "userdata", "server.json"), "utf8"));
+    expect(await readNativeServerOrigin({ runId: "run", command: "c2", executable, cwd: env.home, env: env.env })).toBe(state.origin);
+  });
+
+  it("uses the built version of a standalone Canicode launcher", async () => {
+    const env = await setup({ commandName: "canicode", homeOverride: true, useT3Home: false,
+      env: { CANICODE_HOME: "", T3CODE_HOME: "", VITE_DEV_SERVER_URL: "" },
+      stateFile: home => path.join(home, ".canicode-v2-nightly", "userdata", "server.json") });
+    await fs.writeFile(env.command, "#!/usr/bin/env node\nconsole.log('canicode 0.1.13-nightly.20261210');\n");
+    const state = JSON.parse(await fs.readFile(path.join(env.home, ".canicode-v2-nightly", "userdata", "server.json"), "utf8"));
+    expect(await readNativeServerOrigin({ runId: "run", command: env.command, cwd: env.home, env: env.env })).toBe(state.origin);
+  });
+
+  it("fails closed when the implicit Canicode launcher channel cannot be determined", async () => {
+    const env = await setup({ commandName: "canicode", homeOverride: true, useT3Home: false,
+      env: { CANICODE_HOME: "", T3CODE_HOME: "", VITE_DEV_SERVER_URL: "" },
+      stateFile: home => path.join(home, ".canicode-v2", "userdata", "server.json") });
+    await fs.writeFile(env.command, "#!/usr/bin/env node\nprocess.exit(1);\n");
+    expect(await readNativeServerOrigin({ runId: "run", command: env.command, cwd: env.home, env: env.env })).toBeNull();
+    for (const badVersion of ["not-a-version", "01.2.3", "0.1.0-01"]) {
+      await fs.writeFile(env.command, `#!/usr/bin/env node\nconsole.log(${JSON.stringify(badVersion)});\n`);
+      expect(await readNativeServerOrigin({ runId: "run", command: env.command, cwd: env.home, env: env.env })).toBeNull();
+    }
+    await fs.writeFile(path.join(path.dirname(env.command), "package.json"), JSON.stringify({
+      name: "@canicode/cli",
+      version: "invalid 1.2.3",
+    }));
+    expect(await readNativeServerOrigin({ runId: "run", command: env.command, cwd: env.home, env: env.env })).toBeNull();
+  });
+
+  it.each(["EPERM", "ESRCH"])("handles signal-zero %s when reading Canicode runtime state", async code => {
+    const env = await setup({ commandName: "canicode", env: { T3CODE_HOME: "" },
+      stateFile: home => path.join(home, "userdata", "server.json") });
+    env.env.CANICODE_HOME = env.home;
+    const kill = vi.spyOn(process, "kill").mockImplementationOnce(() => {
+      throw Object.assign(new Error(code), { code });
+    });
+    try {
+      const origin = await readNativeServerOrigin({ runId: "run", command: env.command, cwd: env.home, env: env.env });
+      expect(kill).toHaveBeenCalledWith(process.pid, 0);
+      if (code === "EPERM") expect(origin).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
+      else expect(origin).toBeNull();
+    } finally {
+      kill.mockRestore();
+    }
+  });
+
+  it.each([
+    ["C2.cmd", { T3CODE_HOME: "/legacy" }, undefined],
+    ["/opt/Canicode.EXE", { M3CODE_HOME: "/legacy" }, undefined],
+    ["m3code", { CANICODE_HOME: "/canicode" }, undefined],
+    ["m3", {}, "canicode"],
+  ] as const)("rejects contradictory product configuration for %s", (command, env, product) => {
+    expect(() => nativeProduct(command, env, product)).toThrow(/contradict/i);
+  });
+
+  it.each([
     ["", "/.local/share/m3code-native/userdata/server-runtime.json"],
     [undefined, `${os.homedir()}/.local/share/m3code-native/userdata/server-runtime.json`],
   ])("matches the M3 XDG fallback with HOME=%s", async (home, stateFile) => {
@@ -294,7 +411,7 @@ describe("native T3 RPC stop", () => {
       env: { T3CODE_HOME: "", XDG_DATA_HOME: "", ...(home === undefined ? {} : { HOME: home }) } });
     const read = vi.spyOn(fs, "readFile").mockRejectedValueOnce(new Error("fixture has no runtime"));
     try {
-      await inspectPinnedThread({ runId: "paperclip-run", command: env.command, cwd: env.home, env: env.env }, "thr-1");
+      await inspectPinnedThread({ runId: "paperclip-run", command: env.command, cwd: env.home, env: env.env }, "thr-1", "run-1");
       expect(read).toHaveBeenCalledWith(stateFile, "utf8");
     } finally {
       read.mockRestore();
@@ -318,12 +435,72 @@ describe("native T3 RPC stop", () => {
     const env = await setup();
     env.serve([{ ...stopped, runs: [], thread: { id: "thr-1" }, providerThreads: [], turnItems: [] }]);
     const ctx = { runId: "paperclip-run", command: env.command, cwd: env.home, env: env.env };
-    expect(await inspectPinnedThread(ctx, "thr-1")).toMatchObject({ stopped: false });
+    expect(await inspectPinnedThread(ctx, "thr-1")).toBeNull();
     expect(await stopNativeThread({ ...ctx, pinned: true, threadId: "thr-1", deadline: Date.now() + 2_000 }))
       .toContain("no exact daemon run ID");
-    expect(env.frames.map(({ tag }) => tag)).toEqual(["orchestration.getThreadProjection"]);
-    expect((await env.authCalls()).filter(({ args }) => args.includes("issue"))).toHaveLength(1);
+    expect(env.frames).toEqual([]);
+    expect(await env.authCalls()).toEqual([]);
   });
+
+  it.each(["m3", "C2.exe"] as const)("does not mutate %s when the receipt belongs to a different run", async commandName => {
+    const canicode = commandName === "C2.exe";
+    const env = await setup({ commandName, stateFile: home => path.join(home, "userdata", canicode ? "server.json" : "server-runtime.json"),
+      env: canicode ? { T3CODE_HOME: "" } : {} });
+    if (canicode) env.env.CANICODE_HOME = env.home;
+    else env.env.M3CODE_BASE_DIR = env.home;
+    env.serve([canicode ? { threadExists: true, admittedRunPresent: false } : {
+      ...stopped, thread: { id: "thr-1" }, runs: [{ id: "other", status: "running" }],
+    }]);
+    expect(await stopNativeThread({ runId: "run", command: env.command, cwd: env.home, env: env.env,
+      pinned: true, threadId: "thr-1", daemonRunId: "exact", deadline: Date.now() + 2_000 })).toContain("projection_mismatch");
+    expect(env.frames.map(frame => frame.tag)).toEqual([
+      canicode ? "orchestration.getPaperclipRunDrainState" : "orchestration.getThreadProjection",
+    ]);
+  });
+
+  it.each(["promoted", "completed-undrained", "drained", "missing"] as const)("rechecks the admitted run when queued cancellation is rejected (%s)", async state => {
+    const env = await setup({ commandName: "canicode", stateFile: home => path.join(home, "userdata", "server.json"),
+      env: { T3CODE_HOME: "" }, rejectQueuedCancel: true });
+    env.env.CANICODE_HOME = env.home;
+    const queued = { threadExists: true, admittedRunPresent: true, admittedRunStatus: "queued", admittedRunQueueHeld: true, drained: false };
+    const drained = { ...queued, admittedRunStatus: "interrupted", admittedRunQueueHeld: false, drained: true };
+    env.serve([queued, state === "drained" ? drained : { ...queued, admittedRunPresent: state !== "missing",
+      admittedRunStatus: state === "completed-undrained" ? "completed" : "running", admittedRunQueueHeld: false }, drained]);
+    const result = await stopNativeThread({ runId: "run", command: env.command, cwd: env.home, env: env.env,
+      pinned: true, threadId: "thr-1", daemonRunId: "exact", deadline: Date.now() + 2_000, pollMs: 10 });
+    if (state === "missing") expect(result).toContain("projection_mismatch");
+    else expect(result).toBeNull();
+    const drain = "orchestration.getPaperclipRunDrainState";
+    const dispatch = "orchestration.dispatchCommand";
+    const mustStop = state === "promoted" || state === "completed-undrained";
+    expect(env.frames.map(frame => frame.tag)).toEqual([drain, dispatch, drain, ...(mustStop ? [dispatch, drain] : [])]);
+    expect(env.frames[1]?.payload).toMatchObject({ type: "queued-run.cancel", runId: "exact" });
+    if (mustStop) expect(env.frames[3]?.payload).toMatchObject({ type: "thread.stop", expectedRunId: "exact" });
+  });
+
+  it.each([["m3", true], ["m3", false], ["C2.exe", true], ["C2.exe", false]] as const)(
+    "cancels the exact queued %s admission even when queueHeld is %s", async (commandName, queueHeld) => {
+      const canicode = commandName === "C2.exe";
+      const env = await setup({ commandName, stateFile: home => path.join(home, "userdata", canicode ? "server.json" : "server-runtime.json"),
+        env: canicode ? { T3CODE_HOME: "" } : {} });
+      if (canicode) env.env.CANICODE_HOME = env.home;
+      else env.env.M3CODE_BASE_DIR = env.home;
+      env.serve(["queued", "cancelled"].map(status => canicode ? {
+        threadExists: true, admittedRunPresent: true, admittedRunStatus: status,
+        admittedRunQueueHeld: queueHeld, drained: status === "cancelled",
+      } : {
+        ...stopped, thread: { id: "thr-1" }, providerThreads: [], turnItems: [],
+        runs: [{ id: "exact", status, queueHeld }, { id: "other", status: "completed" }],
+      }));
+      expect(await stopNativeThread({ runId: "run", command: env.command, cwd: env.home, env: env.env,
+        pinned: true, threadId: "thr-1", daemonRunId: "exact", deadline: Date.now() + 2_000 })).toBeNull();
+      expect(env.frames.filter(frame => frame.tag === "orchestration.dispatchCommand")).toEqual([{
+        tag: "orchestration.dispatchCommand",
+        payload: { type: "queued-run.cancel", commandId: expect.any(String), threadId: "thr-1", runId: "exact" },
+      }]);
+      expect(env.frames.at(-1)?.tag).toBe(canicode ? "orchestration.getPaperclipRunDrainState" : "orchestration.getThreadProjection");
+    },
+  );
 
   it.each(["https://example.invalid:443", "ftp://127.0.0.1:8080", "http://localhost@example.invalid",
     "http://127.0.0.1:65536", "http://127.0.0.1/other"])("rejects runtime origin %s before issuing any RPC credentials", async (origin) => {

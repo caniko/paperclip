@@ -14,7 +14,7 @@ import { aiRoutingHarness, ADAPTER_AUTH_MISSING_CHECK_CODE, AI_CONNECTION_CAPABI
 import { requireServerAdapter } from "../adapters/index.js";
 import { forbidden, HttpError, unprocessable } from "../errors.js";
 import { atlasExecutionPolicy, isAtlasT3CodeAdmission } from "../deployment/runtime.js";
-import { acquireAtlasExecution, assertAtlasEnvironment, atlasAdmissionForAgent, pinnedAtlasT3Config, prepareAtlasScratch, prepareAtlasT3Target } from "./heartbeat/atlas-execution.js";
+import { acquireAtlasExecution, assertAtlasEnvironment, atlasAdmissionForAgent, atlasSignedAdmissionConfig, pinnedAtlasT3Config, prepareAtlasScratch, prepareAtlasT3Target } from "./heartbeat/atlas-execution.js";
 import { isCloudManagedInstance } from "./cloud-instance.js";
 import { instanceSettingsService } from "./instance-settings.js";
 import { environmentService } from "./environments.js";
@@ -699,7 +699,8 @@ export function agentEnvironmentTestService(db: Db, pluginWorkerManager?: Plugin
           config.cwd = executionTarget.workspaceRealization.authoritativeRoot;
           assertAtlasEnvironment(binding, await environmentsSvc.getById(binding.environmentId));
           return await requireServerAdapter(binding.adapterType).testEnvironment({
-            companyId: binding.companyId, adapterType: binding.adapterType, config,
+            companyId: binding.companyId, adapterType: binding.adapterType,
+            config: { ...config, ...atlasSignedAdmissionConfig(binding), enforcePinnedSession: true, allowedWorkspaceRoots: binding.allowedWorkspaceRoots },
             executionTarget, environmentName: environment.name,
           });
         }

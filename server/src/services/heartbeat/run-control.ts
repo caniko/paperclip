@@ -5,6 +5,8 @@ import { notifyScheduledRetryCancellation } from "../scheduled-retry-cancellatio
 import { notifyChatInboundWakeNotices } from "../chat-inbound-wake-notice-notifications.js";
 import { resumeDeferredChatWake } from "../durable-chat-wakeup.js";
 import { notifyEnvironmentCleanup } from "../environment-cleanup-notifications.js";
+import { atlasM3LeaseCanRelease } from "../environment-lease-release-state.js";
+import { recheckHeldAtlasM3Lease } from "../environment-run-lease-settlement.js";
 import { readNativeStopExecutionEvidence } from "./native-stop-evidence-read.js";
 import { LEASE_RELEASE_DEFERRAL_KEY, nativeRunNeverLaunchedRunner, readLeaseReleaseDeferral,
   settleUnchangedNativeWorkspace, wakeStoppingAgentLifecycle, nextLeaseReleaseTriggers, nextLeaseReleaseBootIds, nextLeaseReleaseRetryAt,
@@ -18,7 +20,7 @@ import { publishActivity, type ActivityPublication } from "../activity-log.js";
 import { buildHeartbeatRunStatusLiveEventPayload } from "../heartbeat-run-status-payload.js";
 import { publishLiveEvent } from "../live-events.js";
 import { DEFERRED_WAKE_CONTEXT_KEY } from "./queue.js";
-import { CANCELLABLE_HEARTBEAT_RUN_STATUSES, isDispatchedHermesRun } from "./recovery.js";
+import { CANCELLABLE_HEARTBEAT_RUN_STATUSES, HEARTBEAT_RUN_TERMINAL_STATUSES, isDispatchedHermesRun } from "./recovery.js";
 import {
   type WakeupOptions,
 } from "./run-preparation.js";
@@ -307,6 +309,7 @@ export type CancelRunOptions = {
     /** Optional board request identity, atomically reserved for native Stop. */
     cancellationRequestId?: string;
     cancellationRequestedByUserId?: string | null;
+    retryHeldAtlasStop?: boolean;
     errorCode?: string;
     resultJson?: Record<string, unknown>;
     eventMessage?: string;
@@ -1100,6 +1103,18 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     }
   }
 
+  function budgetCancellableRun() {
+    return or(inArray(heartbeatRuns.status, [...CANCELLABLE_HEARTBEAT_RUN_STATUSES]), and(
+      inArray(heartbeatRuns.status, [...HEARTBEAT_RUN_TERMINAL_STATUSES]),
+      sql`exists (select 1 from ${environmentLeases}
+        where ${environmentLeases.companyId} = ${heartbeatRuns.companyId}
+          and ${environmentLeases.heartbeatRunId} = ${heartbeatRuns.id}
+          and ${environmentLeases.status} = 'active' and ${environmentLeases.provider} = 'local'
+          and ${environmentLeases.metadata}->'atlasM3StopReceipt'->>'product' = 'canicode'
+          and not (${atlasM3LeaseCanRelease()}))`,
+    ));
+  }
+
   async function listProjectScopedRunIds(companyId: string, projectId: string, createdBefore?: Date, database: Db = db) {
     const runIssueId = sql<
       string | null
@@ -1122,9 +1137,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         and(
           eq(heartbeatRuns.companyId, companyId),
           createdBefore ? lt(heartbeatRuns.createdAt, createdBefore) : undefined,
-          inArray(heartbeatRuns.status, [
-            ...CANCELLABLE_HEARTBEAT_RUN_STATUSES,
-          ]),
+          budgetCancellableRun(),
           sql`${effectiveProjectId} = ${projectId}`,
         ),
       );
@@ -1257,6 +1270,28 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     return cancelRun(runId, reason, options);
   }
 
+  function pendingAtlasStopLeases(run: typeof heartbeatRuns.$inferSelect) {
+    return db.select().from(environmentLeases).where(and(
+      eq(environmentLeases.companyId, run.companyId), eq(environmentLeases.heartbeatRunId, run.id),
+      eq(environmentLeases.provider, "local"), sql`not (${atlasM3LeaseCanRelease()})`,
+    ));
+  }
+
+  async function retryTerminalAtlasStop(run: typeof heartbeatRuns.$inferSelect) {
+    const held = await pendingAtlasStopLeases(run);
+    if (!activeRunExecutions.has(run.id)) {
+      for (const lease of held) {
+        if (lease.status === "active" && lease.metadata?.atlasM3StopReceipt) {
+          await recheckHeldAtlasM3Lease(db, lease, undefined, { stop: true });
+        }
+      }
+    }
+    if (held.length && (await pendingAtlasStopLeases(run).limit(1)).length) {
+      throw conflict("Could not verify Atlas daemon drain; the checkout lease is still held", { runId: run.id });
+    }
+    return held.length > 0;
+  }
+
   async function acknowledgeBudgetCancellation(run: typeof heartbeatRuns.$inferSelect, terminationProof?: string) {
     if (!parseObject(parseObject(run.resultJson?.startupCancellation).budgetEnforcement).scopeType) return;
     const acknowledged = await db.update(heartbeatRuns).set({ resultJson: sql`jsonb_set(${heartbeatRuns.resultJson},
@@ -1264,11 +1299,15 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         || ${JSON.stringify({ deliveredAt: new Date().toISOString(), ...(terminationProof ? { terminationProof } : {}) })}::jsonb)` })
       .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id),
         pendingBudgetRunCancellationPredicate(),
+        sql`not exists (${pendingAtlasStopLeases(run)})`,
         terminationProof ? and(eq(heartbeatRuns.status, run.status), eq(heartbeatRuns.nextEventSeq, run.nextEventSeq),
           sql`${heartbeatRuns.processPid} is not distinct from ${run.processPid}`,
           sql`${heartbeatRuns.processGroupId} is not distinct from ${run.processGroupId}`,
           sql`${heartbeatRuns.processStartedAt} is not distinct from ${run.processStartedAt?.toISOString() ?? null}::timestamptz`) : undefined,
       )).returning({ id: heartbeatRuns.id });
+    if (!acknowledged.length && (await pendingAtlasStopLeases(run).limit(1)).length) {
+      throw conflict("Budget Stop is committed, but Atlas daemon drain has not been verified", { runId: run.id });
+    }
     if (terminationProof && !acknowledged.length)
       throw conflict("Execution evidence changed before acknowledging budget Stop", { runId: run.id });
   }
@@ -1283,6 +1322,11 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       && typeof intent.intentAuditId === "string" && typeof intent.acknowledgementAuditId === "string";
   }
 
+  function hasAtlasDaemonDrain(leases: (typeof environmentLeases.$inferSelect)[]) {
+    return leases.length > 0 && leases.every(lease => lease.provider === "local" && lease.metadata?.atlasM3 === true &&
+      lease.metadata.stopVerificationRequired === true && lease.metadata.stopVerified === true);
+  }
+
   async function completedRunTerminationProof(run: typeof heartbeatRuns.$inferSelect): Promise<string | null> {
     // Logical completion can win the race with queued Stop delivery. It does
     // not prove a provider exited, and an in-process owner must still settle.
@@ -1293,6 +1337,9 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     ));
     if (leases.some(lease => lease.provider !== "local"))
       return leases.every(hasRemoteTerminationReceipt) ? "provider_termination_receipt" : null;
+    if (hasAtlasDaemonDrain(leases) && leases.every(lease => lease.status === "released")) {
+      return "atlas_daemon_drain";
+    }
     if (run.processPid || run.processGroupId || run.processStartedAt)
       return await recordedLocalExecutionStopped(db, run) ? "local_process_exit" : null;
     if (await readNativeLocalProcessStop(db, run.companyId, run.id)) return "local_process_stop_receipt";
@@ -1316,10 +1363,10 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       processGroupId: recorded.processGroupId, processStartedAt }) ? "local_process_exit" : null;
   }
 
-  function deliveredBudgetCancellationResult(run: typeof heartbeatRuns.$inferSelect, deliveredAt: Date) {
+  async function deliveredBudgetCancellationResult(run: typeof heartbeatRuns.$inferSelect, deliveredAt: Date) {
     const startup = parseObject(run.resultJson?.startupCancellation);
     const intent = parseObject(startup.budgetEnforcement);
-    return intent.scopeType ? { startupCancellation: { ...startup,
+    return intent.scopeType && !(await pendingAtlasStopLeases(run).limit(1)).length ? { startupCancellation: { ...startup,
       budgetEnforcement: { ...intent, deliveredAt: deliveredAt.toISOString() } } } : {};
   }
 
@@ -1351,10 +1398,12 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     options: CancelRunOptions,
     committedBudgetCancellation = false,
   ) {
-    let run = await getRun(runId);
+    let run = await getRun(runId, committedBudgetCancellation ? { includeExecutionEvidence: true } : undefined);
     if (!run) throw notFound("Heartbeat run not found");
     if (options.expectedStatus && run.status !== options.expectedStatus) return null;
-
+    const retryHeldAtlasStop = options.retryHeldAtlasStop && !options.cancellationRequestId && !committedBudgetCancellation;
+    const initiallyTerminal = isHeartbeatRunTerminalStatus(run.status);
+    if (retryHeldAtlasStop && initiallyTerminal && await retryTerminalAtlasStop(run)) return run;
 
     const attribution = {
       cancelledByActorType: options.resultJson?.cancelledByActorType,
@@ -1492,7 +1541,12 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         run.status as (typeof CANCELLABLE_HEARTBEAT_RUN_STATUSES)[number],
       )
     ) {
+      if (retryHeldAtlasStop && !initiallyTerminal && isHeartbeatRunTerminalStatus(run.status)) await retryTerminalAtlasStop(run);
       if (committedBudgetCancellation) {
+        if (isHeartbeatRunTerminalStatus(run.status)) await retryTerminalAtlasStop(run);
+        else if ((await pendingAtlasStopLeases(run).limit(1)).length) {
+          throw conflict("Budget Stop is committed, but Atlas daemon drain has not been verified", { runId: run.id });
+        }
         const terminationProof = hasRecordedStopAcknowledgement(run) ? undefined : await completedRunTerminationProof(run);
         if (terminationProof === null) {
           throw conflict("Budget Stop is committed, but provider termination has not been acknowledged", { runId: run.id });
@@ -1518,7 +1572,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         throw pendingProcessCancellation.error;
       return getRun(run.id);
     }
-    const running = runningProcesses.get(run.id);
+    let running = runningProcesses.get(run.id);
     const stopOwnership =
       run.runtimeMode !== "native"
         ? captureAdapterStopOwnership(run.id)
@@ -1554,7 +1608,10 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       }
       if (!fenced) {
         stopOwnership?.release();
-        return options.expectedStatus ? null : getRun(runId);
+        if (options.expectedStatus) return null;
+        const current = await getRun(runId);
+        if (retryHeldAtlasStop && current && isHeartbeatRunTerminalStatus(current.status)) await retryTerminalAtlasStop(current);
+        return current;
       }
       run = fenced;
     }
@@ -1577,6 +1634,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       : options.resultJson), cancellation };
 
     try {
+      running = runningProcesses.get(run.id);
       let releaseProcessCancellation: (() => void) | undefined;
       const processCancellationSettlement =
         run.runtimeMode !== "native" &&
@@ -1624,11 +1682,12 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
                   eq(heartbeatRuns.status, "running"),
                 ),
               );
+            running = runningProcesses.get(run.id);
             control.controller.abort(new Error(reason));
           }
           let terminationSettled = false;
           try {
-            const startupCleanupRun = run.runtimeMode === "native" ? await getRun(run.id) : null;
+            const startupCleanupRun = run.runtimeMode === "native" ? await getRun(run.id, { includeExecutionEvidence: true }) : null;
             if (startupCleanupRun && readNativeStartupCleanup(startupCleanupRun) && !control && !running && !activeRunExecutions.has(run.id)) {
               if (!dependencies.verifyStartupCleanup) throw conflict("Native startup cleanup worker unavailable");
               await dependencies.verifyStartupCleanup(startupCleanupRun);
@@ -1696,12 +1755,15 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
               });
               throw conflict(error.message, { code: "adapter_stop_pending", runId: run.id });
             }
-            const stopped = await getRun(run.id);
+            const stopped = await getRun(run.id, { includeExecutionEvidence: true });
             if (stopped && isHeartbeatRunTerminalStatus(stopped.status)) {
-              if (
-                parseObject(stopped.resultJson?.executionCancellation).state !==
-                "acknowledged"
-              ) {
+              // Stop can arrive after the adapter returned its terminal frame.
+              // That owner already published daemon drain on the run's lease.
+              const acknowledged = parseObject(stopped.resultJson?.executionCancellation).state === "acknowledged";
+              const leases = acknowledged ? [] : await db.select().from(environmentLeases).where(and(
+                eq(environmentLeases.companyId, stopped.companyId), eq(environmentLeases.heartbeatRunId, stopped.id),
+              ));
+              if (!acknowledged && !hasAtlasDaemonDrain(leases)) {
                 throw conflict(
                   "Execution ended, but provider termination could not be verified. Inspect the stopped run before continuing.",
                 );
@@ -1709,7 +1771,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
               // The owned adapter already finalized this run and its lifecycle.
               // Do not replay the process cancellation side effects below.
               await acknowledgeBudgetCancellation(stopped);
-              return { run: stopped, updated: false };
+              return { run: await getRun(stopped.id), updated: false };
             }
           }
 
@@ -1727,11 +1789,11 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
           }
           recoveredAdapterSettlement = ownershipSettlement === "settled";
           const finishedAt = new Date();
-          let persistedCancellationRun = run.runtimeMode === "native" ? await getRun(run.id) : null;
+          let persistedCancellationRun = run.runtimeMode === "native" ? await getRun(run.id, { includeExecutionEvidence: true }) : null;
           if (persistedCancellationRun && readNativeStartupCleanup(persistedCancellationRun)) {
             if (!dependencies.verifyStartupCleanup) throw conflict("Native startup cleanup worker unavailable");
             await dependencies.verifyStartupCleanup(persistedCancellationRun);
-            persistedCancellationRun = await getRun(run.id);
+            persistedCancellationRun = await getRun(run.id, { includeExecutionEvidence: true });
           }
           const persistedCancellationResult = parseObject(persistedCancellationRun?.resultJson);
           return await setRunStatusFromLive(
@@ -1771,7 +1833,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
                       // Commit this receipt with the terminal transition. A
                       // crash after provider Stop cannot strand an undispatched
                       // queued run whose normal path needs no process receipt.
-                      ...deliveredBudgetCancellationResult(run, finishedAt),
+                      ...await deliveredBudgetCancellationResult(run, finishedAt),
                       // The native cancellation helper may have advanced a durable
                       // pending intent to its acknowledged state after `run` was
                       // first read. Never let that stale snapshot overwrite the
@@ -1881,6 +1943,11 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
           wasFirstHeartbeat: timerClaimWasFirstHeartbeat(run),
         });
         if (!options.skipQueuedRunStart && !preparerWillReleaseIssue) await startNextQueuedRunForAgent(run.agentId);
+      }
+      if (!cancellation.updated && !control && retryHeldAtlasStop && cancelled &&
+          isHeartbeatRunTerminalStatus(cancelled.status)) await retryTerminalAtlasStop(cancelled);
+      if (committedBudgetCancellation && cancelled && (await pendingAtlasStopLeases(cancelled).limit(1)).length) {
+        throw conflict("Budget Stop is committed, but Atlas daemon drain has not been verified", { runId: run.id });
       }
       return cancelled;
     } finally {
@@ -2013,14 +2080,14 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
           eq(heartbeatRuns.companyId, scope.companyId),
           scope.scopeType === "agent" ? eq(heartbeatRuns.agentId, scope.scopeId) : undefined,
           scope.createdBefore ? lt(heartbeatRuns.createdAt, scope.createdBefore) : undefined,
-          inArray(heartbeatRuns.status, [...CANCELLABLE_HEARTBEAT_RUN_STATUSES]),
+          budgetCancellableRun(),
         )).then((rows) => rows.map((row) => row.id));
       if (!candidates.length) return [];
       await notifyScheduledRetryCancellation(tx, { companyId: scope.companyId });
       return tx.update(heartbeatRuns).set({ resultJson: runCancellationFenceSql({
         cancellation: requestedRunCancellation({}, reason), errorCode: "cancelled", preserveCancellation: true, budgetEnforcement: scope,
       }) }).where(and(eq(heartbeatRuns.companyId, scope.companyId), inArray(heartbeatRuns.id, candidates),
-        inArray(heartbeatRuns.status, [...CANCELLABLE_HEARTBEAT_RUN_STATUSES]),
+        budgetCancellableRun(),
         scope.createdBefore ? lt(heartbeatRuns.createdAt, scope.createdBefore) : undefined,
       )).returning({ id: heartbeatRuns.id }).then((rows) => rows.map((row) => row.id));
     });

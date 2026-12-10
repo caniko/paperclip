@@ -53,6 +53,8 @@ export interface RunProcessResult {
   stderr: string;
   pid: number | null;
   startedAt: string | null;
+  // False proves no write was attempted; true does not prove delivery.
+  stdinWriteAttempted?: boolean;
   // The stop timestamp and the measured wall time of one execution. Both are
   // optional and additive: a producer that does not measure them leaves them
   // absent, so the many existing `RunProcessResult` producers stay unchanged.
@@ -68,6 +70,8 @@ export interface RunProcessResult {
   errorCode?: string | null;
   terminalResultCleanup?: TerminalResultCleanupEvidence | null;
 }
+
+export class ChildProcessDidNotStartError extends Error {}
 
 export interface TerminalResultCleanupOptions {
   hasTerminalResult: (output: { stdout: string; stderr: string }) => boolean;
@@ -4974,6 +4978,7 @@ export async function runChildProcess(
     timeoutSec: number;
     graceSec: number;
     onLog: (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
+    onStdoutChunk?: (chunk: string) => void;
     onLogError?: (err: unknown, runId: string, message: string) => void;
     onSpawn?: (meta: {
       pid: number;
@@ -4982,6 +4987,7 @@ export async function runChildProcess(
     }) => Promise<void>;
     terminalResultCleanup?: TerminalResultCleanupOptions;
     stdin?: string;
+    signal?: AbortSignal;
     remoteExecution?: RemoteExecutionSpec | null;
     localProcessSandbox?: LocalProcessSandboxOptions | null;
   },
@@ -5041,15 +5047,50 @@ export async function runChildProcess(
         for (const [key, value] of Object.entries(childEnv)) {
           if (value === undefined) delete childEnv[key];
         }
-        const child = spawn(target.command, target.args, {
-          cwd: target.cwd ?? opts.cwd,
-          env: childEnv,
-          detached: process.platform !== "win32",
-          shell: false,
-          stdio: [processStdin != null ? "pipe" : "ignore", "pipe", "pipe"],
-        }) as ChildProcessWithEvents;
+        if (opts.signal?.aborted) {
+          void Promise.resolve(target.cleanup?.()).then(() => resolve({
+            exitCode: null, signal: null, timedOut: false, stdout: "", stderr: "", pid: null, startedAt: null,
+            ...(processStdin != null ? { stdinWriteAttempted: false } : {}),
+          }), reject);
+          return;
+        }
+        const spawnError = (err: Error, noPid: boolean) => {
+          const errno = (err as NodeJS.ErrnoException).code;
+          const msg = errno === "ENOENT"
+            ? `Failed to start command "${command}" in "${opts.cwd}". Verify adapter command, working directory, and PATH (${mergedEnv.PATH ?? mergedEnv.Path ?? ""}).`
+            : `Failed to start command "${command}" in "${opts.cwd}": ${err.message}`;
+          return noPid && (errno === "ENOENT" || errno === "EACCES" || errno === "ENOTDIR")
+            ? new ChildProcessDidNotStartError(msg, { cause: err }) : new Error(msg);
+        };
+        let child: ChildProcessWithEvents;
+        try {
+          child = spawn(target.command, target.args, {
+            cwd: target.cwd ?? opts.cwd,
+            env: childEnv,
+            detached: process.platform !== "win32",
+            shell: false,
+            stdio: [processStdin != null ? "pipe" : "ignore", "pipe", "pipe"],
+          }) as ChildProcessWithEvents;
+        } catch (error) {
+          void target.cleanup?.();
+          throw error instanceof Error ? spawnError(error, true) : error;
+        }
         const startedAt = new Date().toISOString();
         const processGroupId = resolveProcessGroupId(child);
+
+        const running = { child, graceSec: opts.graceSec, processGroupId };
+        runningProcesses.set(runId, running);
+        let abortKillTimer: NodeJS.Timeout | undefined;
+        const abortChild = () => {
+          signalRunningProcess(running, "SIGTERM");
+          abortKillTimer = setTimeout(() => signalRunningProcess(running, "SIGKILL"), Math.max(1, opts.graceSec) * 1000);
+        };
+        const clearAbort = () => {
+          opts.signal?.removeEventListener("abort", abortChild);
+          clearTimeout(abortKillTimer);
+        };
+        if (opts.signal?.aborted) abortChild();
+        else opts.signal?.addEventListener("abort", abortChild, { once: true });
 
         const spawnPersistPromise =
           typeof child.pid === "number" && child.pid > 0 && opts.onSpawn
@@ -5063,12 +5104,6 @@ export async function runChildProcess(
                   );
                 })
             : Promise.resolve();
-
-        runningProcesses.set(runId, {
-          child,
-          graceSec: opts.graceSec,
-          processGroupId,
-        });
 
         let timedOut = false;
         let stdout = "";
@@ -5163,13 +5198,30 @@ export async function runChildProcess(
               }, opts.timeoutSec * 1000)
             : null;
 
+        const MAX_BUFFERED_STDOUT_LOG_BYTES = 64 * 1024;
+        let pendingStdoutLogBytes = 0;
+        let stdoutPaused = false;
         child.stdout?.on("data", (chunk: unknown) => {
           const readable = child.stdout;
           if (!readable) return;
-          readable.pause();
           const text = String(chunk);
           stdout = appendWithCap(stdout, text);
+          try {
+            opts.onStdoutChunk?.(text);
+          } catch (err) {
+            onLogError(err, runId, "failed to inspect stdout chunk");
+          }
           maybeArmTerminalResultCleanup();
+          const chunkBytes = Buffer.byteLength(text);
+          if (opts.onStdoutChunk) {
+            pendingStdoutLogBytes += chunkBytes;
+            if (pendingStdoutLogBytes >= MAX_BUFFERED_STDOUT_LOG_BYTES) {
+              stdoutPaused = true;
+              readable.pause();
+            }
+          } else {
+            readable.pause();
+          }
           logChain = logChain
             .then(() => opts.onLog("stdout", text))
             .catch((err) =>
@@ -5177,7 +5229,15 @@ export async function runChildProcess(
             )
             .finally(() => {
               maybeArmTerminalResultCleanup();
-              resumeReadable(readable);
+              if (opts.onStdoutChunk) {
+                pendingStdoutLogBytes = Math.max(0, pendingStdoutLogBytes - chunkBytes);
+                if (stdoutPaused && pendingStdoutLogBytes < MAX_BUFFERED_STDOUT_LOG_BYTES) {
+                  stdoutPaused = false;
+                  resumeReadable(readable);
+                }
+              } else {
+                resumeReadable(readable);
+              }
             });
         });
 
@@ -5200,6 +5260,7 @@ export async function runChildProcess(
         });
 
         const stdin = child.stdin;
+        let stdinWriteAttempted = false;
         if (processStdin != null && stdin) {
           let stdinFailureHandled = false;
           const handleStdinFailure = (err: unknown) => {
@@ -5213,6 +5274,7 @@ export async function runChildProcess(
           stdin.on("error", handleStdinFailure);
           void spawnPersistPromise.then(() => {
             if (
+              opts.signal?.aborted ||
               child.exitCode !== null ||
               child.signalCode !== null ||
               child.killed ||
@@ -5220,6 +5282,7 @@ export async function runChildProcess(
             )
               return;
             try {
+              stdinWriteAttempted = true;
               stdin.write(processStdin, handleStdinFailure);
               stdin.end();
             } catch (err) {
@@ -5229,17 +5292,12 @@ export async function runChildProcess(
         }
 
         child.on("error", (err: Error) => {
+          clearAbort();
           if (timeout) clearTimeout(timeout);
           clearTerminalCleanupTimers();
           runningProcesses.delete(runId);
           void target.cleanup?.();
-          const errno = (err as NodeJS.ErrnoException).code;
-          const pathValue = mergedEnv.PATH ?? mergedEnv.Path ?? "";
-          const msg =
-            errno === "ENOENT"
-              ? `Failed to start command "${command}" in "${opts.cwd}". Verify adapter command, working directory, and PATH (${pathValue}).`
-              : `Failed to start command "${command}" in "${opts.cwd}": ${err.message}`;
-          reject(new Error(msg));
+          reject(spawnError(err, child.pid === undefined));
         });
 
         child.on("exit", () => {
@@ -5249,6 +5307,7 @@ export async function runChildProcess(
         child.on(
           "close",
           (code: number | null, signal: NodeJS.Signals | null) => {
+            clearAbort();
             if (timeout) clearTimeout(timeout);
             clearTerminalCleanupTimers();
             runningProcesses.delete(runId);
@@ -5264,6 +5323,7 @@ export async function runChildProcess(
                     stderr,
                     pid: child.pid ?? null,
                     startedAt,
+                    ...(processStdin != null ? { stdinWriteAttempted } : {}),
                     terminalResultCleanup: terminalCleanupStarted
                       ? {
                           kind: "terminal_result_cleanup",

@@ -190,6 +190,8 @@ export interface AdapterInvocationMeta {
   prompt?: string;
   promptMetrics?: Record<string, number>;
   context?: Record<string, unknown>;
+  admissionLookup?: { action: "start"; requestId: string } | { action: "send"; requestId: string; threadId: string };
+  admissionExecutable?: string;
 }
 
 export interface AdapterRuntimeMcpServer {
@@ -294,6 +296,7 @@ export interface AdapterExecutionContext {
   runtimeTools?: AdapterRuntimeToolAccess;
   onLog: (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
   onMeta?: (meta: AdapterInvocationMeta) => Promise<void>;
+  onAdmissionReceipt?: (receipt: { threadId: string; admittedRunId: string }) => Promise<void>;
   onEvent?: (event: AdapterRuntimeEvent) => Promise<void>;
   onUsage?: (receipt: AdapterUsageCheckpoint) => Promise<void>;
   onRuntimeProgress?: RuntimeStatusSink;

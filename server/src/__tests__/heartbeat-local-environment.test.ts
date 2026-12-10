@@ -1,13 +1,15 @@
-import { generateKeyPairSync, randomUUID } from "node:crypto";
+import { createHash, generateKeyPairSync, randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { WebSocketServer } from "ws";
-import { mkdir, mkdtemp, realpath, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, readdir, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import express from "express";
+import request from "supertest";
 import {
   agents,
   authUsers,
@@ -43,7 +45,11 @@ import * as router from "../services/ai-connection-router.js";
 import * as secrets from "../services/secrets.js";
 import * as workspaces from "../services/heartbeat/workspace-preparation.js";
 import { verifyLocalAgentJwt } from "../agent-auth-jwt.js";
+import * as usageReceipts from "../services/usage-receipts.js";
 import { logger } from "../middleware/logger.js";
+import { errorHandler } from "../middleware/index.js";
+import { agentRoutes } from "../routes/agents.js";
+import { PROCESS_IDENTITY_RECORDED, recordedLocalExecutionStopped } from "../services/native-local-process-stop.js";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
@@ -534,12 +540,27 @@ describeEmbeddedPostgres("heartbeat local environment lifecycle", () => {
     "fresh-worktree-registered-collision", "fresh-worktree-registered-capacity", "fresh-worktree-capacity-collision", "fresh-worktree-capacity-exhausted",
     "destination-filter", "primary-branch", "repo-ref", "repo-ref-drift",
     "dispatch-binding-change", "dispatch-policy-change", "override", "missing", "escape", "remote", "unverified",
-    "missing-daemon-run-id", "waiting", "timeout", "cancelled", "token-refresh"] as const)(
-    "dispatches Atlas M3 only on its pinned local workspace (%s)", async (kind) => {
+    "missing-daemon-run-id", "waiting", "timeout", "cancelled", "token-refresh", "canicode-waiting", "canicode-missing-key",
+    "c2-early-stop", "canicode-stop-spawn-race", "canicode-recovered-stop", "canicode-recover-lease", "canicode-recover-queued",
+    "canicode-undrained", "canicode-late-stop", "canicode-launcher-other-checkout", "canicode-launcher-disappears"] as const)(
+    "dispatches the Atlas daemon only on its pinned local workspace (%s)", async (kind) => {
     const companyId = randomUUID(), agentId = randomUUID();
     const home = await mkdtemp(join(tmpdir(), "paperclip-atlas-m3-run-"));
-    const command = join(home, "m3");
-    const baseDir = join(home, "native");
+    const spawnRace = kind === "canicode-stop-spawn-race";
+    const earlyStop = kind === "c2-early-stop" || spawnRace;
+    const recoveredStop = kind === "canicode-recovered-stop";
+    const recoveryViaPromotion = kind === "canicode-recover-lease";
+    const recoverLease = recoveryViaPromotion || kind === "canicode-recover-queued";
+    const undrained = kind === "canicode-undrained";
+    const lateStop = kind === "canicode-late-stop";
+    const canicode = earlyStop || kind.startsWith("canicode-");
+    const product = canicode ? "canicode" : "m3";
+    const bin = await mkdtemp(join(tmpdir(), "paperclip-atlas-fixture-launcher-"));
+    const baseDir = recoverLease ? join(bin, "daemon") : join(home, "native");
+    const launcherRoot = recoverLease ? join(baseDir, "runtime") : bin;
+    const command = join(launcherRoot, earlyStop ? "c2" : product);
+    const foreignLauncher = kind === "canicode-launcher-other-checkout";
+    const missingLauncher = kind === "canicode-launcher-disappears";
     const issueWorkspace = join(home, "project");
     const heldWorktree = kind === "fresh-worktree-hold";
     const retargetParent = kind === "fresh-worktree-parent-retarget";
@@ -564,9 +585,9 @@ describeEmbeddedPostgres("heartbeat local environment lifecycle", () => {
     const refused = dispatchDrift || worktreeDrift || fakeBinding || destinationFilter || primaryBranch || kind === "repo-ref-drift" ||
       ["operator-branch", "missing", "escape", "remote", "binding-change", "worktree-escape", "override"].includes(kind);
     const missingDaemonRunId = kind === "missing-daemon-run-id";
-    const waiting = kind === "waiting" || heldWorktree;
-    const unverified = waiting || missingDaemonRunId || ["unverified", "timeout", "cancelled"].includes(kind);
-    const hangs = kind === "timeout" || kind === "cancelled";
+    const waiting = kind === "waiting" || kind === "canicode-waiting" || heldWorktree || undrained;
+    const unverified = waiting || missingDaemonRunId || recoverLease || ["unverified", "timeout", "cancelled"].includes(kind);
+    const hangs = earlyStop || kind === "timeout" || kind === "cancelled";
     const worktreePath = join(home, "worktree");
     const worktreeParentDir = defaultIsolation ? join(issueWorkspace, ".paperclip", "worktrees") : join(home, "managed-worktrees");
     const helperMarker = join(home, "unexpected-git-helper");
@@ -574,47 +595,121 @@ describeEmbeddedPostgres("heartbeat local environment lifecycle", () => {
     const alias = join(home, "project-alias");
     const registration = join(home, "registered");
     const m3AdmissionPrivateKeyFile = join(home, "m3-admission.pem");
+    const canicodeAdmissionPrivateKeyFile = join(home, "canicode-admission.pem");
     const invocationPath = join(home, "invocation.json");
-    let daemonIdle = false;
-    let daemonRunId = "m3-run";
+    let daemonIdle = lateStop;
+    const admittedRunId = canicode ? "canicode-admitted-run" : "m3-run";
+    let daemonQueued = recoverLease;
+    let pendingBackgroundTasks = earlyStop || recoveredStop || undrained || recoverLease ? 1 : 0;
+    let postStopPolls = 0;
+    let onUndrainedStopPoll: (() => void) | undefined;
+    let daemonRunId = admittedRunId;
+    let admissionRequired = true;
+    let fingerprint: string | null = null;
+    let receiptAvailable = recoveredStop;
+    let receiptPruned = false;
+    let projectReads = 0;
+    const receiptSeen = Promise.withResolvers<void>();
+    const accountingEntered = Promise.withResolvers<Record<string, unknown> | null>();
+    const releaseAccounting = Promise.withResolvers<void>();
+    const lateAbort = Promise.withResolvers<void>();
+    const waitingToSpawn = Promise.withResolvers<void>();
+    const allowSpawn = Promise.withResolvers<void>();
+    const spawned = Promise.withResolvers<NonNullable<ReturnType<typeof adapters.runningProcesses.get>>>();
+    const mutations: unknown[] = [];
+    const receiptRequests: unknown[] = [];
+    const drainRequests: unknown[] = [];
     const http = createServer(async (req, res) => {
       if (req.url !== "/api/projects" || req.headers.authorization !== "Bearer fixture-native-token") return res.writeHead(401).end();
       const workspaceRoot = await readFile(registration, "utf8").catch(() => null);
+      if (missingLauncher && ++projectReads === 2) await rename(command, join(launcherRoot, "removed"));
       res.end(JSON.stringify({ projects: workspaceRoot ? [{ id: "verified-project", workspaceRoot, updatedAt: "2026-12-01T00:00:00Z" }] : [] }));
     });
     const ws = new WebSocketServer({ server: http });
     ws.on("connection", (socket) => socket.on("message", (data) => {
-      const { id, tag } = JSON.parse(data.toString());
-      const exit = tag === "orchestration.dispatchCommand"
-        ? { _tag: "Failure", cause: [{ _tag: "Fail", error: { message: "stop unavailable" } }] }
-        : { _tag: "Success", value: {
-          thread: { id: "m3-thread", projectId: "verified-project", worktreePath: null },
-          runs: [{ id: daemonRunId, status: waiting && !daemonIdle ? "waiting" : "completed" }],
-          providerTurns: [], providerThreads: [], turnItems: [],
-          subagents: waiting && !daemonIdle ? [{ status: "running" }] : [],
-        } };
+      const { id, tag, payload } = JSON.parse(data.toString());
+      let exit;
+      if (tag === "orchestration.dispatchCommand") {
+        mutations.push(payload);
+        if (canicode && payload.threadId === "m3-thread" && payload.type === "queued-run.cancel" &&
+            payload.runId === daemonRunId && daemonQueued) {
+          daemonQueued = false;
+          if (recoveryViaPromotion) {
+            // Promotion wins immediately before the daemon handles queued cancellation.
+            exit = { _tag: "Failure", cause: [{ _tag: "Fail", error: { message: "run already promoted" } }] };
+          } else {
+            daemonIdle = true;
+            pendingBackgroundTasks = 0;
+            exit = { _tag: "Success", value: { sequence: 1 } };
+          }
+        } else if (canicode && payload.threadId === "m3-thread" && payload.type === "thread.stop" &&
+            payload.expectedRunId === daemonRunId && (earlyStop || recoveredStop || recoverLease || undrained)) {
+          daemonIdle = true;
+          if (!undrained) pendingBackgroundTasks = 0;
+          exit = { _tag: "Success", value: { sequence: 1 } };
+        } else {
+          exit = { _tag: "Failure", cause: [{ _tag: "Fail", error: { message: "stop unavailable" } }] };
+        }
+      } else {
+        let value;
+        if (tag === "orchestration.getPaperclipAdmissionReceipt") {
+          receiptRequests.push(payload);
+          value = { found: receiptAvailable, threadId: receiptAvailable ? "m3-thread" : null,
+            admittedRunId: receiptAvailable && !receiptPruned ? admittedRunId : null };
+        } else if (tag === "orchestration.getPaperclipAdmissionStatus") {
+          value = { admissionRequired, publicKeyFingerprint: fingerprint };
+        } else if (tag === "orchestration.getPaperclipRunDrainState") {
+          drainRequests.push(payload);
+          const present = payload.threadId === "m3-thread" && payload.admittedRunId === daemonRunId;
+          value = { threadExists: true, projectId: "verified-project", worktreePath: null,
+            admittedRunPresent: present, admittedRunStatus: daemonQueued ? "queued"
+              : daemonIdle ? "completed" : waiting ? "waiting" : "running",
+            admittedRunQueueHeld: daemonQueued, drained: present && daemonIdle && pendingBackgroundTasks === 0,
+            pendingBackgroundTaskCount: pendingBackgroundTasks, liveFamilyThreadCount: 0 };
+        } else {
+          value = { thread: { id: "m3-thread", projectId: "verified-project", worktreePath: null },
+            runs: [{ id: daemonRunId, status: unverified && !daemonIdle && !missingDaemonRunId ? (waiting ? "waiting" : "running") : "completed" }],
+            providerTurns: [], providerThreads: [], turnItems: [],
+            subagents: waiting && !daemonIdle ? [{ status: "running" }] : [] };
+        }
+        exit = { _tag: "Success", value };
+      }
       socket.send(JSON.stringify({ _tag: "Exit", requestId: id, exit }));
+      if (undrained && daemonIdle && tag === "orchestration.getPaperclipRunDrainState" && pendingBackgroundTasks > 0) {
+        postStopPolls++;
+        onUndrainedStopPoll?.();
+      }
     }));
     const listening = Promise.withResolvers<void>();
     http.listen(0, "127.0.0.1", listening.resolve);
     await listening.promise;
     try {
       const instance = instanceSettingsService(db);
-      const { privateKey } = generateKeyPairSync("ed25519");
-      await writeFile(m3AdmissionPrivateKeyFile, privateKey.export({ type: "pkcs8", format: "pem" }), { mode: 0o600 });
+      const m3Keys = generateKeyPairSync("ed25519");
+      await writeFile(m3AdmissionPrivateKeyFile, m3Keys.privateKey.export({ type: "pkcs8", format: "pem" }), { mode: 0o600 });
+      let signingPublicKey = m3Keys.publicKey;
+      if (canicode && kind !== "canicode-missing-key") {
+        const canicodeKeys = generateKeyPairSync("ed25519");
+        signingPublicKey = canicodeKeys.publicKey;
+        fingerprint = createHash("sha256").update(signingPublicKey.export({ type: "spki", format: "der" })).digest("hex");
+        await writeFile(canicodeAdmissionPrivateKeyFile, canicodeKeys.privateKey.export({ type: "pkcs8", format: "pem" }), { mode: 0o600 });
+      }
+      const publicKey = signingPublicKey.export({ type: "spki", format: "pem" });
       if (isolated || kind === "operator-branch" || kind === "dispatch-policy-change") {
         await instance.updateExperimental({ enableIsolatedWorkspaces: true, enableIsolatedWorkspacesByDefault: defaultIsolation });
       }
       const port = (http.address() as AddressInfo).port;
       await mkdir(join(baseDir, "userdata"), { recursive: true });
-      await writeFile(join(baseDir, "userdata", "server-runtime.json"), JSON.stringify({
-        version: 1, pid: process.pid, port, origin: `http://127.0.0.1:${port}`,
+      await writeFile(join(baseDir, "userdata", canicode ? "server.json" : "server-runtime.json"), JSON.stringify({
+        version: 1, startedAt: "2026-12-01T00:00:00Z", pid: process.pid, port, origin: `http://127.0.0.1:${port}`,
       }));
+      await mkdir(launcherRoot, { recursive: true });
       await writeFile(command, `#!${process.execPath}
 const fs = require("node:fs");
 const args = process.argv.slice(2);
-const env = [process.env.M3CODE_BASE_DIR, process.env.T3CODE_HOME, process.env.M3CODE_HOME];
-if (JSON.stringify(env) !== JSON.stringify(${JSON.stringify([baseDir, baseDir, join(baseDir, "m3")])})) process.exit(91);
+const envKeys = ${JSON.stringify(canicode ? ["CANICODE_HOME"] : ["M3CODE_BASE_DIR", "T3CODE_HOME", "M3CODE_HOME"])};
+const env = envKeys.map(key => process.env[key]);
+if (JSON.stringify(env) !== JSON.stringify(${JSON.stringify(canicode ? [baseDir] : [baseDir, baseDir, join(baseDir, "m3")])})) process.exit(91);
 if (args[0] === "--version") console.log("M3 fixture");
 else if (args[0] === "auth") {
   if (args[2] === "issue") console.log(JSON.stringify({ sessionId: "fixture-native-session", token: "fixture-native-token" }));
@@ -626,18 +721,29 @@ else if (args[1] === "list") console.log("[]");
 else {
   if (process.cwd() !== fs.readFileSync(${JSON.stringify(registration)}, "utf8")) process.exit(92);
   const admissionIndex = args.indexOf("--admission");
-  if (admissionIndex === -1 || args.includes("--tag") || !fs.readFileSync(args[admissionIndex + 1], "utf8")) process.exit(95);
+  if (admissionIndex === -1 || args.includes("--tag")) process.exit(95);
+  const [payload, signature] = fs.readFileSync(args[admissionIndex + 1], "utf8").split(".");
+  if (!require("node:crypto").verify(null, Buffer.from(${JSON.stringify(`${product}-paperclip-launch-v1.`)} + payload),
+      ${JSON.stringify(publicKey)}, Buffer.from(signature, "base64url"))) process.exit(96);
+  const admission = JSON.parse(Buffer.from(payload, "base64url"));
   const prompt = fs.readFileSync(0, "utf8");
   const tokenPath = prompt.match(/^PAPERCLIP_API_KEY_FILE=(.+)$/m)?.[1];
   if (!tokenPath) process.exit(93);
   const token = fs.readFileSync(tokenPath, "utf8");
   if (prompt.includes(token)) process.exit(94);
   // Keep the claims for assertions, not the credential.
-  fs.writeFileSync(${JSON.stringify(invocationPath)}, JSON.stringify({ cwd: process.cwd(), args, tokenPath, claims: JSON.parse(Buffer.from(token.split(".")[1], "base64url")) }));
-  console.log(JSON.stringify({ threadId: "m3-thread", runId: ${JSON.stringify(missingDaemonRunId ? null : "m3-run")},
-    status: ${JSON.stringify(waiting ? "waiting" : unverified && !missingDaemonRunId ? "running" : "completed")}, reply: "ok", error: null }));
+  fs.writeFileSync(${JSON.stringify(invocationPath)}, JSON.stringify({ cwd: process.cwd(), args, tokenPath, admission, claims: JSON.parse(Buffer.from(token.split(".")[1], "base64url")) }));
+  if (${earlyStop}) {
+    console.log(JSON.stringify({ event: "admitted", threadId: "m3-thread", runId: ${JSON.stringify(admittedRunId)}, admittedRunId: ${JSON.stringify(admittedRunId)} }));
+    require("node:net").createServer().listen(0, "127.0.0.1");
+    return;
+  }
+  if (${recoveredStop || recoverLease}) process.exit(1);
+  console.log(JSON.stringify({ threadId: "m3-thread", runId: ${JSON.stringify(missingDaemonRunId ? null : canicode ? "canicode-later-run" : admittedRunId)},
+    ...${JSON.stringify(canicode ? { admittedRunId } : {})},
+    status: ${JSON.stringify(waiting ? "waiting" : unverified && !missingDaemonRunId && !undrained ? "running" : "completed")}, reply: "ok", error: null }));
   if (${JSON.stringify(hangs)}) require("node:net").createServer().listen(0, "127.0.0.1");
-  if (${JSON.stringify(unverified && !missingDaemonRunId)}) process.exitCode = ${waiting ? 2 : 1};
+  if (${JSON.stringify(unverified && !missingDaemonRunId && !undrained)}) process.exitCode = ${waiting ? 2 : 1};
 }
 `, { mode: 0o700 });
       const responsibleUserId = randomUUID();
@@ -647,6 +753,16 @@ else {
         defaultResponsibleUserId: responsibleUserId });
       await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: responsibleUserId,
         membershipRole: "owner" });
+      const board = () => {
+        const app = express();
+        app.use(express.json(), (req, _res, next) => {
+          req.actor = { type: "board", userId: responsibleUserId, companyIds: [companyId], source: "session", isInstanceAdmin: false };
+          next();
+        });
+        app.use("/api", agentRoutes(db));
+        app.use(errorHandler);
+        return request(app);
+      };
       const environmentsSvc = environmentServices.environmentService(db);
       const { id: environmentId } = await environmentsSvc.ensureLocalEnvironment();
       if (heldWorktree || claimContention || singleSlot) {
@@ -654,11 +770,13 @@ else {
       }
       const binding: deployment.AtlasAdmission = {
         companyId, agentId, environmentId, adapterType: "t3code_local", command, baseDir,
-        provider: "codex", model: "vendor/model", options: { thought_level: "high", fast: false }, allowedWorkspaceRoots: [await realpath(home)],
+        ...(canicode ? { canicodeEnvironmentId: "canicode-instance", provider: "ohmypi", model: "openai-codex/gpt-6.2-sol", options: { thinking: "medium" } }
+          : { provider: "codex", model: "vendor/model", options: { thought_level: "high", fast: false } }),
+        allowedWorkspaceRoots: [await realpath(home)],
       };
       const [agent] = await db.insert(agents).values({ id: agentId, companyId, name: "M3 agent", status: "idle",
         adapterType: binding.adapterType, adapterConfig: { command, provider: binding.provider, model: binding.model, options: binding.options,
-          ...(hangs ? { timeoutSec: kind === "timeout" ? 1 : 15, graceSec: 1 } : {}) },
+          ...(hangs || recoverLease ? { timeoutSec: kind === "timeout" ? 1 : 15, graceSec: 1 } : {}) },
         defaultEnvironmentId: environmentId }).returning();
       let issueId: string | undefined;
       if (kind === "project" || boundWorktree || isolated || refused) {
@@ -793,9 +911,57 @@ else {
           });
         }
       }
-      vi.spyOn(deployment, "atlasExecutionPolicy").mockReturnValue({
-        admissions: [binding], home, credentialFiles: {}, m3AdmissionPrivateKeyFile,
-      });
+      const bindings = [binding];
+      if (foreignLauncher) bindings.push({ ...binding, agentId: randomUUID(), companyId: randomUUID(), allowedWorkspaceRoots: [bin] });
+      const policy = { admissions: bindings, home, credentialFiles: {}, m3AdmissionPrivateKeyFile,
+        ...(canicode && kind !== "canicode-missing-key" ? { canicodeAdmissionPrivateKeyFile } : {}) };
+      const policySpy = vi.spyOn(deployment, "atlasExecutionPolicy").mockReturnValue(policy);
+      if (earlyStop) {
+        const adapter = adapters.requireServerAdapter("t3code_local");
+        const execute = adapter.execute;
+        vi.spyOn(adapter, "execute").mockImplementationOnce(ctx => execute({
+          ...ctx,
+          ...(spawnRace ? {
+            onMeta: async meta => {
+              await ctx.onMeta?.(meta);
+              waitingToSpawn.resolve();
+              await allowSpawn.promise;
+            },
+            onSpawn: async meta => {
+              const child = adapters.runningProcesses.get(ctx.runId);
+              if (!child) throw new Error("Child was not registered before onSpawn");
+              spawned.resolve(child);
+              await ctx.onSpawn?.(meta);
+              if (!ctx.signal!.aborted) {
+                const abort = Promise.withResolvers<void>();
+                ctx.signal!.addEventListener("abort", () => abort.resolve(), { once: true });
+                await abort.promise;
+              }
+            },
+          } : {}),
+          onAdmissionReceipt: async receipt => {
+            await ctx.onAdmissionReceipt?.(receipt);
+            receiptSeen.resolve();
+          },
+        }));
+      }
+      if (lateStop) {
+        const adapter = adapters.requireServerAdapter("t3code_local");
+        const execute = adapter.execute;
+        vi.spyOn(adapter, "execute").mockImplementationOnce(ctx => {
+          ctx.signal!.addEventListener("abort", () => lateAbort.resolve(), { once: true });
+          return execute(ctx);
+        });
+        const createRecorder = usageReceipts.createRunUsageRecorder;
+        vi.spyOn(usageReceipts, "createRunUsageRecorder").mockImplementationOnce(async (...args) => {
+          const recorder = await createRecorder(...args);
+          return { ...recorder, complete: async result => {
+            accountingEntered.resolve(result.resultJson ?? null);
+            await releaseAccounting.promise;
+            return recorder.complete(result);
+          } };
+        });
+      }
       if (kind === "token-refresh") {
         const adapter = adapters.requireServerAdapter("t3code_local");
         const execute = adapter.execute;
@@ -820,7 +986,46 @@ else {
       }
       const probes = agentEnvironmentTestService(db);
       expect(await probes.testAtlasEnvironment(agent!, { lifecycleVersion: agent!.lifecycleVersion + 1 })).toBeNull();
-      expect(await probes.testAtlasEnvironment(agent!, { lifecycleVersion: agent!.lifecycleVersion })).toMatchObject({ status: "pass" });
+      const probe = () => probes.testAtlasEnvironment(agent!, { lifecycleVersion: agent!.lifecycleVersion });
+      expect(await probe()).toMatchObject({ status: kind === "canicode-missing-key" || foreignLauncher ? "fail" : "pass",
+        ...(foreignLauncher ? { checks: [{ message: expect.stringContaining("outside agent-writable workspace roots") }] } : {}) });
+      if (kind === "canicode-waiting") {
+        const c2 = join(bin, "C2.cmd"), m3 = join(bin, "m3");
+        await symlink(command, c2);
+        await writeFile(m3, "#!/bin/sh\nif [ \"$1\" = --version ]; then echo fixture; else echo '[]'; fi\n", { mode: 0o700 });
+        const c2Binding = { ...binding, agentId: randomUUID(), command: c2 };
+        const { canicodeEnvironmentId: _canicodeId, ...legacyBinding } = binding;
+        const m3Binding = { ...legacyBinding, agentId: randomUUID(), command: m3 };
+        const { atlasExecutionPolicy: coexistence } = deployment.deploymentDescriptorSchema.parse({
+          version: 1, home, instance: "atlas", executionProfile: "atlas-ssh", configFile: join(home, "config.json"),
+          atlasExecutionPolicy: { admissions: [binding, c2Binding, m3Binding], m3AdmissionPrivateKeyFile, canicodeAdmissionPrivateKeyFile },
+        });
+        const coexistencePolicy = { ...coexistence!, home, credentialFiles: {} };
+        policySpy.mockReturnValue(coexistencePolicy);
+        const [aliasAgent, legacyAgent] = await db.insert(agents).values([c2Binding, m3Binding].map(b => ({
+          id: b.agentId, companyId, name: b.command, status: "idle" as const, adapterType: b.adapterType,
+          adapterConfig: { command: b.command, provider: b.provider, model: b.model, options: b.options },
+          defaultEnvironmentId: environmentId,
+        }))).returning();
+        const probeAll = async (canicodeStatus: "pass" | "fail", m3Status: "pass" | "fail") => {
+          expect(await probe()).toMatchObject({ status: canicodeStatus });
+          expect(await probes.testAtlasEnvironment(aliasAgent!)).toMatchObject({ status: canicodeStatus });
+          expect(await probes.testAtlasEnvironment(legacyAgent!)).toMatchObject({ status: m3Status });
+        };
+        await probeAll("pass", "pass");
+        policySpy.mockReturnValue({ ...coexistencePolicy, m3AdmissionPrivateKeyFile: undefined });
+        await probeAll("pass", "fail");
+        policySpy.mockReturnValue({ ...coexistencePolicy, canicodeAdmissionPrivateKeyFile: undefined });
+        await probeAll("fail", "pass");
+        policySpy.mockReturnValue({ ...coexistencePolicy, canicodeAdmissionPrivateKeyFile: m3AdmissionPrivateKeyFile });
+        expect(await probe()).toMatchObject({ status: "fail", checks: [{ message: expect.stringContaining("does not match") }] });
+        policySpy.mockReturnValue(coexistencePolicy);
+        admissionRequired = false;
+        expect(await probe()).toMatchObject({ status: "fail", checks: [{ message: expect.stringContaining("does not enforce") }] });
+        admissionRequired = true;
+        await expect(readFile(invocationPath)).rejects.toMatchObject({ code: "ENOENT" });
+        policySpy.mockReturnValue(policy);
+      }
       const initialParent = retargetParent ? join(home, "initial-worktrees") : worktreeParentDir;
       if (retargetParent) {
         await mkdir(initialParent);
@@ -863,11 +1068,62 @@ else {
       }
       const queued = await heartbeat.invoke(agentId, "on_demand", issueId ? { issueId } : {}, "manual");
       expect(queued).not.toBeNull();
+      if (lateStop) {
+        const adapterResult = await accountingEntered.promise;
+        expect(adapterResult).toMatchObject({ status: "completed", admittedRunId });
+        expect(adapterResult).not.toHaveProperty("executionCancellation");
+        const [held] = await db.select().from(environmentLeases).where(eq(environmentLeases.heartbeatRunId, queued!.id));
+        expect(held).toMatchObject({ status: "active", metadata: { stopVerified: true } });
+        const response = board().post(`/api/heartbeat-runs/${queued!.id}/cancel`).send({}).then(result => result);
+        await Promise.race([lateAbort.promise, response.then(() => { throw new Error("Board Stop finished before aborting the owner"); })]);
+        releaseAccounting.resolve();
+        expect((await response).status).toBe(200);
+        expect(mutations).toEqual([]);
+        expect(await environmentsSvc.getLeaseById(held!.id)).toMatchObject({
+          status: expect.not.stringMatching(/^active$/), metadata: { stopVerified: true },
+        });
+        return;
+      }
       if (kind === "cancelled") {
         await vi.waitFor(() => readFile(invocationPath, "utf8"));
         await expect(heartbeat.cancelRun(queued!.id)).rejects.toThrow("provider termination could not be verified");
       }
-      const finished = await waitForRunToFinish(heartbeat, queued!.id);
+      if (spawnRace) {
+        await waitingToSpawn.promise;
+        const getRunning = adapters.runningProcesses.get.bind(adapters.runningProcesses);
+        const capture = vi.spyOn(adapters.runningProcesses, "get").mockImplementation(id => {
+          const current = getRunning(id);
+          if (id === queued!.id && !current) allowSpawn.resolve();
+          return current;
+        });
+        try {
+          let stopping: ReturnType<typeof heartbeat.cancelRun> | undefined;
+          const closed = Promise.withResolvers<NodeJS.Signals | null>();
+          await db.transaction(async tx => {
+            await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(eq(heartbeatRuns.id, queued!.id)).for("update");
+            stopping = heartbeat.cancelRun(queued!.id);
+            void stopping.catch(error => spawned.reject(error));
+            const process = await spawned.promise;
+            expect(process.child.signalCode).toBeNull();
+            process.child.once("close", (_code, signal) => closed.resolve(signal));
+          });
+          await stopping;
+          expect(await closed.promise).toBe("SIGTERM");
+          expect(adapters.runningProcesses.has(queued!.id)).toBe(false);
+        } finally {
+          capture.mockRestore();
+          allowSpawn.resolve();
+        }
+      } else if (earlyStop) {
+        await receiptSeen.promise;
+        expect(await heartbeat.getRun(queued!.id)).toMatchObject({ status: "running" });
+        const [held] = await db.select().from(environmentLeases).where(eq(environmentLeases.heartbeatRunId, queued!.id));
+        expect(held).toMatchObject({ status: "active", metadata: { stopVerified: false, atlasM3StopReceipt: {
+          product: "canicode", lookup: { action: "start", requestId: queued!.id }, threadId: "m3-thread", runId: admittedRunId,
+        } } });
+        await heartbeat.cancelRun(queued!.id);
+      }
+      const finished = await waitForRunToFinish(heartbeat, queued!.id, recoverLease ? 8_000 : 5_000);
       if (explicitStrategy) vi.unstubAllEnvs();
       if (incumbent) {
         expect(finished).toMatchObject({ status: "cancelled", errorCode: "workspace_busy",
@@ -956,13 +1212,46 @@ else {
         ] : []);
         return;
       }
+      if (kind === "canicode-missing-key") {
+        expect(finished).toMatchObject({ status: "failed", errorCode: "t3code_config_invalid",
+          error: "Pinned Canicode requires a configured admission private key file." });
+        await heartbeat.drainActiveRunExecutions();
+        await expect(readFile(registration, "utf8")).rejects.toMatchObject({ code: "ENOENT" });
+        expect(await db.select().from(environmentLeases).where(eq(environmentLeases.heartbeatRunId, queued!.id)))
+          .toEqual([expect.objectContaining({ status: "failed", releasedAt: expect.any(Date) })]);
+        return;
+      }
+      if (foreignLauncher || missingLauncher) {
+        expect(finished).toMatchObject({ status: "failed", errorCode: "t3code_config_invalid",
+          error: expect.stringContaining(foreignLauncher ? "outside agent-writable workspace roots" : "Failed to start command") });
+        await heartbeat.drainActiveRunExecutions();
+        await expect(readFile(invocationPath)).rejects.toMatchObject({ code: "ENOENT" });
+        if (foreignLauncher) await expect(readFile(registration)).rejects.toMatchObject({ code: "ENOENT" });
+        else expect(await readFile(registration, "utf8")).toBe(await realpath(home));
+        expect(receiptRequests).toEqual([]);
+        expect(mutations).toEqual([]);
+        expect(await db.select().from(environmentLeases).where(eq(environmentLeases.heartbeatRunId, queued!.id)))
+          .toEqual([expect.objectContaining({ status: "failed", releasedAt: expect.any(Date),
+            ...(missingLauncher ? { metadata: expect.objectContaining({ stopVerificationRequired: true, stopVerified: true }) } : {}),
+          })]);
+        return;
+      }
       expect(finished).toMatchObject(
         kind === "timeout" ? { status: "timed_out", errorCode: "timeout" }
-          : kind === "cancelled" ? { status: "cancelled", errorCode: "cancelled" }
+          : kind === "cancelled" || earlyStop ? { status: "cancelled", errorCode: "cancelled" }
+          : recoveredStop ? { status: "failed", errorCode: "adapter_failed" }
           : unverified ? { status: "failed", errorCode: "t3code_stop_unverified" }
           : { status: "succeeded", error: null },
       );
       await heartbeat.drainActiveRunExecutions();
+      if (spawnRace) {
+        expect(mutations).toEqual([]);
+        expect(receiptRequests).toEqual([]);
+        await expect(readFile(invocationPath)).rejects.toMatchObject({ code: "ENOENT" });
+        expect((await db.select().from(environmentLeases).where(eq(environmentLeases.heartbeatRunId, queued!.id)))[0])
+          .toMatchObject({ status: "expired", metadata: { stopVerified: true } });
+        return;
+      }
       const invocation = JSON.parse(await readFile(invocationPath, "utf8"));
       if (isolated) {
         expect(invocation.cwd).toMatch(`${await realpath(worktreeParentDir)}/${explicitStrategy ? "atlas-ATLM-1" : "ATLM-1-"}`);
@@ -991,17 +1280,99 @@ else {
       } else {
         expect(invocation.cwd).toBe(await realpath(kind === "project" ? issueWorkspace : kind === "worktree" ? worktreePath : home));
       }
-      expect(invocation.args.slice(0, 12)).toEqual([
-        "thread", "start", "verified-project", "-", "--provider", "codex", "--model", "vendor/model", "--option", "fast=false",
-        "--option", "thought_level=high",
+      expect(invocation.args.slice(0, canicode ? 10 : 12)).toEqual([
+        "thread", "start", "verified-project", "-", "--provider", binding.provider, "--model", binding.model,
+        ...(canicode ? ["--option", "thinking=medium"] : ["--option", "fast=false", "--option", "thought_level=high"]),
       ]);
+      if (canicode) {
+        expect(invocation.admission).toMatchObject({ environmentId: binding.canicodeEnvironmentId,
+          primary: { providerInstanceId: "ohmypi", model: binding.model, options: [{ id: "thinking", value: "medium" }] } });
+      }
       expect(invocation.claims).toMatchObject({ sub: agentId, company_id: companyId, run_id: queued!.id });
       expect(invocation.claims.exp - invocation.claims.iat).toBeLessThanOrEqual(3600);
       await expect(readFile(invocation.tokenPath, "utf8")).rejects.toMatchObject({ code: "ENOENT" });
       const leases = await db.select().from(environmentLeases).where(eq(environmentLeases.environmentId, environmentId));
       const [lease] = leases.filter(lease => lease.heartbeatRunId === queued!.id);
-      expect(lease).toMatchObject({ environmentId, provider: "local", leasePolicy: "ephemeral", status: unverified ? "active" : "released",
+      expect(lease).toMatchObject({ environmentId, provider: "local", leasePolicy: "ephemeral",
+        status: unverified ? "active" : earlyStop ? "expired" : recoveredStop ? "failed" : "released",
         metadata: { stopVerificationRequired: true, stopVerified: !unverified } });
+      if (earlyStop || recoveredStop) {
+        expect(mutations).toEqual([expect.objectContaining({ type: "thread.stop", threadId: "m3-thread", expectedRunId: admittedRunId })]);
+        expect(receiptRequests).toEqual(earlyStop ? [] : [{ action: "start", requestId: queued!.id }]);
+        expect(lease!.metadata?.atlasM3StopReceipt).toMatchObject({ threadId: "m3-thread", runId: admittedRunId });
+      }
+      if (recoverLease || undrained) {
+        expect(mutations).toEqual([]);
+        const lookup = { action: "start", requestId: queued!.id };
+        if (recoverLease) {
+          expect(receiptRequests.length).toBeGreaterThan(1);
+          expect(receiptRequests).toEqual(Array(receiptRequests.length).fill(lookup));
+        } else {
+          expect(receiptRequests).toEqual([]);
+        }
+        expect(lease!.metadata?.atlasM3StopReceipt).toMatchObject({ lookup });
+        let held = lease!;
+        if (recoverLease) {
+          expect(held.metadata?.atlasM3StopReceipt).not.toHaveProperty("runId");
+          receiptAvailable = true;
+          const removedCheckout = join(home, "retired-checkout");
+          await mkdir(removedCheckout);
+          await rm(removedCheckout, { recursive: true });
+          [held] = await db.update(environmentLeases).set({ metadata: { ...held.metadata, atlasM3WorkspacePath: removedCheckout } })
+            .where(eq(environmentLeases.id, held.id)).returning();
+          const dangling = join(launcherRoot, "dangling", "canicode");
+          await mkdir(join(launcherRoot, "dangling"));
+          await symlink(join(removedCheckout, "canicode"), dangling);
+          const hopInsideCheckout = join(home, "hop-canicode");
+          const throughCheckout = join(launcherRoot, "dangling", "hop-through-checkout");
+          await symlink(command, hopInsideCheckout);
+          await symlink(hopInsideCheckout, throughCheckout);
+          for (const badCommand of [dangling, throughCheckout]) {
+            policySpy.mockReturnValue({ ...policy, admissions: [{ ...binding, command: badCommand }] });
+            const rejectedLauncher = vi.fn(async () => null);
+            expect(await recheckHeldAtlasM3Lease(db, held!, rejectedLauncher, { stop: true })).toBe(false);
+            expect(rejectedLauncher).not.toHaveBeenCalled();
+          }
+          policySpy.mockReturnValue(policy);
+          let metadataAtRpc: unknown;
+          const unavailable = vi.fn(async () => {
+            metadataAtRpc = (await environmentsSvc.getLeaseById(held!.id))?.metadata;
+            throw new Error("drain RPC unavailable");
+          });
+          expect(await recheckHeldAtlasM3Lease(db, held!, unavailable, { stop: true })).toBe(false);
+          expect(unavailable).toHaveBeenCalledWith(expect.objectContaining({ executable: command }), "m3-thread", admittedRunId);
+          expect(metadataAtRpc).toMatchObject({ stopVerified: false,
+            atlasM3StopReceipt: { threadId: "m3-thread", runId: admittedRunId } });
+          expect(mutations).toEqual([]);
+          [held] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, held!.id));
+          expect(held).toMatchObject({ status: "active", metadata: { stopVerified: false,
+            atlasM3StopReceipt: { threadId: "m3-thread", runId: admittedRunId, executable: command },
+          } });
+          receiptPruned = true;
+        }
+        expect(await recheckHeldAtlasM3Lease(db, held!)).toBe(false);
+        expect(drainRequests.at(-1)).toEqual({ threadId: "m3-thread", admittedRunId });
+        expect(await environmentsSvc.getLeaseById(lease!.id)).toMatchObject({ status: "active", metadata: { stopVerified: false } });
+        if (undrained) {
+          const [identity] = await db.select().from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.runId, queued!.id),
+            eq(heartbeatRunEvents.eventType, PROCESS_IDENTITY_RECORDED)));
+          expect(await recordedLocalExecutionStopped(db, {
+            id: queued!.id, companyId, processPid: Number(identity!.payload?.processPid),
+            processGroupId: Number(identity!.payload?.processGroupId), processStartedAt: new Date(String(identity!.payload?.processStartedAt)),
+          })).toBe(true);
+          const scope = { companyId, scopeType: "agent" as const, scopeId: agentId };
+          expect(finished!.resultJson).not.toHaveProperty("startupCancellation.budgetEnforcement");
+          await expect(heartbeat.cancelBudgetScopeWork(scope)).rejects.toThrow("Budget cancellation delivery remains pending");
+          expect(mutations).toEqual([
+            expect.objectContaining({ type: "thread.stop", threadId: "m3-thread", expectedRunId: admittedRunId }),
+          ]);
+          expect(postStopPolls).toBeGreaterThan(1);
+          expect((await heartbeat.getRun(queued!.id))?.resultJson).toHaveProperty("startupCancellation.budgetEnforcement",
+            expect.objectContaining({ scopeType: scope.scopeType, scopeId: scope.scopeId }));
+          expect((await heartbeat.getRun(queued!.id))?.resultJson).not.toHaveProperty("startupCancellation.budgetEnforcement.deliveredAt");
+          expect(await environmentsSvc.getLeaseById(lease!.id)).toMatchObject({ status: "active", metadata: { stopVerified: false } });
+        }
+      }
       if (unverified) {
         await environmentsSvc.updateLeaseMetadata(lease!.id, { stopVerified: true });
         expect(await environmentsSvc.releaseLeasesForRun(queued!.id)).toEqual([]);
@@ -1030,31 +1401,117 @@ else {
             binding, environments: environmentsSvc, runId: null, issueId: null,
           })).rejects.toThrow(environmentServices.EnvironmentCapacityExhaustedError);
         }
+        if (recoverLease || undrained) {
+          const replacement = join(launcherRoot, "new", "canicode");
+          await mkdir(join(launcherRoot, "new"));
+          await rename(command, replacement);
+          await expect(realpath(command)).rejects.toMatchObject({ code: "ENOENT" });
+          policySpy.mockReturnValue({ ...policy, admissions: [{ ...binding, command: replacement }] });
+          if (recoverLease) {
+            const recoveredRequestCount = receiptRequests.length;
+            const stopRun = () => board().post(`/api/heartbeat-runs/${queued!.id}/cancel`);
+            const where = eq(heartbeatRuns.id, queued!.id);
+            const [task] = await db.insert(issues).values({ companyId, title: "Task completing during Stop" }).returning();
+            await db.update(heartbeatRuns).set({ status: "running", issueId: task!.id }).where(where);
+            const transact = db.transaction.bind(db);
+            const taskLock = vi.spyOn(db, "transaction").mockImplementationOnce((operation, config) => transact(async tx => {
+              await tx.select({ id: issues.id }).from(issues).where(eq(issues.id, task!.id)).for("update");
+              await tx.update(heartbeatRuns).set({ status: "failed" }).where(where);
+              return operation(tx);
+            }, config));
+            daemonRunId = "unrelated-run";
+            const drainCountBeforeLockRace = drainRequests.length;
+            try {
+              expect((await stopRun().send({})).status).toBe(409);
+              expect(taskLock).toHaveBeenCalledOnce();
+              expect(drainRequests.slice(drainCountBeforeLockRace)).toEqual([{ threadId: "m3-thread", admittedRunId }]);
+            } finally {
+              taskLock.mockRestore();
+            }
+            const before = await heartbeat.getRun(queued!.id);
+            expect(mutations).toEqual([]);
+            expect(await environmentsSvc.getLeaseById(lease!.id)).toMatchObject({ status: "active", metadata: { stopVerified: false } });
+            daemonRunId = admittedRunId;
+            const correlatedRequest = { cancellationRequestId: randomUUID() };
+            const beforeCorrelatedStop = await environmentsSvc.getLeaseById(lease!.id);
+            const drainCount = drainRequests.length;
+            const correlatedStop = await stopRun().send(correlatedRequest);
+            expect(correlatedStop.status).toBe(409);
+            expect(correlatedStop.body.error).toBe("Correlated Stop requires a native run");
+            expect(drainRequests).toHaveLength(drainCount);
+            expect(receiptRequests).toHaveLength(recoveredRequestCount);
+            expect(mutations).toEqual([]);
+            expect(await environmentsSvc.getLeaseById(lease!.id)).toEqual(beforeCorrelatedStop);
+            const stop = await stopRun().send({});
+            expect(stop.status).toBe(200);
+            expect(stop.body.status).toBe("failed");
+            const replay = await stopRun().send(correlatedRequest);
+            expect(replay.status).toBe(correlatedStop.status);
+            expect(replay.body.error).toBe(correlatedStop.body.error);
+            expect(await heartbeat.getRun(queued!.id)).toEqual(before);
+            expect(receiptRequests).toHaveLength(recoveredRequestCount);
+            expect(mutations).toEqual([
+              expect.objectContaining({ type: "queued-run.cancel", threadId: "m3-thread", runId: admittedRunId }),
+              ...(recoveryViaPromotion ? [expect.objectContaining({ type: "thread.stop", threadId: "m3-thread", expectedRunId: admittedRunId })] : []),
+            ]);
+          } else {
+            await db.update(heartbeatRuns).set({ resultJson: sql`${heartbeatRuns.resultJson} || jsonb_build_object('providerOutput',
+              (select string_agg(md5(i::text), '') from generate_series(1, 6000) as i))` })
+              .where(eq(heartbeatRuns.id, queued!.id));
+            expect((await heartbeat.getRun(queued!.id))?.resultJson).toMatchObject({ truncated: true });
+            const firstUndrainedPoll = Promise.withResolvers<void>();
+            const stopsBeforeRetry = mutations.length;
+            onUndrainedStopPoll = () => {
+              if (mutations.length > stopsBeforeRetry) firstUndrainedPoll.resolve();
+            };
+            const delivery = heartbeat.cancelBudgetScopeWork({ companyId, scopeType: "agent", scopeId: agentId });
+            try {
+              await Promise.race([firstUndrainedPoll.promise, delivery]);
+              expect(mutations).toEqual(Array(2).fill(expect.objectContaining({
+                type: "thread.stop", threadId: "m3-thread", expectedRunId: admittedRunId,
+              })));
+              expect(await environmentsSvc.getLeaseById(lease!.id)).toMatchObject({ status: "active", metadata: { stopVerified: false } });
+              expect((await heartbeat.getRun(queued!.id, { includeExecutionEvidence: true }))?.resultJson)
+                .not.toHaveProperty("startupCancellation.budgetEnforcement.deliveredAt");
+            } finally {
+              pendingBackgroundTasks = 0;
+              await delivery;
+            }
+            const evidence = await heartbeat.getRun(queued!.id, { includeExecutionEvidence: true });
+            expect(evidence?.resultJson).toHaveProperty("startupCancellation.budgetEnforcement",
+              expect.objectContaining({ deliveredAt: expect.any(String), terminationProof: "atlas_daemon_drain" }));
+            expect(Object.hasOwn(evidence?.resultJson ?? {}, "nativeCancellation")).toBe(false);
+          }
+          expect(await environmentsSvc.getLeaseById(lease!.id)).toMatchObject({ status: "released", metadata: {
+            stopVerified: true, atlasM3StopReceipt: { threadId: "m3-thread", runId: admittedRunId, executable: replacement },
+          } });
+        }
         if (missingDaemonRunId) {
           const warnings = vi.spyOn(logger, "warn").mockImplementation(() => undefined);
           expect(await heartbeat.sweepOrphanedActiveLeases({ leaseId: lease!.id, backoffMs: 0 })).toEqual({ recovered: 0 });
           expect(await environmentsSvc.getLeaseById(lease!.id)).toMatchObject({ status: "active", metadata: { stopVerified: false } });
           expect(warnings).toHaveBeenCalledWith({ leaseId: lease!.id, reason: "missing_receipt" }, "Atlas M3 checkout lease retained");
         }
-        if (kind === "waiting") {
+        if (kind === "waiting" || kind === "canicode-waiting") {
           const warnings = vi.spyOn(logger, "warn").mockImplementation(() => undefined);
           const reasons = () => warnings.mock.calls.filter(call => call[1] === "Atlas M3 checkout lease retained");
-          expect(lease!.metadata?.atlasM3StopReceipt).toEqual({ command, baseDir, threadId: "m3-thread", runId: "m3-run" });
+          expect(lease!.metadata?.atlasM3StopReceipt).toMatchObject({ command, baseDir, threadId: "m3-thread", runId: admittedRunId });
           const [held] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, lease!.id));
           const unreachable = vi.fn(async () => { throw new Error("authorization: Bearer fixture-native-token"); });
           expect(await recheckHeldAtlasM3Lease(db, held!, unreachable)).toBe(false);
           expect(unreachable).toHaveBeenCalledWith(
-            expect.objectContaining({ command, cwd: baseDir, env: expect.objectContaining({ M3CODE_BASE_DIR: baseDir }) }),
-            "m3-thread", "m3-run");
+            expect.objectContaining({ command, cwd: baseDir, env: expect.objectContaining(canicode ? { CANICODE_HOME: baseDir } : { M3CODE_BASE_DIR: baseDir }) }),
+            "m3-thread", admittedRunId);
           const receipt = held!.metadata!.atlasM3StopReceipt as Record<string, unknown>;
+          const { lookup: _lookup, ...receiptWithoutLookup } = receipt;
           const setReceipt = (value: Record<string, unknown>) => db.update(environmentLeases)
             .set({ metadata: { ...held!.metadata, atlasM3StopReceipt: value } }).where(eq(environmentLeases.id, lease!.id));
-          await setReceipt({ ...receipt, threadId: null });
+          await setReceipt({ ...receiptWithoutLookup, threadId: null });
           expect(await heartbeat.sweepOrphanedActiveLeases({ leaseId: lease!.id, backoffMs: 0 })).toEqual({ recovered: 0 });
           await setReceipt(receipt);
-          daemonRunId = "foreign-projection-run";
+          daemonRunId = canicode ? "canicode-later-run" : "foreign-projection-run";
           expect(await heartbeat.sweepOrphanedActiveLeases({ leaseId: lease!.id, backoffMs: 0 })).toEqual({ recovered: 0 });
-          daemonRunId = "m3-run";
+          daemonRunId = admittedRunId;
           expect(await heartbeat.sweepOrphanedActiveLeases({ leaseId: lease!.id, backoffMs: 0 })).toEqual({ recovered: 0 });
           expect(await environmentsSvc.getLeaseById(lease!.id)).toMatchObject({ status: "active", metadata: { stopVerified: false } });
           await db.update(environmentLeases).set({
@@ -1071,12 +1528,19 @@ else {
           await db.update(environmentLeases).set({
             metadata: sql`${environmentLeases.metadata} || ${JSON.stringify({ atlasM3Host: lease!.metadata?.atlasM3Host })}::jsonb`,
           }).where(eq(environmentLeases.id, lease!.id));
+          if (!canicode) {
+            await expect(heartbeat.cancelRun(queued!.id, "Retry Stop", { retryHeldAtlasStop: true }))
+              .rejects.toMatchObject({ status: 409 });
+            expect(mutations).toEqual([]);
+            expect(await environmentsSvc.getLeaseById(lease!.id)).toMatchObject({ status: "active", metadata: { stopVerified: false } });
+          }
           daemonIdle = true;
           expect(await heartbeat.sweepOrphanedActiveLeases({ leaseId: lease!.id, backoffMs: 0 })).toEqual({ recovered: 1 });
           expect(await environmentsSvc.getLeaseById(lease!.id)).toMatchObject({ status: "released", metadata: { stopVerified: true } });
         }
       }
     } finally {
+      releaseAccounting.resolve();
       await heartbeat.drainActiveRunExecutions();
       vi.restoreAllMocks();
       if (explicitStrategy) vi.unstubAllEnvs();
@@ -1087,8 +1551,9 @@ else {
       ws.close();
       http.close();
       await rm(home, { recursive: true, force: true });
+      await rm(bin, { recursive: true, force: true });
     }
-  });
+  }, 25_000);
 
   it("runs work through the default Local environment lease", async () => {
     const companyId = randomUUID();

@@ -12,6 +12,11 @@ describe("parseT3CodeStdoutLine", () => {
     expect(parseT3CodeStdoutLine(done, "ts")[0]).toEqual({ kind: "assistant", ts: "ts", text: "Done" });
   });
 
+  it("renders early admission separately from the terminal result", () => {
+    const receipt = JSON.stringify({ event: "admitted", threadId: "t1", runId: "r1", admittedRunId: "r1" });
+    expect(parseT3CodeStdoutLine(receipt, "now")).toEqual([{ kind: "system", ts: "now", text: "T3 Code thread t1: admitted" }]);
+  });
+
   it("passes other lines through", () => {
     expect(parseT3CodeStdoutLine("[paperclip] note", "ts")).toEqual([{ kind: "stdout", ts: "ts", text: "[paperclip] note" }]);
   });

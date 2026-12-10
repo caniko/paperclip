@@ -1,7 +1,9 @@
 import type { TranscriptEntry } from "@paperclipai/adapter-utils";
-import { parseT3RunResult } from "../server/parse.js";
+import { parseT3AdmissionReceipt, parseT3RunResult } from "../server/parse.js";
 
 export function parseT3CodeStdoutLine(line: string, ts: string): TranscriptEntry[] {
+  const receipt = parseT3AdmissionReceipt(line);
+  if (receipt) return [{ kind: "system", ts, text: `T3 Code thread ${receipt.threadId}: admitted` }];
   const result = parseT3RunResult(line);
   if (!result) return [{ kind: "stdout", ts, text: line }];
   const entries: TranscriptEntry[] = [];

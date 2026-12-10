@@ -12,7 +12,9 @@ import type { InProgressRecord, SettleOutcome } from "./recovery/ownership-regis
 import { isBuiltinSandboxProvider } from "./sandbox-provider-runtime.js";
 import { prepareSandboxStopAndRetain } from "./sandbox-stop-and-retain.js";
 import { atlasM3LeaseCanRelease } from "./environment-lease-release-state.js";
-import { inspectPinnedThread } from "@paperclipai/adapter-t3code-local/server";
+import { inspectPinnedThread, nativeProduct, pinnedNativeHomeEnv, recoverPaperclipAdmission, stopNativeThread } from "@paperclipai/adapter-t3code-local/server";
+import { resolveAdmissionLauncher } from "@paperclipai/adapter-t3code-local/admission";
+import { atlasExecutionPolicy, atlasLocalWritableRoots, isAtlasT3CodeAdmission } from "../deployment/runtime.js";
 import { hostname } from "node:os";
 import { isAbsolute } from "node:path";
 import { environmentService } from "./environments.js";
@@ -26,10 +28,13 @@ const TERMINAL_NATIVE_PHASES = ["committed", "terminal_failure", "applied"];
 
 type LeaseRow = typeof environmentLeases.$inferSelect;
 
-/** Recheck a finished Atlas run without trusting a process exit or issuing a stop. */
-export async function recheckHeldAtlasM3Lease(db: Db, lease: LeaseRow, verify = inspectPinnedThread): Promise<boolean> {
-  const metadata = lease.metadata;
-  if (!lease.heartbeatRunId || metadata?.atlasM3 !== true) return false;
+/** Verify drain before releasing a terminal Atlas checkout. Only Canicode supports guarded Stop. */
+export async function recheckHeldAtlasM3Lease(
+  db: Db, lease: LeaseRow, verify = inspectPinnedThread, options: { stop?: boolean } = {},
+): Promise<boolean> {
+  const { heartbeatRunId } = lease;
+  let metadata = lease.metadata;
+  if (lease.provider !== "local" || !heartbeatRunId || metadata?.atlasM3 !== true) return false;
   const kept = (reason: "missing_receipt" | "wrong_host" | "rpc_failure" | "projection_mismatch" | "active_work") => {
     logger.warn({ leaseId: lease.id, reason }, "Atlas M3 checkout lease retained");
     return false;
@@ -40,30 +45,92 @@ export async function recheckHeldAtlasM3Lease(db: Db, lease: LeaseRow, verify = 
   if (metadata.stopVerificationRequired === false || metadata.stopVerified === true) return false;
   const receipt = metadata.atlasM3StopReceipt;
   if (!receipt || typeof receipt !== "object") return kept("missing_receipt");
-  const { threadId, runId, command, baseDir } = receipt as Record<string, unknown>;
-  if (typeof threadId !== "string" || !threadId || typeof runId !== "string" || !runId ||
-      typeof command !== "string" || !isAbsolute(command) || typeof baseDir !== "string" || !isAbsolute(baseDir)) return kept("missing_receipt");
+  const { threadId, runId, command, baseDir, product, lookup } = receipt as Record<string, unknown>;
+  if (typeof command !== "string" || !isAbsolute(command) || typeof baseDir !== "string" || !isAbsolute(baseDir)) {
+    return kept("missing_receipt");
+  }
   // RPC goes to a daemon on this host. Unlike a PID proof it can survive reboot.
   if (metadata.atlasM3Host !== hostname()) return kept("wrong_host");
-  const unchanged = and(eq(environmentLeases.id, lease.id), eq(environmentLeases.status, "active"),
-    eq(environmentLeases.heartbeatRunId, lease.heartbeatRunId),
+  const unchanged = () => and(eq(environmentLeases.id, lease.id), eq(environmentLeases.status, "active"),
+    eq(environmentLeases.heartbeatRunId, heartbeatRunId),
     sql`exists (select 1 from ${heartbeatRuns} where ${heartbeatRuns.id} = ${environmentLeases.heartbeatRunId}
       and ${inArray(heartbeatRuns.status, TERMINAL_RUN_STATUSES)})`,
     sql`${environmentLeases.metadata} = ${JSON.stringify(metadata)}::jsonb`);
-  const [held] = await db.select({ id: environmentLeases.id }).from(environmentLeases).where(unchanged);
+  const [held] = await db.select({ id: environmentLeases.id }).from(environmentLeases).where(unchanged());
   if (!held) return false;
-  const proof = await verify({
-    runId: lease.heartbeatRunId, command, cwd: baseDir,
-    env: { M3CODE_BASE_DIR: baseDir, T3CODE_HOME: baseDir, M3CODE_HOME: `${baseDir}/m3` },
-  }, threadId, runId).catch(() => null);
-  if (!proof) return kept("rpc_failure");
-  if (proof.stopFailureReason) return kept(proof.stopFailureReason);
+  let daemonProduct;
+  try {
+    daemonProduct = nativeProduct(command, {}, product);
+  } catch {
+    return kept("missing_receipt");
+  }
+  const bindings = atlasExecutionPolicy()?.admissions ?? [];
+  const writableRoots = atlasLocalWritableRoots(bindings);
+  if (typeof metadata.atlasM3WorkspacePath === "string") writableRoots.push(metadata.atlasM3WorkspacePath);
+  let native;
+  for (const binding of bindings) {
+    if (!isAtlasT3CodeAdmission(binding) || binding.companyId !== lease.companyId || binding.baseDir !== baseDir ||
+        nativeProduct(binding.command, {}, binding.product) !== daemonProduct) continue;
+    const env = pinnedNativeHomeEnv(binding.command, baseDir, daemonProduct);
+    try {
+      const executable = resolveAdmissionLauncher(binding.command, baseDir, writableRoots, env);
+      native = { runId: heartbeatRunId, command: binding.command, cwd: baseDir, product: daemonProduct, env, executable };
+      break;
+    } catch {
+      // Another current binding for the same daemon may have a working launcher.
+    }
+  }
+  if (!native) return kept("rpc_failure");
+  const deadline = options.stop && native.product === "canicode" ? Date.now() + 15_000 : undefined;
+  let exact = typeof threadId === "string" && threadId && typeof runId === "string" && runId
+    ? { threadId, admittedRunId: runId } : null;
+  const recoveringIdentity = exact === null;
+  if (!exact && native.product === "canicode" && lookup && typeof lookup === "object") {
+    const request = lookup as Record<string, unknown>;
+    if (typeof request.requestId === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(request.requestId)) {
+      const target = request.threadId;
+      const payload = request.action === "start" ? { action: "start" as const, requestId: request.requestId }
+        : request.action === "send" && typeof target === "string" && target
+          ? { action: "send" as const, requestId: request.requestId, threadId: target } : null;
+      if (payload) exact = await recoverPaperclipAdmission(native, payload, deadline).catch(() => null);
+    }
+  }
+  if (!exact) return kept("missing_receipt");
+  const exactReceipt = { ...(receipt as Record<string, unknown>), command: native.command, executable: native.executable,
+    threadId: exact.threadId, runId: exact.admittedRunId };
+  let observedDrain = false;
+  if (recoveringIdentity) {
+    const recovered = { ...metadata, atlasM3StopReceipt: exactReceipt };
+    const [persisted] = await db.update(environmentLeases).set({ metadata: recovered })
+      .where(unchanged()).returning({ id: environmentLeases.id });
+    if (!persisted) return false;
+    metadata = recovered;
+    const proof = await verify(native, exact.threadId, exact.admittedRunId).catch(() => null);
+    if (!proof) return kept("rpc_failure");
+    if (proof.stopFailureReason && proof.stopFailureReason !== "active_work") return kept(proof.stopFailureReason);
+    observedDrain = proof.stopped && !proof.stopFailureReason;
+  }
+  if (!observedDrain && deadline !== undefined) {
+    const error = await stopNativeThread({ ...native, threadId: exact.threadId, daemonRunId: exact.admittedRunId,
+      deadline, budgetSec: 15, pinned: true }).catch(() => "RPC failed");
+    if (error) return kept("rpc_failure");
+  } else if (!observedDrain) {
+    if (recoveringIdentity) return kept("active_work");
+    const proof = await verify(native, exact.threadId, exact.admittedRunId).catch(() => null);
+    if (!proof) return kept("rpc_failure");
+    if (!proof.stopped || proof.stopFailureReason) return kept(proof.stopFailureReason ?? "active_work");
+  }
   // Compare the same lease and receipt after the RPC; do not hold row locks
   // across a daemon call or apply proof to a different generation.
   return db.transaction(async transaction => {
     const tx = transaction as unknown as Db;
-    const [verified] = await tx.update(environmentLeases).set({ metadata: { ...metadata, stopVerified: true } })
-      .where(unchanged).returning({ id: environmentLeases.id });
+    const [verified] = await tx.update(environmentLeases).set({
+      metadata: {
+        ...metadata, stopVerified: true,
+        atlasM3StopReceipt: exactReceipt,
+      },
+    })
+      .where(unchanged()).returning({ id: environmentLeases.id });
     if (!verified) return false;
     return await environmentService(tx).releaseLease(lease.id, "released", { cleanupStatus: "success" }) !== null;
   });

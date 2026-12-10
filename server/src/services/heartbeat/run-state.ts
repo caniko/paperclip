@@ -333,25 +333,30 @@ const heartbeatRunSafeResultJsonColumn = sql<Record<string, unknown> | null>`
 // projection omits resultJson (SQL_ASCII or oversized provider output). Select
 // only the evidence used by eligibility; never retrieve provider diagnostics.
 const heartbeatRunExecutionEvidenceColumn = sql<Record<string, unknown> | null>`
-  case when ${heartbeatRuns.resultJson} is null then null else jsonb_build_object(
-    'startupCancellation', ${heartbeatRuns.resultJson} -> 'startupCancellation',
-    'startupPreparationSettledAt', ${heartbeatRuns.resultJson} -> 'startupPreparationSettledAt',
-    'stopReason', ${heartbeatRuns.resultJson} -> 'stopReason',
-    'timeoutSource', ${heartbeatRuns.resultJson} -> 'timeoutSource',
-    'workspaceRestoreFailure', ${heartbeatRuns.resultJson} -> 'workspaceRestoreFailure',
-    'workspaceRestoreRecovery', ${heartbeatRuns.resultJson} -> 'workspaceRestoreRecovery',
-    'executionRecovery', jsonb_build_object(
-      'kind', ${heartbeatRuns.resultJson} #> '{executionRecovery,kind}',
-      'providerWorkStarted', ${heartbeatRuns.resultJson} #> '{executionRecovery,providerWorkStarted}'),
-    'executionCancellation', ${heartbeatRuns.resultJson} -> 'executionCancellation',
-    'nativeCancellation', ${heartbeatRuns.resultJson} -> 'nativeCancellation',
-    'cancelledByActorType', ${heartbeatRuns.resultJson} -> 'cancelledByActorType',
-    'cancelledByUserId', ${heartbeatRuns.resultJson} -> 'cancelledByUserId',
-    'reassignmentStopRequested', ${heartbeatRuns.resultJson} -> 'reassignmentStopRequested',
-    'conversationContinuation', ${heartbeatRuns.resultJson} -> 'conversationContinuation',
-    'cancellation', ${heartbeatRuns.resultJson} -> 'cancellation',
-    'acpToolInventoryComplete', ${heartbeatRuns.resultJson} -> 'acpToolInventoryComplete',
-    'acpPendingToolCount', ${heartbeatRuns.resultJson} -> 'acpPendingToolCount'
+  case when ${heartbeatRuns.resultJson} is null then null else (
+    select coalesce(jsonb_object_agg(key, value), '{}'::jsonb)
+    from jsonb_each(jsonb_build_object(
+      'startupCancellation', ${heartbeatRuns.resultJson} -> 'startupCancellation',
+      'startupPreparationSettledAt', ${heartbeatRuns.resultJson} -> 'startupPreparationSettledAt',
+      'stopReason', ${heartbeatRuns.resultJson} -> 'stopReason',
+      'timeoutSource', ${heartbeatRuns.resultJson} -> 'timeoutSource',
+      'workspaceRestoreFailure', ${heartbeatRuns.resultJson} -> 'workspaceRestoreFailure',
+      'workspaceRestoreRecovery', ${heartbeatRuns.resultJson} -> 'workspaceRestoreRecovery',
+      'executionRecovery', case when ${heartbeatRuns.resultJson} -> 'executionRecovery' is null then null else jsonb_build_object(
+        'kind', ${heartbeatRuns.resultJson} #> '{executionRecovery,kind}',
+        'providerWorkStarted', ${heartbeatRuns.resultJson} #> '{executionRecovery,providerWorkStarted}') end,
+      'executionCancellation', ${heartbeatRuns.resultJson} -> 'executionCancellation',
+      'nativeCancellation', ${heartbeatRuns.resultJson} -> 'nativeCancellation',
+      'nativeStartupCleanup', ${heartbeatRuns.resultJson} -> 'nativeStartupCleanup',
+      'cancelledByActorType', ${heartbeatRuns.resultJson} -> 'cancelledByActorType',
+      'cancelledByUserId', ${heartbeatRuns.resultJson} -> 'cancelledByUserId',
+      'reassignmentStopRequested', ${heartbeatRuns.resultJson} -> 'reassignmentStopRequested',
+      'conversationContinuation', ${heartbeatRuns.resultJson} -> 'conversationContinuation',
+      'cancellation', ${heartbeatRuns.resultJson} -> 'cancellation',
+      'acpToolInventoryComplete', ${heartbeatRuns.resultJson} -> 'acpToolInventoryComplete',
+      'acpPendingToolCount', ${heartbeatRuns.resultJson} -> 'acpPendingToolCount'
+    ))
+    where value <> 'null'::jsonb
   ) end
 `.as("resultJson");
 

@@ -37,8 +37,8 @@ import {
   attachPaperclipSessionMetadataToSessionParams,
 } from "./workspaces.js";
 import { recordLegacyWorkspaceRestoreFailure } from "../legacy-execution-recovery.js";
-import { atlasExecutionPolicy, isAtlasT3CodeAdmission } from "../../deployment/runtime.js";
-import { assertAtlasDispatch, assertAtlasEnvironment, atlasAdmissionForAgent, pinnedAtlasT3Config, resolveAtlasT3Workspace, type AtlasT3WorkspaceSelection } from "./atlas-execution.js";
+import { isAtlasT3CodeAdmission } from "../../deployment/runtime.js";
+import { assertAtlasDispatch, assertAtlasEnvironment, atlasAdmissionForAgent, atlasSignedAdmissionConfig, pinnedAtlasT3Config, resolveAtlasT3Workspace, type AtlasT3WorkspaceSelection } from "./atlas-execution.js";
 import { isDeepStrictEqual } from "node:util";
 import { configuredEnvironmentProjection } from "../../vendor/paperclip-runner/index.js";
 import { observabilitySecretValues } from "@paperclipai/adapter-utils/agent-observability";
@@ -1004,18 +1004,22 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
         }
         assertAtlasDispatch(atlas, executionTarget, dispatchConfig, executionWorkspace.cwd);
       };
-      const pinnedM3 = atlas?.adapterType === "t3code_local";
+      const daemonBinding = atlas && isAtlasT3CodeAdmission(atlas) ? atlas : null;
+      const signedAdmissionConfig = daemonBinding ? atlasSignedAdmissionConfig(daemonBinding) : null;
+      let stopReceipt: Record<string, unknown> | undefined;
       let stopHoldArmed = false;
       const persistM3StopState = async (verified: boolean) => {
         if (!environmentLeaseId) throw new Error("Atlas M3 stop verification requires an active lease");
         const [updated] = await db.update(environmentLeases).set({
           metadata: sql`${environmentLeases.metadata} || ${JSON.stringify({
             stopVerificationRequired: true, stopVerified: verified,
+            ...(stopReceipt ? { atlasM3StopReceipt: stopReceipt } : {}),
           })}::jsonb`,
         }).where(and(eq(environmentLeases.id, environmentLeaseId), eq(environmentLeases.heartbeatRunId, run.id),
           eq(environmentLeases.status, "active"), sql`${environmentLeases.metadata}->'atlasM3' = 'true'::jsonb`))
           .returning({ id: environmentLeases.id });
         if (!updated) throw new Error("Atlas M3 lease changed during stop verification");
+        stopHoldArmed = !verified;
       };
       const guardedDispatch =
         await dispatchWithTiming(
@@ -1030,9 +1034,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               agent,
               runtime: runtimeForAdapter,
               executionAffinity,
-              config: pinnedM3
-                ? { ...dispatchConfig, admissionPrivateKeyFile: atlasExecutionPolicy()?.m3AdmissionPrivateKeyFile }
-                : dispatchConfig,
+              config: signedAdmissionConfig ? { ...dispatchConfig, ...signedAdmissionConfig } : dispatchConfig,
               context: adapterContext,
               executionContinuation: executionContinuation ?? null,
               runtimeCommandSpec:
@@ -1050,11 +1052,20 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               runtimeMcp,
               runtimeTools,
               onLog,
-              onMeta: pinnedM3 ? async (meta) => {
-                await onAdapterMeta?.(meta);
+              onMeta: daemonBinding ? async (meta) => {
+                stopReceipt = {
+                  command: daemonBinding.command, baseDir: daemonBinding.baseDir,
+                  product: signedAdmissionConfig!.product,
+                  executable: meta.admissionExecutable,
+                  lookup: meta.admissionLookup,
+                };
                 await persistM3StopState(false);
-                stopHoldArmed = true;
+                await onAdapterMeta?.(meta);
               } : onAdapterMeta,
+              onAdmissionReceipt: daemonBinding ? async ({ threadId, admittedRunId }) => {
+                stopReceipt = { ...stopReceipt, threadId, runId: admittedRunId };
+                await persistM3StopState(false);
+              } : undefined,
               onEvent: onAdapterEvent,
               onUsage: usageRecorder ? async receipt => { await usageRecorder.capture(receipt); } : undefined,
               onExecutionPhase: executionControl.phases.enter,
@@ -1135,16 +1146,11 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
         // The adapter explicitly proved no provider work was launched.
         await persistM3StopState(true);
       }
-      if (stopHoldArmed && atlas && isAtlasT3CodeAdmission(atlas) &&
+      if (stopHoldArmed && daemonBinding && signedAdmissionConfig?.product !== "canicode" &&
           (adapterResult.errorCode === "t3code_stop_unverified" || adapterResult.errorCode === "t3code_needs_input")) {
-        const { threadId, runId: daemonRunId } = adapterResult.resultJson ?? {};
-        await db.update(environmentLeases).set({
-          metadata: sql`${environmentLeases.metadata} || ${JSON.stringify({ atlasM3StopReceipt: {
-            threadId: readNonEmptyString(threadId), runId: readNonEmptyString(daemonRunId),
-            command: atlas.command, baseDir: atlas.baseDir,
-          } })}::jsonb`,
-        }).where(and(eq(environmentLeases.id, environmentLeaseId!), eq(environmentLeases.heartbeatRunId, run.id),
-          eq(environmentLeases.status, "active"), sql`${environmentLeases.metadata}->'stopVerified' = 'false'::jsonb`));
+        const { threadId, runId, admittedRunId } = adapterResult.resultJson ?? {};
+        stopReceipt = { ...stopReceipt, threadId: readNonEmptyString(threadId), runId: readNonEmptyString(admittedRunId ?? runId) };
+        await persistM3StopState(false);
       }
     }
     adapterResult = identityRedactor.redact(adapterResult);

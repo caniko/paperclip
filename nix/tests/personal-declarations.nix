@@ -197,6 +197,7 @@
       && controller.services.paperclip.manifest == manifest
       && controller.services.paperclip.credentialFiles == {gateway = "/run/user/1000/paperclip/gateway";}
       && controller.services.paperclip.authSecretFile == "/home/operator/.local/share/paperclip/credentials/auth";
+    atlasAdmissionKeys = import ./atlas-admission-keys.nix {inherit lib;};
     oidcAndOperatorKeys =
       assertionsPass oidcController
       && evaluates oidcController.xdg.configFile."paperclip/work/deployment.json".source.drvPath;

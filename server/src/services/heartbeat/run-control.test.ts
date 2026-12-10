@@ -17,6 +17,7 @@ import { terminateLocalService } from "../local-service-supervisor.js";
 import { publishLiveEvent } from "../live-events.js";
 import { createHeartbeatRunState } from "./run-state.js";
 import { createHeartbeatRunControl } from "./run-control.js";
+import { cancelNativeSession } from "../native-runtime/index.js";
 import { createScheduledRetryCancellationRecovery } from "./scheduled-retry-cancellation.js";
 import { preserveCancelledNativeWorkspaces } from "../native-runtime/native-failed-workspace-recovery.js";
 import { createPostgresRunDispatchAdapter } from "../../modules/run-dispatch/adapters/postgres.js";
@@ -34,6 +35,10 @@ import { LEASE_RELEASE_FAST_ATTEMPTS, LEASE_RELEASE_SLOW_RETRY_MS } from "../env
 import { agentExecutionStopBlocker } from "../agent-execution-stop.js";
 
 vi.mock("../live-events.js", () => ({ publishLiveEvent: vi.fn() }));
+vi.mock("../native-runtime/index.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../native-runtime/index.js")>();
+  return { ...actual, cancelNativeSession: vi.fn(actual.cancelNativeSession) };
+});
 vi.mock("../acknowledged-native-stop.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../acknowledged-native-stop.js")>();
   return { ...actual, acknowledgedNativeApiStopExecutionHasStopped: vi.fn(actual.acknowledgedNativeApiStopExecutionHasStopped) };
@@ -1158,6 +1163,61 @@ describe.skipIf(!runControlPostgresSupport.supported)("heartbeat run-control dat
     expect(await createHeartbeatRunControl(db, deps).cancelInvocationsForAgentsInternal([agent.id, "", agent.id], "pause")).toEqual({ agentIds: [agent.id], runsCancelled: 0, wakeupsCancelled: 2 });
     const persisted = await db.select().from(agentWakeupRequests);
     expect(wakes.map(wake => persisted.find(row => row.id === wake.id)?.status)).toEqual(["cancelled", "cancelled", "claimed", "queued", "queued"]);
+  });
+
+  it("preserves post-dispatch nativeCancellation ACK when resultJson exceeds presentation projection limit", async () => {
+    const { company, agent } = await fixture();
+    const [issue] = await db.insert(issues).values({ companyId: company.id, title: "Oversized native cancel", assigneeAgentId: agent.id }).returning();
+    const runId = randomUUID();
+    const intentAuditId = randomUUID();
+    const pendingIntent = {
+      schema: "paperclip.native-cancellation.v1",
+      runId,
+      companyId: company.id,
+      issueId: issue.id,
+      scope: "run",
+      reasonCode: "cancellation_run_only",
+      dispatchState: "pending",
+      dispatched: false,
+      intentAuditId,
+    };
+    const ack = {
+      ...pendingIntent,
+      dispatchState: "acknowledged",
+      dispatched: true,
+      acknowledgementAuditId: randomUUID(),
+    };
+    await db.insert(heartbeatRuns).values({
+      id: runId,
+      companyId: company.id,
+      agentId: agent.id,
+      nativeIssueId: issue.id,
+      runtimeMode: "native",
+      status: "running",
+      resultJson: { startupCancellation: { budgetEnforcement: { scopeType: "agent", scopeId: agent.id } } },
+    });
+    const deps = callbacks(db);
+    // Absent keys must not be fabricated as explicit nulls in execution-evidence reads.
+    expect(Object.hasOwn((await deps.getRun(runId, { includeExecutionEvidence: true }))?.resultJson ?? {}, "nativeCancellation")).toBe(false);
+    // Store an incompressible >64 KiB payload + pre-dispatch pending intent so ordinary getRun truncates.
+    await db.update(heartbeatRuns).set({
+      resultJson: sql`${heartbeatRuns.resultJson} || jsonb_build_object(
+        'nativeCancellation', ${JSON.stringify(pendingIntent)}::jsonb,
+        'providerOutput', (select string_agg(md5(i::text), '') from generate_series(1, 6000) as i)
+      )`,
+    }).where(eq(heartbeatRuns.id, runId));
+    expect((await deps.getRun(runId))?.resultJson).toMatchObject({ truncated: true });
+    vi.mocked(cancelNativeSession).mockImplementationOnce(async () => {
+      await db.update(heartbeatRuns).set({
+        resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({ nativeCancellation: ack })}::jsonb`,
+      }).where(eq(heartbeatRuns.id, runId));
+      return { decision: { status: "acknowledged" } as never, auditId: ack.acknowledgementAuditId } as never;
+    });
+    const control = createHeartbeatRunControl(db, deps);
+    await control.cancelBudgetScopeWork({ companyId: company.id, scopeType: "agent", scopeId: agent.id });
+    const [stored] = await db.select({ status: heartbeatRuns.status, resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    expect(stored?.status).toBe("cancelled");
+    expect(stored?.resultJson?.nativeCancellation).toEqual(ack);
   });
 
 });
