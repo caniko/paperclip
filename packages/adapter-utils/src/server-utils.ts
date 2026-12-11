@@ -5062,6 +5062,14 @@ export async function runChildProcess(
           return noPid && (errno === "ENOENT" || errno === "EACCES" || errno === "ENOTDIR")
             ? new ChildProcessDidNotStartError(msg, { cause: err }) : new Error(msg);
         };
+        const runTargetCleanup = () => {
+          if (!target.cleanup) return Promise.resolve();
+          return Promise.resolve()
+            .then(() => target.cleanup?.())
+            .catch((err) => {
+              onLogError(err, runId, "failed to clean up child process target");
+            });
+        };
         let child: ChildProcessWithEvents;
         try {
           child = spawn(target.command, target.args, {
@@ -5072,7 +5080,7 @@ export async function runChildProcess(
             stdio: [processStdin != null ? "pipe" : "ignore", "pipe", "pipe"],
           }) as ChildProcessWithEvents;
         } catch (error) {
-          void target.cleanup?.();
+          void runTargetCleanup();
           throw error instanceof Error ? spawnError(error, true) : error;
         }
         const startedAt = new Date().toISOString();
@@ -5080,14 +5088,35 @@ export async function runChildProcess(
 
         const running = { child, graceSec: opts.graceSec, processGroupId };
         runningProcesses.set(runId, running);
+        let closed = false;
         let abortKillTimer: NodeJS.Timeout | undefined;
+        let timeout: NodeJS.Timeout | null = null;
+        let timeoutKillTimer: NodeJS.Timeout | undefined;
         const abortChild = () => {
+          if (closed) return;
           signalRunningProcess(running, "SIGTERM");
-          abortKillTimer = setTimeout(() => signalRunningProcess(running, "SIGKILL"), Math.max(1, opts.graceSec) * 1000);
+          abortKillTimer = setTimeout(() => {
+            abortKillTimer = undefined;
+            if (closed) return;
+            signalRunningProcess(running, "SIGKILL");
+          }, Math.max(1, opts.graceSec) * 1000);
         };
         const clearAbort = () => {
           opts.signal?.removeEventListener("abort", abortChild);
-          clearTimeout(abortKillTimer);
+          if (abortKillTimer) {
+            clearTimeout(abortKillTimer);
+            abortKillTimer = undefined;
+          }
+        };
+        const clearTimeoutTimers = () => {
+          if (timeout) {
+            clearTimeout(timeout);
+            timeout = null;
+          }
+          if (timeoutKillTimer) {
+            clearTimeout(timeoutKillTimer);
+            timeoutKillTimer = undefined;
+          }
         };
         if (opts.signal?.aborted) abortChild();
         else opts.signal?.addEventListener("abort", abortChild, { once: true });
@@ -5127,7 +5156,7 @@ export async function runChildProcess(
 
         const maybeArmTerminalResultCleanup = () => {
           const terminalCleanup = opts.terminalResultCleanup;
-          if (!terminalCleanup || terminalCleanupStarted || timedOut) return;
+          if (!terminalCleanup || terminalCleanupStarted || timedOut || closed) return;
           if (!terminalResultSeen) {
             const stdoutStart = Math.max(
               0,
@@ -5183,14 +5212,17 @@ export async function runChildProcess(
           }, graceMs);
         };
 
-        const timeout =
+        timeout =
           opts.timeoutSec > 0
             ? setTimeout(() => {
+                if (closed) return;
                 timedOut = true;
                 clearTerminalCleanupTimers();
                 signalRunningProcess({ child, processGroupId }, "SIGTERM");
-                setTimeout(
+                timeoutKillTimer = setTimeout(
                   () => {
+                    timeoutKillTimer = undefined;
+                    if (closed) return;
                     signalRunningProcess({ child, processGroupId }, "SIGKILL");
                   },
                   Math.max(1, opts.graceSec) * 1000,
@@ -5292,11 +5324,12 @@ export async function runChildProcess(
         }
 
         child.on("error", (err: Error) => {
+          closed = true;
           clearAbort();
-          if (timeout) clearTimeout(timeout);
+          clearTimeoutTimers();
           clearTerminalCleanupTimers();
           runningProcesses.delete(runId);
-          void target.cleanup?.();
+          void runTargetCleanup();
           reject(spawnError(err, child.pid === undefined));
         });
 
@@ -5307,15 +5340,14 @@ export async function runChildProcess(
         child.on(
           "close",
           (code: number | null, signal: NodeJS.Signals | null) => {
+            closed = true;
             clearAbort();
-            if (timeout) clearTimeout(timeout);
+            clearTimeoutTimers();
             clearTerminalCleanupTimers();
             runningProcesses.delete(runId);
             void logChain.finally(() => {
-              void Promise.resolve()
-                .then(() => target.cleanup?.())
-                .finally(() => {
-                  resolve({
+              void runTargetCleanup().finally(() => {
+                resolve({
                     exitCode: code,
                     signal,
                     timedOut,

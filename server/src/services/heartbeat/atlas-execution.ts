@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, realpathSync } from "node:fs";
+import { constants as fsConstants, existsSync, realpathSync } from "node:fs";
 import fs from "node:fs/promises";
 import { hostname } from "node:os";
 import path from "node:path";
@@ -92,10 +92,154 @@ export interface AtlasT3WorkspaceSelection {
   cwd: string;
   checkoutKey: string;
   strategy: "git_worktree" | "project_primary";
+  taskDirectory?: boolean;
   worktreeParentDir: string | null;
   gitOwnerRoot: string | null;
   baseRef: string | null;
   branchTemplate: string | null;
+}
+
+const SAFE_TASK_DIR_SEGMENT = /^[a-zA-Z0-9_-]+$/;
+
+async function isInsideGitCheckout(canonicalDir: string): Promise<boolean> {
+  // Reject any ancestor containing a `.git` entry (even a broken gitfile or symlink)
+  // before trusting `git rev-parse` returning "not a git repository".
+  let cursor = canonicalDir;
+  for (;;) {
+    try {
+      await fs.lstat(path.join(cursor, ".git"));
+      return true;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== "ENOENT" && code !== "ENOTDIR") {
+        return true;
+      }
+    }
+    const parent = path.dirname(cursor);
+    if (parent === cursor) break;
+    cursor = parent;
+  }
+  try {
+    const git = sanitizedWorkspaceGit(["rev-parse", "--show-toplevel"], { ...process.env, LC_ALL: "C" });
+    const { stdout } = await execFileAsync("git", git.args, { cwd: canonicalDir, env: git.env, timeout: 30_000 });
+    return Boolean(stdout.trim());
+  } catch (error) {
+    const failure = error as NodeJS.ErrnoException & { stderr?: string };
+    // Only "not a git repository" proves the path is outside Git.
+    if (failure.stderr?.startsWith("fatal: not a git repository")) {
+      return false;
+    }
+    return true;
+  }
+}
+
+function assertPrivateOwnedDirectory(stat: Awaited<ReturnType<typeof fs.lstat>>, label: string) {
+  if (stat.isSymbolicLink() || !stat.isDirectory()) {
+    throw forbidden(`${label} contains a symlink or non-directory component`);
+  }
+  const expectedUid = typeof process.getuid === "function" ? process.getuid() : null;
+  if (expectedUid !== null && stat.uid !== expectedUid) {
+    throw forbidden(`${label} is not owned by the controller user`);
+  }
+  if ((Number(stat.mode) & 0o777) !== 0o700) {
+    throw forbidden(`${label} must have private (0700) permissions`);
+  }
+}
+
+function assertControllerOwnedNonWritableRoot(stat: Awaited<ReturnType<typeof fs.lstat>>, label: string) {
+  if (stat.isSymbolicLink() || !stat.isDirectory()) {
+    throw forbidden(`${label} contains a symlink or non-directory component`);
+  }
+  const expectedUid = typeof process.getuid === "function" ? process.getuid() : null;
+  if (expectedUid !== null && stat.uid !== expectedUid) {
+    throw forbidden(`${label} is not owned by the controller user`);
+  }
+  if ((Number(stat.mode) & 0o022) !== 0) {
+    throw forbidden(`${label} must not be group- or world-writable`);
+  }
+}
+
+async function resolveAtlasTaskDirectoryPath(
+  binding: AtlasT3CodeAdmission,
+  canonicalRoot: string,
+  issueId: string,
+): Promise<string> {
+  if (!SAFE_TASK_DIR_SEGMENT.test(binding.companyId) || !SAFE_TASK_DIR_SEGMENT.test(issueId)) {
+    throw forbidden("Atlas isolated task directory requires valid company and issue identifiers");
+  }
+  const root = requireAtlasT3Workspace(binding, canonicalRoot);
+  assertControllerOwnedNonWritableRoot(await fs.lstat(root), "Atlas isolated task directory root");
+  if (await isInsideGitCheckout(root)) {
+    throw forbidden("Atlas isolated task directories cannot be placed inside a Git repository checkout");
+  }
+  let current = root;
+  for (const segment of ["isolated-tasks", binding.companyId, issueId]) {
+    current = path.join(current, segment);
+    try {
+      const stat = await fs.lstat(current);
+      assertPrivateOwnedDirectory(stat, "Atlas isolated task directory");
+      if (await isInsideGitCheckout(current)) {
+        throw forbidden("Atlas isolated task directories cannot be placed inside a Git repository checkout");
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") break;
+      throw error;
+    }
+  }
+  return path.join(root, "isolated-tasks", binding.companyId, issueId);
+}
+
+export async function materializeAtlasTaskDirectory(
+  binding: AtlasT3CodeAdmission,
+  canonicalRoot: string,
+  issueId: string,
+): Promise<string> {
+  const target = await resolveAtlasTaskDirectoryPath(binding, canonicalRoot, issueId);
+  const root = requireAtlasT3Workspace(binding, canonicalRoot);
+  const dirOpenFlags = fsConstants.O_RDONLY | fsConstants.O_DIRECTORY | fsConstants.O_NOFOLLOW;
+  let parentHandle = await fs.open(root, dirOpenFlags);
+  try {
+    assertControllerOwnedNonWritableRoot(await parentHandle.stat(), "Atlas isolated task directory root");
+    let current = root;
+    for (const segment of ["isolated-tasks", binding.companyId, issueId]) {
+      // On Linux, bind mkdir and open directly to the already-opened verified parent directory
+      // descriptor (/proc/self/fd/<fd>) so a concurrent rename/symlink swap on an ancestor
+      // cannot direct creation outside the controller-allowed root.
+      const basePath = process.platform === "linux" ? `/proc/self/fd/${parentHandle.fd}` : current;
+      if (process.platform !== "linux") {
+        if (await fs.realpath(current) !== current || requireAtlasT3Workspace(binding, current) !== current) {
+          throw forbidden("Atlas isolated task directory parent escaped its controller-allowed root");
+        }
+      }
+      const nextRelative = path.join(basePath, segment);
+      await fs.mkdir(nextRelative, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== "EEXIST") throw error;
+      });
+      const childHandle = await fs.open(nextRelative, dirOpenFlags);
+      try {
+        assertPrivateOwnedDirectory(await childHandle.stat(), "Atlas isolated task directory");
+      } catch (error) {
+        await childHandle.close();
+        throw error;
+      }
+      await parentHandle.close();
+      parentHandle = childHandle;
+      current = path.join(current, segment);
+      if (await isInsideGitCheckout(current)) {
+        throw forbidden("Atlas isolated task directories cannot be placed inside a Git repository checkout");
+      }
+    }
+  } finally {
+    await parentHandle.close().catch(() => undefined);
+  }
+  const canonical = requireAtlasT3Workspace(binding, target);
+  if (canonical !== target) {
+    throw forbidden("Atlas isolated task directory escaped its controller-allowed root");
+  }
+  if (await isInsideGitCheckout(canonical)) {
+    throw forbidden("Atlas isolated task directories cannot be placed inside a Git repository checkout");
+  }
+  return canonical;
 }
 
 async function atlasM3FreshWorktreeDestination(
@@ -206,8 +350,9 @@ export async function resolveAtlasT3Workspace(
     }
   }
   const projectId = worktree?.projectId ?? issue?.projectId ?? null;
+  const taskDirectory = !worktree && !issue?.projectWorkspaceId && issue?.intent?.selection?.kind === "task_directory";
   const sourceId = worktree?.projectWorkspaceId ?? issue?.projectWorkspaceId ??
-    (projectId ? await resolveProjectDefaultWorkspaceId(db, { companyId: binding.companyId, projectId }) : null);
+    (projectId && !taskDirectory ? await resolveProjectDefaultWorkspaceId(db, { companyId: binding.companyId, projectId }) : null);
   const [source] = sourceId ? await db.select().from(projectWorkspaces).where(and(
     eq(projectWorkspaces.companyId, binding.companyId), eq(projectWorkspaces.id, sourceId),
   )).limit(1) : [];
@@ -217,13 +362,19 @@ export async function resolveAtlasT3Workspace(
   }
   if (source && !source.cwd) throw forbidden("Atlas M3 project workspace directory is unavailable");
   const canonicalSourcePath = requireAtlasT3Workspace(binding, source?.cwd ?? binding.allowedWorkspaceRoots[0]!);
-  const cwd = worktree ? requireAtlasT3Workspace(binding, worktree.cwd ?? "") : canonicalSourcePath;
+  const taskDirPath = taskDirectory && issueId
+    ? await resolveAtlasTaskDirectoryPath(binding, canonicalSourcePath, issueId)
+    : null;
+  const cwd = worktree ? requireAtlasT3Workspace(binding, worktree.cwd ?? "") : taskDirPath ?? canonicalSourcePath;
   const resolvedProjectId = source?.projectId ?? projectId;
   const [project] = resolvedProjectId ? await db.select({ policy: projects.executionWorkspacePolicy })
     .from(projects).where(and(eq(projects.id, resolvedProjectId), eq(projects.companyId, binding.companyId))) : [];
   const rawPolicy = parseObject(project?.policy);
   const rawStrategy = parseObject(rawPolicy.workspaceStrategy);
   const storedPolicy = parseProjectExecutionWorkspacePolicy(rawPolicy);
+  if (taskDirectory && storedPolicy?.enabled === true && storedPolicy.defaultMode === "isolated_workspace") {
+    throw forbidden("Atlas task-directory intake cannot override the project's explicit isolated workspace policy");
+  }
   if (rawPolicy.storageProviderPluginId != null || rawPolicy.environmentId != null ||
       (rawStrategy.type != null && rawStrategy.type !== "git_worktree" && rawStrategy.type !== "project_primary") ||
       Object.entries(rawStrategy).some(([key, value]) => value != null &&
@@ -247,7 +398,7 @@ export async function resolveAtlasT3Workspace(
   const mode = selected?.kind === "configured_source" && (!issueSettings?.mode || issueSettings.mode === "inherit")
     ? selected.mode === "managed_isolated" ? "isolated_workspace" : "shared_workspace"
     : effectiveMode;
-  const strategy = worktree || mode === "isolated_workspace" ? "git_worktree" : "project_primary";
+  const strategy = worktree || (!taskDirectory && mode === "isolated_workspace") ? "git_worktree" : "project_primary";
   if (strategy === "git_worktree" && !source?.cwd) throw forbidden("Atlas M3 project workspace directory is unavailable");
   const gitOwnerRoot = strategy === "git_worktree" ? await resolveGitOwnerRepoRoot(canonicalSourcePath, true) : null;
   if (worktree && gitOwnerRoot) await assertAtlasLinkedWorktree(cwd, gitOwnerRoot);
@@ -260,8 +411,9 @@ export async function resolveAtlasT3Workspace(
   return {
     identity: {
       issue, projectId: resolvedProjectId, projectWorkspaceId: source?.id ?? null,
-      canonicalSourcePath, cwd, checkoutKey: await atlasM3CheckoutKey(cwd), strategy, worktreeParentDir,
-      gitOwnerRoot, baseRef: baseRef ?? source?.repoRef ?? null, branchTemplate: branchTemplate ?? null,
+      canonicalSourcePath, cwd, checkoutKey: taskDirPath ?? await atlasM3CheckoutKey(cwd), strategy,
+      ...(taskDirectory ? { taskDirectory: true } : {}),
+      worktreeParentDir, gitOwnerRoot, baseRef: baseRef ?? source?.repoRef ?? null, branchTemplate: branchTemplate ?? null,
     },
     issueRef: selectedIssue?.issueRef ?? null,
     worktree, repoUrl: worktree?.repoUrl ?? source?.repoUrl ?? null,

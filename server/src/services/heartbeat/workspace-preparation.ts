@@ -120,7 +120,7 @@ export class RetryWorkspaceRefused extends Error {}
 import { buildEnvironmentLeaseContext } from "../environment-runtime.js";
 import { isAtlasT3CodeAdmission } from "../../deployment/runtime.js";
 import { AtlasM3CheckoutBusyError, environmentService } from "../environments.js";
-import { atlasAdmissionForAgent, assertAtlasEnvironment, assertAtlasLinkedWorktree, assertAtlasWorktreePaths, atlasM3CheckoutKey, prepareAtlasScratch, prepareAtlasT3Target, resolveAtlasT3Workspace, type acquireAtlasExecution, type AtlasT3WorkspaceSelection } from "./atlas-execution.js";
+import { atlasAdmissionForAgent, assertAtlasEnvironment, assertAtlasLinkedWorktree, assertAtlasWorktreePaths, atlasM3CheckoutKey, materializeAtlasTaskDirectory, prepareAtlasScratch, prepareAtlasT3Target, resolveAtlasT3Workspace, type acquireAtlasExecution, type AtlasT3WorkspaceSelection } from "./atlas-execution.js";
 import { isDeepStrictEqual } from "node:util";
 
 export interface HeartbeatWorkspacePreparationInput {
@@ -267,8 +267,14 @@ export async function prepareHeartbeatWorkspace(db: Db, input: HeartbeatWorkspac
         },
       })
       : null;
+    const materializedTaskDir = local && identity?.taskDirectory && input.task.issueId
+      ? await materializeAtlasTaskDirectory(binding, identity.canonicalSourcePath, input.task.issueId)
+      : null;
+    if (materializedTaskDir && materializedTaskDir !== identity!.cwd) {
+      throw new Error("Atlas isolated task directory changed during preparation");
+    }
     const executionTarget = local
-      ? prepareAtlasT3Target(binding, realized?.cwd ?? identity!.cwd, acquired.lease.id)
+      ? prepareAtlasT3Target(binding, materializedTaskDir ?? realized?.cwd ?? identity!.cwd, acquired.lease.id)
       : { ...await prepareAtlasScratch(binding), leaseId: acquired.lease.id };
     const cwd = executionTarget.kind === "local"
       ? executionTarget.workspaceRealization.authoritativeRoot
@@ -305,7 +311,7 @@ export async function prepareHeartbeatWorkspace(db: Db, input: HeartbeatWorkspac
       persistedAtlasWorkspace = bound.workspace;
     }
     const resolvedWorkspace: ResolvedWorkspaceForRun = {
-      cwd, source: worktree ? "task_session" : workspace?.identity.projectWorkspaceId ? "project_primary" : "agent_home",
+      cwd, source: worktree || identity?.taskDirectory ? "task_session" : workspace?.identity.projectWorkspaceId ? "project_primary" : "agent_home",
       projectId: workspace?.identity.projectId ?? null, workspaceId: workspace?.identity.projectWorkspaceId ?? null,
       repoUrl: workspace?.repoUrl ?? null, repoRef: workspace?.repoRef ?? null,
       warnings: [], baseCwdFallback: false, materializationFailures: [], workspaceHints: [],
@@ -322,7 +328,7 @@ export async function prepareHeartbeatWorkspace(db: Db, input: HeartbeatWorkspac
       };
     const workspaceRealization = local ? { driver: "local" } : { driver: "ssh", workspaceClass: binding.workspaceClass };
     const latestWorkspaceConfigMetadata = buildEffectiveRunWorkspaceConfigMetadata({
-      mode: strategyType === "git_worktree" || !local ? "isolated_workspace" : workspaceId ? "shared_workspace" : "agent_default",
+      mode: strategyType === "git_worktree" || identity?.taskDirectory || !local ? "isolated_workspace" : workspaceId ? "shared_workspace" : "agent_default",
       projectId, projectWorkspaceId: workspaceId, strategyType,
       workspaceStrategy: null, repoUrl, repoRef, configSnapshot: input.config.configSnapshot,
       environment: { selectedEnvironmentId: binding.environmentId, driver: acquired.environment.driver }, realization: workspaceRealization,

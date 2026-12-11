@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdtemp, mkdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdtemp, mkdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { agents, companies, createDb, deploymentResources, environments, environmentLeases, executionWorkspaces, heartbeatRuns, issues, projects, projectWorkspaces, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, type Db } from "@paperclipai/db";
@@ -12,7 +12,7 @@ import { AtlasM3CheckoutBusyError, EnvironmentCapacityExhaustedError, environmen
 import { executionWorkspaceService } from "../execution-workspaces.js";
 import { instanceSettingsService } from "../instance-settings.js";
 import { resolveSshAuthenticationBeforeRouting, selectHeartbeatEnvironment, selectHeartbeatOverflowEnvironmentId, type HeartbeatEnvironmentSelectionInput } from "./environment-selection.js";
-import { acquireAtlasExecution, assertAtlasDispatch, assertAtlasEnvironment, atlasAdmissionForAgent, pinnedAtlasT3Config, prepareAtlasScratch, prepareAtlasT3Target, resolveAtlasT3Workspace } from "./atlas-execution.js";
+import { acquireAtlasExecution, assertAtlasDispatch, assertAtlasEnvironment, atlasAdmissionForAgent, materializeAtlasTaskDirectory, pinnedAtlasT3Config, prepareAtlasScratch, prepareAtlasT3Target, resolveAtlasT3Workspace } from "./atlas-execution.js";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import { atlasExecutionPolicy, type AtlasAdmission } from "../../deployment/runtime.js";
 import type { Environment, EnvironmentLease } from "@paperclipai/shared";
@@ -398,6 +398,171 @@ describe.skipIf(!support.supported)("heartbeat environment selection boundary", 
       vi.mocked(atlasExecutionPolicy).mockReturnValue(null);
     }
   });
+
+  it("rejects Atlas task_directory inside a Git checkout or with non-0700 prefix permissions", async () => {
+    const tmpHome = await mkdtemp(join(tmpdir(), "paperclip-atlas-taskdir-"));
+    const gitRoot = join(tmpHome, "git-repo");
+    const nestedInGit = join(gitRoot, "sub");
+    const cleanRoot = join(tmpHome, "clean-ops");
+    const companyId = randomUUID();
+    const issueId = randomUUID();
+    try {
+      await mkdir(nestedInGit, { recursive: true });
+      await mkdir(cleanRoot, { recursive: true, mode: 0o700 });
+      execFileSync("git", ["init", "-q", "--initial-branch=main", gitRoot], {
+        env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_SYSTEM: "/dev/null" },
+      });
+      const bindingFor = (root: string) => ({
+        companyId,
+        agentId: randomUUID(),
+        environmentId: randomUUID(),
+        adapterType: "t3code_local" as const,
+        product: "canicode" as const,
+        command: "/fixture/bin/canicode",
+        baseDir: join(tmpHome, "canicode"),
+        provider: "codex",
+        model: "vendor/model",
+        allowedWorkspaceRoots: [root],
+      });
+      const canonicalGitSub = await realpath(nestedInGit);
+      await expect(materializeAtlasTaskDirectory(bindingFor(canonicalGitSub), canonicalGitSub, issueId))
+        .rejects.toThrow("cannot be placed inside a Git repository checkout");
+
+      const canonicalClean = await realpath(cleanRoot);
+      const badPrefix = join(canonicalClean, "isolated-tasks");
+      await mkdir(badPrefix, { mode: 0o755 });
+      await chmod(badPrefix, 0o755);
+      await expect(materializeAtlasTaskDirectory(bindingFor(canonicalClean), canonicalClean, issueId))
+        .rejects.toThrow("must have private (0700) permissions");
+
+      await chmod(badPrefix, 0o500);
+      await expect(materializeAtlasTaskDirectory(bindingFor(canonicalClean), canonicalClean, issueId))
+        .rejects.toThrow("must have private (0700) permissions");
+
+      await chmod(badPrefix, 0o700);
+      const nestedGitCompany = join(badPrefix, companyId);
+      await mkdir(nestedGitCompany, { mode: 0o700 });
+      execFileSync("git", ["init", "-q", "--initial-branch=main", nestedGitCompany], {
+        env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_SYSTEM: "/dev/null" },
+      });
+      await expect(materializeAtlasTaskDirectory(bindingFor(canonicalClean), canonicalClean, issueId))
+        .rejects.toThrow("cannot be placed inside a Git repository checkout");
+      await rm(nestedGitCompany, { recursive: true, force: true });
+
+      const materialized = await materializeAtlasTaskDirectory(bindingFor(canonicalClean), canonicalClean, issueId);
+      expect(materialized).toBe(join(canonicalClean, "isolated-tasks", companyId, issueId));
+      expect((await lstat(materialized)).mode & 0o777).toBe(0o700);
+    } finally {
+      await rm(tmpHome, { recursive: true, force: true });
+    }
+  });
+
+  it.each(["intake", "intake shared_workspace", "intake with project default", "disabled project isolation", "explicit project isolation",
+    "operator_cwd", "projectWorkspaceId", "worktree", "isolated"] as const)(
+    "admits task-directory intent only for Atlas Canicode intake (%s)", async (kind) => {
+      const { input, issue, project } = await fixture();
+      const companyId = input.agent.companyId;
+      const environment = await environmentService(db).ensureLocalEnvironment();
+      const root = await realpath(await mkdtemp(join(home, "atlas-intake-")));
+      const binding: AtlasAdmission = {
+        adapterType: "t3code_local", product: "canicode", companyId, agentId: input.agent.id, environmentId: environment.id,
+        command: "/bin/canicode", baseDir: home, provider: "codex", model: "model", allowedWorkspaceRoots: [root],
+      };
+      input.agent = { ...input.agent, adapterType: binding.adapterType, defaultEnvironmentId: environment.id,
+        adapterConfig: { command: binding.command, provider: binding.provider, model: binding.model } };
+      vi.mocked(atlasExecutionPolicy).mockReturnValue({ admissions: [binding], home, credentialFiles: {} });
+      try {
+        const workspaceSelection = { version: 1 as const, source: kind === "operator_cwd" ? "operator_cwd" as const : "explicit" as const,
+          selection: { kind: "task_directory" as const } };
+        let projectWorkspaceId: string | null = null, executionWorkspaceId: string | null = null;
+        if (kind === "intake with project default" || kind === "disabled project isolation" || kind === "explicit project isolation" ||
+            kind === "projectWorkspaceId" || kind === "isolated" || kind === "worktree") {
+          const cwd = join(root, "source");
+          await mkdir(cwd);
+          const [source] = await db.insert(projectWorkspaces).values({
+            companyId, projectId: project.id, name: "Atlas source", cwd, sourceType: "local_path", isPrimary: true,
+          }).returning();
+          if (kind === "disabled project isolation" || kind === "explicit project isolation") {
+            await db.update(projects).set({ executionWorkspacePolicy: {
+              enabled: kind === "explicit project isolation", defaultMode: "isolated_workspace",
+            } }).where(eq(projects.id, project.id));
+          }
+          if (kind === "projectWorkspaceId") projectWorkspaceId = source.id;
+          if (kind === "isolated" || kind === "worktree") {
+            const gitEnv = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_SYSTEM: "/dev/null" };
+            execFileSync("git", ["init", "-q", cwd], { env: gitEnv });
+            execFileSync("git", ["-C", cwd, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
+              "commit", "-qm", "Initial", "--allow-empty"], { env: gitEnv });
+          }
+          if (kind === "worktree") {
+            const worktreePath = join(root, "worktree");
+            execFileSync("git", ["-C", cwd, "worktree", "add", "-qb", "bound", worktreePath]);
+            const [worktree] = await db.insert(executionWorkspaces).values({ companyId, projectId: project.id,
+              projectWorkspaceId: source.id, sourceIssueId: issue.id, name: "Bound worktree", mode: "isolated_workspace",
+              strategyType: "git_worktree", providerType: "git_worktree", cwd: worktreePath }).returning();
+            executionWorkspaceId = worktree.id;
+          }
+        }
+        const executionWorkspaceSettings = kind === "isolated"
+          ? { mode: "isolated_workspace" as const }
+          : kind === "intake shared_workspace"
+            ? { mode: "shared_workspace" as const }
+            : null;
+        const [bound] = await db.update(issues).set({ workspaceSelection, projectWorkspaceId, executionWorkspaceId, executionWorkspaceSettings })
+          .where(eq(issues.id, issue.id)).returning();
+        Object.assign(input.task, { issueRef: bound, issueContext: bound, taskWorkspaceIntent: workspaceSelection,
+          hasSelectedWorkspaceSource: projectWorkspaceId !== null });
+        if (kind === "intake" || kind === "intake shared_workspace" || kind === "intake with project default" || kind === "disabled project isolation") {
+          Object.assign(input.task, { executionProjectId: null, workspaceProjectContext: null });
+          const expectedTaskDir = join(root, "isolated-tasks", companyId, issue.id);
+          await expect(selectHeartbeatEnvironment(db, input)).resolves.toMatchObject({
+            selectedEnvironmentId: environment.id,
+            effectiveExecutionWorkspaceMode: "isolated_workspace",
+            explicitTaskDirectory: true,
+            atlasWorkspace: {
+              cwd: expectedTaskDir,
+              checkoutKey: expectedTaskDir,
+              taskDirectory: true,
+              projectWorkspaceId: null,
+              strategy: "project_primary",
+            },
+          });
+          if (kind === "intake") {
+            const [otherIssue] = await db.insert(issues).values({
+              companyId,
+              title: "Second intake issue",
+              workspaceSelection,
+            }).returning();
+            await expect(selectHeartbeatEnvironment(db, {
+              ...input,
+              task: { ...input.task, issueId: otherIssue!.id, issueRef: otherIssue!, issueContext: otherIssue! },
+            })).rejects.toThrow("Task workspace run identity is unavailable");
+            const [otherRun] = await db.insert(heartbeatRuns).values({
+              companyId,
+              agentId: input.agent.id,
+              status: "running",
+              responsibleUserId: input.task.responsibleUserId === "local-board" ? null : input.task.responsibleUserId,
+              contextSnapshot: { issueId: otherIssue!.id },
+            }).returning();
+            const secondSelection = await selectHeartbeatEnvironment(db, {
+              ...input,
+              run: otherRun!,
+              task: { ...input.task, issueId: otherIssue!.id, issueRef: otherIssue!, issueContext: otherIssue! },
+            });
+            expect(secondSelection.atlasWorkspace?.cwd).toBe(join(root, "isolated-tasks", companyId, otherIssue!.id));
+            expect(secondSelection.atlasWorkspace?.cwd).not.toBe(expectedTaskDir);
+          }
+        } else if (kind === "explicit project isolation") {
+          await expect(selectHeartbeatEnvironment(db, input)).rejects.toThrow("explicit isolated workspace policy");
+        } else {
+          await expect(selectHeartbeatEnvironment(db, input)).rejects.toThrow("without execution overrides");
+        }
+      } finally {
+        vi.mocked(atlasExecutionPolicy).mockReturnValue(null);
+        await rm(root, { recursive: true, force: true });
+      }
+    },
+  );
 
   it("atomically serializes canonical aliases across distinct Atlas M3 agents with spare slots", async () => {
     const { input, issue, project } = await fixture();

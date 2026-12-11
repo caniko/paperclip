@@ -168,7 +168,8 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
     const registeredIntent = taskWorkspaceIntent?.source !== "operator_cwd" && (
       intent?.kind === "configured_source" && intent.mode === (isolated ? "managed_isolated" : "shared") &&
         intent.projectWorkspaceId === issueRef?.projectWorkspaceId ||
-      intent?.kind === "existing" && worktree && intent.workspaceId === worktree.id
+      intent?.kind === "existing" && worktree && intent.workspaceId === worktree.id ||
+      intent?.kind === "task_directory" && issueRef?.projectWorkspaceId == null && !worktree && !isolated
     );
     const mode = isolated ? "isolated_workspace" : "shared_workspace";
     const strategy = isolated ? "git_worktree" : "project_primary";
@@ -201,6 +202,9 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
       if (issueId && (worktree || issueRef?.projectWorkspaceId)) {
         await assertTaskWorkspaceExecutionAccess(db, actor, agent.companyId, { issueId,
           workspaceId: worktree?.id, projectWorkspaceId: worktree ? null : issueRef?.projectWorkspaceId });
+      } else if (issueId && atlasWorkspace?.taskDirectory && taskWorkspaceIntent?.selection.kind === "task_directory") {
+        await assertTaskWorkspaceExecutionAccess(db, actor, agent.companyId, { issueId,
+          persistedSelection: taskWorkspaceIntent.selection });
       } else if (issueId && executionProjectId && workspaceProjectContext?.hasWorkspace) {
         await assertTaskWorkspaceSourceProjectAccess(db, actor, agent.companyId, executionProjectId);
       }
@@ -235,10 +239,10 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
       requestedShouldReuseExisting: false, reusableExistingExecutionWorkspace: worktree, requestedReusableExecutionWorkspaceConfig: null,
       localEnvironment: selectedEnvironmentForConfig, resolvedInstanceSettings,
       environmentResolution: { source: "agent" as const, environmentId: atlasBinding.environmentId },
-      effectiveExecutionWorkspaceMode: !local || isolated ? "isolated_workspace" as const : "shared_workspace" as const,
+      effectiveExecutionWorkspaceMode: !local || isolated || atlasWorkspace?.taskDirectory ? "isolated_workspace" as const : "shared_workspace" as const,
       executionPolicy, selectedEnvironmentId: atlasBinding.environmentId, selectedEnvironmentForConfig,
       nativeChatWorkspaceScope: null, nativeChatExpectedCwd: null, materializeNativeChatWorktree: false,
-      explicitTaskDirectory: false, useIsolatedTaskDirectory: false,
+      explicitTaskDirectory: Boolean(atlasWorkspace?.taskDirectory), useIsolatedTaskDirectory: false,
     };
   }
   // A native run's execution input is immutable once persisted. Recovery must therefore
