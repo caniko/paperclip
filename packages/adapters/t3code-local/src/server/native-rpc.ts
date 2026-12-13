@@ -489,6 +489,19 @@ export function recoverPaperclipAdmission(ctx: NativeSessionContext, lookup: Adm
   }, deadline);
 }
 
+/** An explicit negative receipt corroborates a pre-launch refusal. RPC failure,
+ * an incomplete positive receipt and an unregistered checkout are not proof. */
+export function confirmRefusedStart(ctx: NativeSessionContext, roots: readonly string[], diagnostic: string, deadline: number) {
+  return withNativeRead(ctx, async (rpc, origin, token) => {
+    const project = await readPinnedProject(ctx, roots, origin, token);
+    if (!project || !/^Provider instance "[A-Za-z0-9._-]+" is disabled for project [A-Za-z0-9._-]+\.$/.test(diagnostic)
+        || !diagnostic.endsWith(` is disabled for project ${project.id}.`)) return false;
+    const receipt = asRecord(await rpc.request(GET_ADMISSION_RECEIPT,
+      { action: "start", requestId: ctx.runId }, remainingTimeoutMs(deadline)));
+    return receipt?.found === false && receipt.threadId === null && receipt.admittedRunId === null;
+  }, deadline);
+}
+
 export function readPaperclipAdmissionStatus(ctx: NativeSessionContext) {
   return withNativeRead(ctx, async rpc => asRecord(await rpc.request(GET_ADMISSION_STATUS, {}, RPC_OPEN_TIMEOUT_MS)));
 }

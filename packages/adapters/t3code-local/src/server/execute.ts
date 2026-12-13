@@ -102,6 +102,7 @@ function failedBeforeLaunch(proc: RunProcessResult): boolean {
 function pinnedAdmissionRejection(
   proc: RunProcessResult, provider: string, model: string, projectRef: string,
   { product, env, cwd }: { product: "canicode" | "m3" | "t3"; env: Record<string, string>; cwd: string },
+  threadId: string | null,
 ): string | null {
   if (!exitedCleanly(proc) || proc.exitCode === 0) return null;
   const stdout = proc.stdout.trim();
@@ -119,6 +120,10 @@ function pinnedAdmissionRejection(
   )) return diagnostic;
   if (canicode && proc.stdout.length === 0 &&
       diagnostic === `No T3 Code project matches '${projectRef}'. Pass a project id or a path inside a project.`) return diagnostic;
+  // Canicode checks the project's provider before creating the thread. A send
+  // can target an existing session, so it still needs the ordinary Stop proof.
+  if (canicode && !threadId && proc.exitCode === 1 && !proc.stdout &&
+      diagnostic === `Provider instance "${provider}" is disabled for project ${projectRef}.`) return diagnostic;
   switch (diagnostic) {
     case "Could not read the Paperclip admission file.":
     case "Paperclip admission must be used outside a provider's scoped MCP session.":
@@ -560,7 +565,7 @@ async function executeTurn(ctx: AdapterExecutionContext, runContext: string): Pr
         }
         const needsRecovery = !receipt.current && !result?.admittedRunId &&
           !(signal?.aborted && proc.stdinWriteAttempted === false) &&
-          !pinnedAdmissionRejection(proc, provider, model, projectRef, nativeSession);
+          !pinnedAdmissionRejection(proc, provider, model, projectRef, nativeSession, threadId);
         const stopDeadline = needsRecovery ? Date.now() + stopBudgetSec * 1000 : undefined;
         const exact = receipt.current ?? (result?.admittedRunId
           ? { threadId: result.threadId, admittedRunId: result.admittedRunId }
@@ -706,7 +711,7 @@ async function executeTurn(ctx: AdapterExecutionContext, runContext: string): Pr
     return { ...stoppedBeforeTurn(), signal: attempt.proc.signal, ...(staleThreadReplaced ? { clearSession: true } : {}) };
   }
   if (pinned && !attempt.result && !attempt.admittedRunId) {
-    const rejection = pinnedAdmissionRejection(attempt.proc, provider, model, projectRef, nativeSession);
+    const rejection = pinnedAdmissionRejection(attempt.proc, provider, model, projectRef, nativeSession, attempt.threadId);
     if (rejection) return {
       ...configError(rejection), exitCode: attempt.proc.exitCode, ...(staleThreadReplaced ? { clearSession: true } : {}),
     };

@@ -542,6 +542,7 @@ describeEmbeddedPostgres("heartbeat local environment lifecycle", () => {
     "dispatch-binding-change", "dispatch-policy-change", "override", "missing", "escape", "remote", "unverified",
     "missing-daemon-run-id", "waiting", "timeout", "cancelled", "token-refresh", "canicode-waiting", "canicode-missing-key",
     "c2-early-stop", "canicode-stop-spawn-race", "canicode-recovered-stop", "canicode-recover-lease", "canicode-recover-queued",
+    "canicode-refused-start",
     "canicode-undrained", "canicode-late-stop", "canicode-launcher-other-checkout", "canicode-launcher-disappears"] as const)(
     "dispatches the Atlas daemon only on its pinned local workspace (%s)", async (kind) => {
     const companyId = randomUUID(), agentId = randomUUID();
@@ -550,7 +551,8 @@ describeEmbeddedPostgres("heartbeat local environment lifecycle", () => {
     const earlyStop = kind === "c2-early-stop" || spawnRace;
     const recoveredStop = kind === "canicode-recovered-stop";
     const recoveryViaPromotion = kind === "canicode-recover-lease";
-    const recoverLease = recoveryViaPromotion || kind === "canicode-recover-queued";
+    const refusedStart = kind === "canicode-refused-start";
+    const recoverLease = recoveryViaPromotion || kind === "canicode-recover-queued" || refusedStart;
     const undrained = kind === "canicode-undrained";
     const lateStop = kind === "canicode-late-stop";
     const canicode = earlyStop || kind.startsWith("canicode-");
@@ -1314,6 +1316,20 @@ else {
         let held = lease!;
         if (recoverLease) {
           expect(held.metadata?.atlasM3StopReceipt).not.toHaveProperty("runId");
+          if (refusedStart) {
+            const where = eq(heartbeatRuns.id, queued!.id);
+            const rejection = { threadId: null, runId: null, status: null, timeoutFired: false,
+              stderr: 'Provider instance "old-provider" is disabled for project verified-project.\n' };
+            await db.update(heartbeatRuns).set({ exitCode: 1, signal: null,
+              finishedAt: new Date(Date.now() - 600_000), resultJson: rejection }).where(where);
+            expect(await recheckHeldAtlasM3Lease(db, held)).toBe(false);
+            expect(await recheckHeldAtlasM3Lease(db, held, undefined, { stop: true })).toBe(true);
+            expect(await environmentsSvc.getLeaseById(held.id)).toMatchObject({
+              status: "released", metadata: { stopVerified: true, atlasM3StopReceipt: { refusedBeforeLaunch: true } },
+            });
+            expect(mutations).toEqual([]);
+            return;
+          }
           receiptAvailable = true;
           const removedCheckout = join(home, "retired-checkout");
           await mkdir(removedCheckout);

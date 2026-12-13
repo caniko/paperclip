@@ -38,5 +38,5 @@ export { execute } from "./execute.js";
 export { testEnvironment } from "./test.js";
 export { parseT3RunResult } from "./parse.js";
 export { canonicalT3Workspace } from "./workspace.js";
-export { inspectPinnedThread, pinnedNativeHomeEnv, recoverPaperclipAdmission, stopNativeThread } from "./native-rpc.js";
+export { confirmRefusedStart, inspectPinnedThread, pinnedNativeHomeEnv, recoverPaperclipAdmission, stopNativeThread } from "./native-rpc.js";
 export { nativeProduct } from "./admission.js";

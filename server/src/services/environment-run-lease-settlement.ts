@@ -1,4 +1,4 @@
-import { and, eq, inArray, ne, notInArray, or, sql } from "drizzle-orm";
+import { and, eq, inArray, ne, notInArray, or, sql, type SQL } from "drizzle-orm";
 import { environmentLeases, environments, heartbeatRuns, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
 import { currentControllerBootId } from "./controller-process-identity.js";
 import { writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
@@ -12,7 +12,7 @@ import type { InProgressRecord, SettleOutcome } from "./recovery/ownership-regis
 import { isBuiltinSandboxProvider } from "./sandbox-provider-runtime.js";
 import { prepareSandboxStopAndRetain } from "./sandbox-stop-and-retain.js";
 import { atlasM3LeaseCanRelease } from "./environment-lease-release-state.js";
-import { inspectPinnedThread, nativeProduct, pinnedNativeHomeEnv, recoverPaperclipAdmission, stopNativeThread } from "@paperclipai/adapter-t3code-local/server";
+import { confirmRefusedStart, inspectPinnedThread, nativeProduct, pinnedNativeHomeEnv, recoverPaperclipAdmission, stopNativeThread } from "@paperclipai/adapter-t3code-local/server";
 import { resolveAdmissionLauncher } from "@paperclipai/adapter-t3code-local/admission";
 import { atlasExecutionPolicy, atlasLocalWritableRoots, isAtlasT3CodeAdmission } from "../deployment/runtime.js";
 import { hostname } from "node:os";
@@ -82,11 +82,41 @@ export async function recheckHeldAtlasM3Lease(
   }
   if (!native) return kept("rpc_failure");
   const deadline = options.stop && native.product === "canicode" ? Date.now() + 15_000 : undefined;
+  // Compare the lease and any historical rejection again after the daemon RPC.
+  const releaseVerified = (proof: Record<string, unknown>, rejection?: SQL) => db.transaction(async transaction => {
+    const tx = transaction as unknown as Db;
+    const [verified] = await tx.update(environmentLeases).set({
+      metadata: { ...metadata, stopVerified: true, atlasM3StopReceipt: proof },
+    }).where(and(unchanged(), rejection)).returning({ id: environmentLeases.id });
+    if (!verified) return false;
+    return await environmentService(tx).releaseLease(lease.id, "released", { cleanupStatus: "success" }) !== null;
+  });
   let exact = typeof threadId === "string" && threadId && typeof runId === "string" && runId
     ? { threadId, admittedRunId: runId } : null;
   const recoveringIdentity = exact === null;
   if (!exact && native.product === "canicode" && lookup && typeof lookup === "object") {
     const request = lookup as Record<string, unknown>;
+    // Older adapters held rejected starts as if Stop had failed. Only a Board
+    // retry may reconcile these, after the signed launch window has expired.
+    if (deadline && request.action === "start" && request.requestId === heartbeatRunId &&
+        threadId == null && runId == null && typeof metadata.atlasM3WorkspacePath === "string") {
+      const failedStart = and(
+        eq(heartbeatRuns.id, heartbeatRunId), eq(heartbeatRuns.companyId, lease.companyId),
+        eq(heartbeatRuns.status, "failed"), eq(heartbeatRuns.errorCode, "t3code_stop_unverified"),
+        eq(heartbeatRuns.exitCode, 1), sql`${heartbeatRuns.signal} is null and ${heartbeatRuns.sessionIdAfter} is null`,
+        sql`${heartbeatRuns.finishedAt} < now() - interval '5 minutes'`,
+      );
+      const [run] = await db.select({ result: heartbeatRuns.resultJson }).from(heartbeatRuns).where(failedStart);
+      const result = run?.result;
+      if (result?.threadId === null && result.runId === null && result.admittedRunId == null &&
+          result.status === null && result.timeoutFired === false && typeof result.stderr === "string" &&
+          await confirmRefusedStart({ ...native, cwd: metadata.atlasM3WorkspacePath }, writableRoots,
+            result.stderr.trim(), deadline)) {
+        return releaseVerified({ ...receipt, refusedBeforeLaunch: true },
+          sql`exists (select 1 from ${heartbeatRuns} where ${failedStart}
+            and ${heartbeatRuns.resultJson} = ${JSON.stringify(result)}::jsonb)`);
+      }
+    }
     if (typeof request.requestId === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(request.requestId)) {
       const target = request.threadId;
       const payload = request.action === "start" ? { action: "start" as const, requestId: request.requestId }
@@ -120,20 +150,7 @@ export async function recheckHeldAtlasM3Lease(
     if (!proof) return kept("rpc_failure");
     if (!proof.stopped || proof.stopFailureReason) return kept(proof.stopFailureReason ?? "active_work");
   }
-  // Compare the same lease and receipt after the RPC; do not hold row locks
-  // across a daemon call or apply proof to a different generation.
-  return db.transaction(async transaction => {
-    const tx = transaction as unknown as Db;
-    const [verified] = await tx.update(environmentLeases).set({
-      metadata: {
-        ...metadata, stopVerified: true,
-        atlasM3StopReceipt: exactReceipt,
-      },
-    })
-      .where(unchanged()).returning({ id: environmentLeases.id });
-    if (!verified) return false;
-    return await environmentService(tx).releaseLease(lease.id, "released", { cleanupStatus: "success" }) !== null;
-  });
+  return releaseVerified(exactReceipt);
 }
 
 /**

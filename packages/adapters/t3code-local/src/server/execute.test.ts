@@ -11,7 +11,7 @@ import { WebSocketServer } from "ws";
 import { execute } from "./execute.js";
 import { runningProcesses } from "@paperclipai/adapter-utils/server-utils";
 import { nativeProduct } from "./admission.js";
-import { sessionCodec } from "./index.js";
+import { confirmRefusedStart, sessionCodec } from "./index.js";
 
 function deferred() {
   let resolve!: () => void;
@@ -800,10 +800,28 @@ describe("t3code_local execute", () => {
     expect(env.frames.map(frame => frame.tag)).toEqual(["orchestration.getPaperclipRunDrainState"]);
   });
 
+  it("requires a matching checkout and an explicit negative receipt to confirm a refused start", async () => {
+    const env = await setup({}, "canicode");
+    const cwd = env.project.workspaceRoot;
+    const ctx = { command: env.command, cwd, runId: "run-1", product: "canicode",
+      env: { CANICODE_HOME: env.home, T3_FAKE_DIR: env.fakeDir } };
+    const check = (project = env.project.id) => confirmRefusedStart(ctx, [cwd],
+      `Provider instance "old-provider" is disabled for project ${project}.`, Date.now() + 5_000);
+    expect(await check("other-project")).toBe(false);
+    expect(await check()).toBe(true);
+    Object.assign(env.admissionReceipt, { found: true, threadId: "thr-1" });
+    expect(await check()).toBe(false);
+    env.admissionReceipt.admittedRunId = "r-1";
+    expect(await check()).toBe(false);
+    env.lookup.status = 503;
+    expect(await check()).toBe(false);
+  });
+
   it.each([
     "The Canicode daemon rejected the Paperclip launch admission.",
     "The running Canicode daemon does not enforce Paperclip launch admission.",
     "No T3 Code project matches 'verified-project'. Pass a project id or a path inside a project.",
+    'Provider instance "omp" is disabled for project verified-project.',
   ])("recognizes a Canicode refusal before provider work: %s", async (stderr) => {
     const env = await setup({ "thread start": [{ exit: 1, stderr }] }, "canicode");
     const cwd = env.project.workspaceRoot;
