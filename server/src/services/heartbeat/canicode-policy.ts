@@ -12,7 +12,7 @@ import { EnvironmentCapacityExhaustedError } from "../environments.js";
 const run = promisify(execFile);
 const decision = z.object({
   ready: z.boolean(), receipt: z.string().min(1), canDelegate: z.boolean(),
-  permissions: z.string(), pool: z.string(),
+  permissions: z.enum(["read_only", "scoped_edit"]), pool: z.string(),
   provider: z.string().min(1),
   task: z.object({ options: z.record(z.string(), z.string()), receipt: z.string().min(1) }).strict().optional(),
 }).strict();
@@ -45,7 +45,7 @@ export async function evaluateCanicode(
   if (!result.ready) throw new EnvironmentCapacityExhaustedError(environmentId);
   const snapshot = createHash("sha256").update(JSON.stringify([policy, binding, projectId, runId, issueId, result])).digest("hex");
   return {
-    snapshot, canDelegate: result.canDelegate,
+    snapshot, canDelegate: result.canDelegate, permissions: result.permissions,
     binding: { ...binding, provider: result.provider, ...(result.task ? { options: result.task.options } : {}) },
     taskSnapshot: result.task ? snapshot : undefined,
   };

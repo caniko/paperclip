@@ -447,6 +447,30 @@ describe("t3code_local execute", () => {
     await assertAdmission(env, { action: "start", requestId: "run-1", startedAt, selection, environmentId, options: [{ id: option, value }] });
   });
 
+  it.each(["read_only", "scoped_edit"])("signs a one-run %s sandbox without exposing the host token path", async permissions => {
+    const env = await setup({
+      "thread start": [{ stdout: result({ status: "completed", admittedRunId: "r-1" }) }],
+    }, "canicode");
+    vi.stubEnv("XDG_RUNTIME_DIR", env.home);
+    const config = { provider: "ohmypi", model: "openai-codex/gpt-6.3-astra", options: { thinking: "medium" },
+      enforcePinnedSession: true, allowedWorkspaceRoots: [env.workspace], taskSnapshot: "ab".repeat(32),
+      sandboxPermissions: permissions };
+    expect(await execute(makeContext(env, { config }))).toMatchObject({ errorCode: "t3code_config_invalid" });
+    const res = await execute(makeContext(env, { config, authToken: "fixture-per-run-token" }));
+    expect(res).toMatchObject({ errorCode: null, clearSession: true, sessionId: null });
+    const { token } = JSON.parse(await fs.readFile(path.join(env.fakeDir, "admissions.jsonl"), "utf8"));
+    const [payload, signature] = token.split(".");
+    expect(verify(null, Buffer.from(`canicode-paperclip-sandbox-v1.${payload}`), admissionKeys.publicKey,
+      Buffer.from(signature, "base64url"))).toBe(true);
+    const claim = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
+    expect(claim).toMatchObject({ action: "start", sandbox: { permissions, authId: expect.stringMatching(/^[0-9a-f-]{36}$/) } });
+    const turn = (await env.calls()).find(({ args }) => args[0] === "thread")!;
+    expect(turn.stdin).toContain("PAPERCLIP_API_KEY_FILE=/run/paperclip/token");
+    expect(turn.stdin).not.toContain(claim.sandbox.authId);
+    expect(turn.stdin).not.toContain("fixture-per-run-token");
+    await expect(fs.stat(path.join(env.home, `paperclip-t3-auth-${claim.sandbox.authId}`))).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
   it("signs a task snapshot only on a fresh Canicode start and does not publish a reusable session", async () => {
     const env = await setup({
       "thread start": [{ stdout: result({ status: "completed", admittedRunId: "r-1" }) }],

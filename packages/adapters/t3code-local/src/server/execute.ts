@@ -163,8 +163,13 @@ function shellWord(value: string) {
 export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExecutionResult> {
   if (!ctx.authToken) return executeTurn(ctx, "");
 
-  const name = `paperclip-t3-auth-${randomUUID()}`;
+  const authId = randomUUID();
+  const name = `paperclip-t3-auth-${authId}`;
   const runtimeDir = process.env.XDG_RUNTIME_DIR;
+  const scoped = ctx.config.sandboxPermissions !== undefined;
+  if (scoped && (!runtimeDir || !path.isAbsolute(runtimeDir))) {
+    return configError("Canicode sandbox requires a private runtime directory.");
+  }
   const createAuthDir = async (parent: string) => {
     const dir = path.join(parent, name);
     await fs.mkdir(dir, { mode: 0o700 });
@@ -176,7 +181,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   let active = true;
   try {
     authDir = runtimeDir && path.isAbsolute(runtimeDir)
-      ? await createAuthDir(runtimeDir).catch(() => createAuthDir(os.tmpdir()))
+      ? scoped ? await createAuthDir(runtimeDir) : await createAuthDir(runtimeDir).catch(() => createAuthDir(os.tmpdir()))
       : await createAuthDir(os.tmpdir());
     const tokenPath = path.join(authDir, "token");
     await fs.writeFile(tokenPath, ctx.authToken, { mode: 0o600, flag: "wx" });
@@ -204,19 +209,20 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     }
     const apiUrl = asString(ctx.context.paperclipApiBaseUrl, "").trim() ||
       asString(ctx.context.paperclipApiUrl, "").trim() || process.env.PAPERCLIP_API_URL || "";
+    const runTokenPath = scoped ? "/run/paperclip/token" : tokenPath;
     return await executeTurn(ctx, [
       "# Paperclip run context",
       `PAPERCLIP_API_URL=${apiUrl}`,
       `PAPERCLIP_COMPANY_ID=${ctx.agent.companyId}`,
       `PAPERCLIP_AGENT_ID=${ctx.agent.id}`,
       `PAPERCLIP_RUN_ID=${ctx.runId}`,
-      `PAPERCLIP_API_KEY_FILE=${tokenPath}`,
+      `PAPERCLIP_API_KEY_FILE=${runTokenPath}`,
       "For stock scripts (such as paperclip-issue-update.sh) and direct HTTP requests, run:",
-      `export PAPERCLIP_API_URL=${shellWord(apiUrl)} PAPERCLIP_RUN_ID=${shellWord(ctx.runId)} PAPERCLIP_API_KEY_FILE=${shellWord(tokenPath)}`,
+      `export PAPERCLIP_API_URL=${shellWord(apiUrl)} PAPERCLIP_RUN_ID=${shellWord(ctx.runId)} PAPERCLIP_API_KEY_FILE=${shellWord(runTokenPath)}`,
       'Read the current key from "$PAPERCLIP_API_KEY_FILE" for each request; for scripts that require the key in the environment, prefix the command with PAPERCLIP_API_KEY="$(cat "$PAPERCLIP_API_KEY_FILE")".',
       'For write requests, include -H "X-Paperclip-Run-Id: $PAPERCLIP_RUN_ID".',
       "Do not use the bare paperclip CLI wrapper's default authentication: it pins the operator key. Do not print or persist the run key.",
-    ].join("\n"));
+    ].join("\n"), authId);
   } finally {
     active = false;
     clearTimeout(refreshTimer);
@@ -225,7 +231,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   }
 }
 
-async function executeTurn(ctx: AdapterExecutionContext, runContext: string): Promise<AdapterExecutionResult> {
+async function executeTurn(ctx: AdapterExecutionContext, runContext: string, authId?: string): Promise<AdapterExecutionResult> {
   const { runId, agent, runtime, config, context, onLog, onMeta, onSpawn, signal } = ctx;
   await ctx.onCancellationReady?.();
   if (signal?.aborted) {
@@ -264,6 +270,11 @@ async function executeTurn(ctx: AdapterExecutionContext, runContext: string): Pr
   const pinned = config.enforcePinnedSession === true;
   const canDelegate = canicode && config.canDelegate === true;
   const taskSnapshot = config.taskSnapshot;
+  const permissions = config.sandboxPermissions;
+  if (permissions !== undefined && (!authId || taskSnapshot === undefined ||
+      (permissions !== "read_only" && permissions !== "scoped_edit"))) {
+    return configError("Canicode sandbox requires authenticated, scoped single-run admission.");
+  }
   if (taskSnapshot !== undefined) {
     if (!pinned || !canicode || typeof taskSnapshot !== "string" ||
         taskSnapshot.length !== 64 || /[^0-9a-f]/.test(taskSnapshot)) {
@@ -441,6 +452,7 @@ async function executeTurn(ctx: AdapterExecutionContext, runContext: string): Pr
           ...(environmentId ? { environmentId } : {}),
           ...(canDelegate ? { canDelegate: true } : {}),
           ...(request.action === "start" && taskSnapshot !== undefined ? { taskSnapshot } : {}),
+          ...(permissions !== undefined ? { sandbox: { permissions, authId } } : {}),
           projectId: project.id,
           projectUpdatedAt: project.updatedAt,
           workspaceRoot: cwd,
@@ -452,7 +464,8 @@ async function executeTurn(ctx: AdapterExecutionContext, runContext: string): Pr
           expiresAt: Math.floor(Date.now() / 1000) + ADMISSION_LIFETIME_SEC,
         };
         const payload = Buffer.from(JSON.stringify(claim)).toString("base64url");
-        const domain = canicode ? "canicode-paperclip-launch-v1" : "m3-paperclip-launch-v1";
+        const domain = permissions !== undefined ? "canicode-paperclip-sandbox-v1"
+          : canicode ? "canicode-paperclip-launch-v1" : "m3-paperclip-launch-v1";
         const signature = sign(null, Buffer.from(`${domain}.${payload}`), admissionKey).toString("base64url");
         try {
           admissionDir = await fs.mkdtemp(path.join(os.tmpdir(), `paperclip-${canicode ? "canicode" : "m3"}-admission-`));

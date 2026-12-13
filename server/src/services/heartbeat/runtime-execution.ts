@@ -980,8 +980,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
         adapterContext.paperclipApiBaseUrl = configuredPaperclipApiBaseUrl();
         delete adapterContext.paperclipApiUrl;
       }
-      let canDelegate = false;
-      let taskSnapshot: string | undefined;
+      let sandbox: { taskSnapshot: string; sandboxPermissions: "read_only" | "scoped_edit" } | undefined;
       const assertAtlasDispatchBinding = async () => {
         if (!atlas) return;
         const [currentAgent] = await db.select().from(agents)
@@ -1012,9 +1011,12 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
                 eq(environmentLeases.environmentId, atlas.environmentId), eq(environmentLeases.status, "active")));
             const decision = await evaluateCanicode(atlas, current.identity.projectId, run.id, issueId);
             if (held?.metadata?.policySnapshot !== decision.snapshot) throw new Error("Canicode admission snapshot changed");
-            canDelegate = decision.canDelegate;
+            if (decision.canDelegate || decision.taskSnapshot ||
+                (decision.permissions === "scoped_edit" && (!current.worktree || current.identity.strategy !== "git_worktree"))) {
+              throw new Error("Canicode sandbox requires a nondelegating standard run and isolated edits");
+            }
             admitted = decision.binding;
-            taskSnapshot = decision.taskSnapshot;
+            sandbox = { sandboxPermissions: decision.permissions, taskSnapshot: decision.snapshot };
           }
           dispatchConfig = pinnedAtlasT3Config(admitted, currentAgent.adapterConfig, executionWorkspace.cwd);
           assertAtlasDispatch(admitted, executionTarget, dispatchConfig, executionWorkspace.cwd);
@@ -1054,7 +1056,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               runtime: runtimeForAdapter,
               executionAffinity,
               config: signedAdmissionConfig
-                ? { ...dispatchConfig, ...signedAdmissionConfig, canDelegate, ...(taskSnapshot ? { taskSnapshot } : {}) }
+                ? { ...dispatchConfig, ...signedAdmissionConfig, canDelegate: false, ...sandbox }
                 : dispatchConfig,
               context: adapterContext,
               executionContinuation: executionContinuation ?? null,
