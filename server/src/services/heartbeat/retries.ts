@@ -1,3 +1,5 @@
+import { nativeProduct } from "@paperclipai/adapter-t3code-local/server";
+import { atlasExecutionPolicy } from "../../deployment/runtime.js";
 import { hasPendingRunCleanup } from "../execution-blocker.js";
 import { failedRunWorkspaceHoldRefusesStart, REMOTE_WORKSPACE_WRITER_PENDING_CODE, REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE,
   runOwnerFenceHeldSql } from "../remote-workspace-writer-hold.js";
@@ -613,6 +615,16 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     const retryReason = opts?.retryReason ??
       (usesServerRestartLane(run, interruptedPreparation) ? SERVER_RESTART_RETRY_REASON
         : interruptedPreparation ? INTERRUPTED_PREPARATION_RETRY_REASON : BOUNDED_TRANSIENT_HEARTBEAT_RETRY_REASON);
+    // The operation ledger owns provider replay. Paperclip may defer an
+    // unstarted slot wait, but must never add a second, run-scoped retry budget.
+    const deployment = atlasExecutionPolicy();
+    if (retryReason !== WORKSPACE_BUSY_RETRY_REASON && deployment?.nativePolicy &&
+        deployment.admissions.some(binding => binding.agentId === run.agentId &&
+          binding.adapterType === "t3code_local" && nativeProduct(binding.command, {}, binding.product) === "canicode")) {
+      return { outcome: "not_scheduled" as const,
+        reason: "Reconcile the Canicode operation before replay; no controller-level retry.",
+        issueId: readNonEmptyString(run.contextSnapshot?.issueId) };
+    }
     const wakeReason =
       opts?.wakeReason ?? BOUNDED_TRANSIENT_HEARTBEAT_RETRY_WAKE_REASON;
     // Interrupted preparation spent no provider work: its own lane, bounded

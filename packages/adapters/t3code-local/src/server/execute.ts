@@ -257,6 +257,15 @@ async function executeTurn(ctx: AdapterExecutionContext, runContext: string): Pr
   const options = readT3Options(config.options);
   if (options === null) return configError(T3_OPTIONS_INVALID);
   const pinned = config.enforcePinnedSession === true;
+  const canDelegate = canicode && config.canDelegate === true;
+  const taskSnapshot = config.taskSnapshot;
+  if (taskSnapshot !== undefined) {
+    if (!pinned || !canicode || typeof taskSnapshot !== "string" ||
+        taskSnapshot.length !== 64 || /[^0-9a-f]/.test(taskSnapshot)) {
+      return configError("taskSnapshot must be a lowercase SHA-256 digest for pinned Canicode.");
+    }
+    if (canDelegate) return configError("Pinned Canicode taskSnapshot launches cannot delegate.");
+  }
   if ((options || pinned) && (!provider || !model)) return configError(T3_OPTIONS_NEED_MODEL);
   const timeoutSec = asNumber(config.timeoutSec, 0);
   const graceSec = asNumber(config.graceSec, 15);
@@ -300,7 +309,7 @@ async function executeTurn(ctx: AdapterExecutionContext, runContext: string): Pr
   const resolvedCommand = pinned ? executable : await resolveCommandForLogs(command, cwd, runtimeEnv);
 
   const sessionParams = parseObject(runtime.sessionParams);
-  const storedThreadId = asString(sessionParams.threadId, runtime.sessionId ?? "").trim();
+  const storedThreadId = taskSnapshot === undefined ? asString(sessionParams.threadId, runtime.sessionId ?? "").trim() : "";
   const storedCwd = asString(sessionParams.cwd, "");
   const cwdMatches = storedCwd.length === 0 || path.resolve(storedCwd) === path.resolve(cwd);
   const storedSelection = `${asString(sessionParams.provider, "")}/${asString(sessionParams.model, "")}`;
@@ -425,6 +434,8 @@ async function executeTurn(ctx: AdapterExecutionContext, runContext: string): Pr
         const claim = {
           ...request,
           ...(environmentId ? { environmentId } : {}),
+          ...(canDelegate ? { canDelegate: true } : {}),
+          ...(request.action === "start" && taskSnapshot !== undefined ? { taskSnapshot } : {}),
           projectId: project.id,
           projectUpdatedAt: project.updatedAt,
           workspaceRoot: cwd,
@@ -745,6 +756,7 @@ async function executeTurn(ctx: AdapterExecutionContext, runContext: string): Pr
       || (result?.status ? `T3 Code run ended with status ${result.status}` : null)
       || (proc.signal ? `t3 was terminated by signal ${proc.signal}` : `t3 exited with code ${proc.exitCode ?? -1}`);
   const errorMessage = [runError, launchError, stopError].filter(Boolean).join(" ") || null;
+  const reusableThreadId = taskSnapshot === undefined ? threadId : null;
 
   return {
     exitCode: proc.exitCode,
@@ -769,17 +781,17 @@ async function executeTurn(ctx: AdapterExecutionContext, runContext: string): Pr
     billingType: "unknown",
     provider: provider || null,
     model: model || null,
-    sessionId: threadId,
-    sessionParams: threadId ? {
-      threadId, cwd,
+    sessionId: reusableThreadId,
+    sessionParams: reusableThreadId ? {
+      threadId: reusableThreadId, cwd,
       ...(canicode && result?.runId ? { runId: result.runId } : {}),
       ...(attempt.admittedRunId ? { admittedRunId: attempt.admittedRunId } : {}),
       ...(provider ? { provider, model } : {}),
       ...(options ? { options } : {}),
       ...(project && !launchUnverified && !stopError ? { projectId: project.id, projectUpdatedAt: project.updatedAt } : {}),
     } : null,
-    sessionDisplayId: threadId,
-    clearSession: staleThreadReplaced && !threadId,
+    sessionDisplayId: reusableThreadId,
+    clearSession: taskSnapshot !== undefined || (staleThreadReplaced && !threadId),
     summary: result?.reply ?? null,
     resultJson: {
       threadId,

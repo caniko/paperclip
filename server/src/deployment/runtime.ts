@@ -167,6 +167,7 @@ let atlasDeployment: {
   readonly credentialFiles: Readonly<Record<string, string>>;
   readonly m3AdmissionPrivateKeyFile?: string;
   readonly canicodeAdmissionPrivateKeyFile?: string;
+  readonly nativePolicy?: Readonly<{ executable?: string; file?: string }>;
 } | null = null;
 export function atlasExecutionPolicy() {
   return atlasDeployment;
@@ -355,6 +356,12 @@ export function deploymentEnvironment(d: DeploymentDescriptor, inherited: NodeJS
   }
   atlasDeployment = d.executionProfile === "atlas-ssh" ? Object.freeze({
     home: d.home,
+    // Install the gate for every deployment, even when either pin is absent.
+    // Uncommissioned controllers can still inspect and settle historical runs.
+    nativePolicy: Object.freeze({
+      executable: z.string().regex(/^\/nix\/store\/[0-9a-df-np-sv-z]{32}-[A-Za-z0-9._+?=-]+\/bin\/canicode-native$/).optional().parse(env.CANICODE_PAPERCLIP_NATIVE),
+      file: nixStoreFile.optional().parse(env.CANICODE_PAPERCLIP_POLICY),
+    }),
     admissions: Object.freeze(d.atlasExecutionPolicy!.admissions.map(binding => {
       if (!isAtlasT3CodeAdmission(binding)) return Object.freeze({ ...binding });
       const allowedWorkspaceRoots = Object.freeze(binding.allowedWorkspaceRoots.map(root => {

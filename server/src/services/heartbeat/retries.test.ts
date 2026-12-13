@@ -4,6 +4,7 @@ import { activityLog, agents, agentWakeupRequests, chatCompletionDeliveries, cha
 import { and, eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { writePaperclipSkillSyncPreference } from "@paperclipai/adapter-utils/server-utils";
+import * as deployment from "../../deployment/runtime.js";
 import { HttpError } from "../../errors.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { createRunDispatch, isResolvedInteractionContinuationWakeContext, type PostCommitEffect } from "../../modules/run-dispatch/index.js";
@@ -86,6 +87,30 @@ describe("heartbeat retry module callbacks", () => {
     }
     for (const callback of Object.values(deps.runDispatch)) expect(callback).not.toHaveBeenCalled();
   });
+
+  it.each(["/opt/bin/canicode", "/opt/bin/C2.EXE"])(
+    "keeps provider replay in the operation ledger when %s implies Canicode", async command => {
+      const database = guardedDatabase();
+      const run = unitRun();
+      const policy = vi.spyOn(deployment, "atlasExecutionPolicy").mockReturnValue({
+        home: "/controller", credentialFiles: {}, nativePolicy: {},
+        admissions: [{
+          agentId: run.agentId, companyId: run.companyId, environmentId: "local", adapterType: "t3code_local",
+          command, baseDir: "/controller", provider: "ohmypi", model: "openai-codex/gpt-6.3-astra",
+          options: { thinking: "medium" }, allowedWorkspaceRoots: ["/work"],
+        }],
+      });
+      try {
+        const retries = extracted.createHeartbeatRetries(database.db, callbacks());
+        await expect(retries.scheduleBoundedRetryForRun(run, {} as Agent)).resolves.toMatchObject({
+          outcome: "not_scheduled", reason: expect.stringContaining("Reconcile the Canicode operation"),
+        });
+        expect(database.access).not.toHaveBeenCalled();
+      } finally {
+        policy.mockRestore();
+      }
+    },
+  );
 
   it("does not schedule provider work for a quota that needs account repair", async () => {
     const database = guardedDatabase();

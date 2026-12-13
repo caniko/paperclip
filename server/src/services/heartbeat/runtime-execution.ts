@@ -37,7 +37,8 @@ import {
   attachPaperclipSessionMetadataToSessionParams,
 } from "./workspaces.js";
 import { recordLegacyWorkspaceRestoreFailure } from "../legacy-execution-recovery.js";
-import { isAtlasT3CodeAdmission } from "../../deployment/runtime.js";
+import { atlasExecutionPolicy, isAtlasT3CodeAdmission } from "../../deployment/runtime.js";
+import { evaluateCanicode } from "./canicode-policy.js";
 import { assertAtlasDispatch, assertAtlasEnvironment, atlasAdmissionForAgent, atlasSignedAdmissionConfig, pinnedAtlasT3Config, resolveAtlasT3Workspace, type AtlasT3WorkspaceSelection } from "./atlas-execution.js";
 import { isDeepStrictEqual } from "node:util";
 import { configuredEnvironmentProjection } from "../../vendor/paperclip-runner/index.js";
@@ -979,6 +980,8 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
         adapterContext.paperclipApiBaseUrl = configuredPaperclipApiBaseUrl();
         delete adapterContext.paperclipApiUrl;
       }
+      let canDelegate = false;
+      let taskSnapshot: string | undefined;
       const assertAtlasDispatchBinding = async () => {
         if (!atlas) return;
         const [currentAgent] = await db.select().from(agents)
@@ -988,6 +991,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
         }
         assertAtlasEnvironment(atlas, await environmentService(db).getById(atlas.environmentId));
         if (isAtlasT3CodeAdmission(atlas)) {
+          let admitted = atlas;
           if (remoteExecution || executionTarget?.leaseId !== environmentLeaseId) {
             throw new Error("Atlas M3 workspace or lease changed before dispatch");
           }
@@ -999,10 +1003,25 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               (current.worktree?.id ?? null) !== (persistedExecutionWorkspace?.id ?? null)) {
             throw new Error("Atlas M3 workspace binding changed before dispatch");
           }
-          dispatchConfig = pinnedAtlasT3Config(atlas, currentAgent.adapterConfig, executionWorkspace.cwd);
+          if (signedAdmissionConfig?.product === "canicode" && atlasExecutionPolicy()?.nativePolicy) {
+            if (!environmentLeaseId || !["idle", "running"].includes(currentAgent.status)) {
+              throw new Error("Canicode agent or lease is no longer available");
+            }
+            const [held] = await db.select({ metadata: environmentLeases.metadata }).from(environmentLeases)
+              .where(and(eq(environmentLeases.id, environmentLeaseId), eq(environmentLeases.heartbeatRunId, run.id),
+                eq(environmentLeases.environmentId, atlas.environmentId), eq(environmentLeases.status, "active")));
+            const decision = await evaluateCanicode(atlas, current.identity.projectId, run.id, issueId);
+            if (held?.metadata?.policySnapshot !== decision.snapshot) throw new Error("Canicode admission snapshot changed");
+            canDelegate = decision.canDelegate;
+            admitted = decision.binding;
+            taskSnapshot = decision.taskSnapshot;
+          }
+          dispatchConfig = pinnedAtlasT3Config(admitted, currentAgent.adapterConfig, executionWorkspace.cwd);
+          assertAtlasDispatch(admitted, executionTarget, dispatchConfig, executionWorkspace.cwd);
           adapterContext.paperclipWorkspace = { ...parseObject(context.paperclipWorkspace), cwd: executionWorkspace.cwd };
+        } else {
+          assertAtlasDispatch(atlas, executionTarget, dispatchConfig, executionWorkspace.cwd);
         }
-        assertAtlasDispatch(atlas, executionTarget, dispatchConfig, executionWorkspace.cwd);
       };
       const daemonBinding = atlas && isAtlasT3CodeAdmission(atlas) ? atlas : null;
       const signedAdmissionConfig = daemonBinding ? atlasSignedAdmissionConfig(daemonBinding) : null;
@@ -1034,7 +1053,9 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               agent,
               runtime: runtimeForAdapter,
               executionAffinity,
-              config: signedAdmissionConfig ? { ...dispatchConfig, ...signedAdmissionConfig } : dispatchConfig,
+              config: signedAdmissionConfig
+                ? { ...dispatchConfig, ...signedAdmissionConfig, canDelegate, ...(taskSnapshot ? { taskSnapshot } : {}) }
+                : dispatchConfig,
               context: adapterContext,
               executionContinuation: executionContinuation ?? null,
               runtimeCommandSpec:

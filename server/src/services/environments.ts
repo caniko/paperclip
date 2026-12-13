@@ -1622,6 +1622,7 @@ export function environmentService(db: Db) {
        * EnvironmentCapacityExhaustedError and creates no lease.
        */
       maxConcurrentRuns?: number;
+      checkCapacity?: (tx: Db) => Promise<void>;
       atlasM3Workspace?: string;
       /** Check intended destinations (in lock order) without claiming a not-yet-realized worktree. */
       atlasM3IntendedWorkspaces?: readonly string[];
@@ -1724,6 +1725,7 @@ export function environmentService(db: Db) {
                 if (countFromRows(active) >= input.maxConcurrentRuns) {
                   throw new EnvironmentCapacityExhaustedError(input.environmentId);
                 }
+                await input.checkCapacity?.(tx as unknown as Db);
               }
               if (input.replacesReusableLeaseId) {
                 await notifyChatInboundWakeNotices(tx, { companyId: input.companyId });

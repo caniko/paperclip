@@ -14,6 +14,7 @@ import { and, eq } from "drizzle-orm";
 import { readRemoteWorkspaceAuthority, type Environment, type ExecutionWorkspace } from "@paperclipai/shared";
 import { atlasExecutionPolicy, atlasLocalWritableRoots, isAtlasT3CodeAdmission, readCredential, type AtlasAdmission, type AtlasSshAdmission, type AtlasT3CodeAdmission } from "../../deployment/runtime.js";
 import { forbidden } from "../../errors.js";
+import { checkCanicodeCapacity, evaluateCanicode } from "./canicode-policy.js";
 import { AtlasM3CheckoutBusyError, type environmentService } from "../environments.js";
 import type { executionWorkspaceService } from "../execution-workspaces.js";
 import { resolveProjectDefaultWorkspaceId } from "../project-default-workspace.js";
@@ -526,13 +527,18 @@ export async function acquireAtlasExecution(input: {
   const placement = isAtlasT3CodeAdmission(binding)
     ? { driver: "local" as const, atlasM3: true, atlasM3Host: hostname(), stopVerificationRequired: false, stopVerified: false }
     : { driver: "ssh" as const, remoteCwd: binding.remoteWorkspacePath };
+  const canicode = isAtlasT3CodeAdmission(binding) && atlasExecutionPolicy()?.nativePolicy &&
+    nativeProduct(binding.command, {}, binding.product) === "canicode"
+    ? binding : null;
   const capacity = placement.driver === "local" ? parseObject(environment.config.capacity).maxConcurrentRuns : undefined;
   const maxConcurrentRuns = typeof capacity === "number" && Number.isFinite(capacity)
-    ? Math.max(1, Math.min(16, Math.floor(capacity))) : 1;
+    ? Math.max(1, Math.min(canicode ? 4 : 16, Math.floor(capacity))) : 1;
   const { workspace } = input;
   if (isAtlasT3CodeAdmission(binding) && input.runId && !workspace) {
     throw forbidden("Atlas M3 run requires a selected checkout");
   }
+  const decision = canicode && input.runId
+    ? await evaluateCanicode(canicode, workspace?.projectId ?? null, input.runId, input.issueId) : null;
   let atlasM3Workspace: string | undefined;
   let freshWorktree: AtlasM3CheckoutBusyError["freshWorktree"];
   let atlasM3IntendedWorkspaces: string[] | undefined;
@@ -556,7 +562,9 @@ export async function acquireAtlasExecution(input: {
     issueId: input.issueId, heartbeatRunId: input.runId, assertCompanyBinding: true,
     leasePolicy: "ephemeral", provider: placement.driver, maxConcurrentRuns,
     atlasM3Workspace, atlasM3IntendedWorkspaces, executionWorkspaceId: workspace?.issue?.executionWorkspaceId ?? null,
-    metadata: { agentId: binding.agentId, ...placement },
+    checkCapacity: canicode && decision && input.runId
+      ? checkCanicodeCapacity(canicode, workspace?.projectId ?? null, input.runId, input.issueId, decision.snapshot) : undefined,
+    metadata: { agentId: binding.agentId, ...placement, ...(decision ? { policySnapshot: decision.snapshot } : {}) },
   }).catch((error: unknown) => {
     if (freshWorktree && error instanceof AtlasM3CheckoutBusyError) {
       throw new AtlasM3CheckoutBusyError(error.incumbentClaim, freshWorktree);

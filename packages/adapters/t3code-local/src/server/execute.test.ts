@@ -5,7 +5,7 @@ import path from "node:path";
 import { once } from "node:events";
 import type { AddressInfo } from "node:net";
 import { createServer } from "node:http";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AdapterExecutionContext } from "@paperclipai/adapter-utils";
 import { WebSocketServer } from "ws";
 import { execute } from "./execute.js";
@@ -264,6 +264,13 @@ function readFixtureAdmission(token: string, now: number, resolvedDriver: string
   if (options.length !== 1) return null;
   const [option] = options;
   const model = selection.model;
+  if (claim.taskSnapshot !== undefined) {
+    if (action !== "start" || claim.canDelegate === true || typeof claim.taskSnapshot !== "string" ||
+        claim.taskSnapshot.length !== 64 || /[^0-9a-f]/.test(claim.taskSnapshot) ||
+        provider !== "ohmypi" || resolvedDriver !== provider || model !== "openai-codex/gpt-6.3-astra" ||
+        option.id !== "thinking" || option.value !== "high") return null;
+    return claim;
+  }
   if (!(provider === "ohmypi" && resolvedDriver === "ohmypi" && option.id === "thinking" &&
       ((model === "openai-codex/gpt-6.2-sol" && ["low", "medium", "high"].some(effort => effort === option.value)) ||
         (model === "openai-codex/gpt-6.2-astra" && option.value === "xhigh"))) &&
@@ -276,7 +283,7 @@ function readFixtureAdmission(token: string, now: number, resolvedDriver: string
 async function assertAdmission(
   env: Awaited<ReturnType<typeof setup>>,
   { action, requestId, startedAt, options = [{ id: "thinking", value: "medium" }], launchCount = 1,
-    selection = admittedSelection, environmentId }: {
+    selection = admittedSelection, environmentId, taskSnapshot }: {
     action: "start" | "send";
     requestId?: string;
     startedAt: number;
@@ -284,6 +291,7 @@ async function assertAdmission(
     launchCount?: number;
     selection?: { provider: string; model: string };
     environmentId?: string;
+    taskSnapshot?: string;
   },
 ) {
   const launches = (await env.calls()).filter(({ args }) => args.includes("--admission"));
@@ -307,6 +315,7 @@ async function assertAdmission(
     action,
     ...(action === "send" ? { threadId: "thr-1" } : {}),
     ...(environmentId ? { environmentId } : {}),
+    ...(taskSnapshot !== undefined ? { taskSnapshot } : {}),
     projectId: env.project.id,
     projectUpdatedAt: env.project.updatedAt,
     workspaceRoot: env.project.workspaceRoot,
@@ -321,6 +330,13 @@ async function assertAdmission(
   expect(claim.expiresAt).toBeGreaterThanOrEqual(startedAt + 180);
   expect(claim.expiresAt).toBeLessThanOrEqual(now + 180);
 }
+
+beforeEach(() => {
+  // The host running Vitest may itself be a different native product.
+  for (const key of ["CANICODE_HOME", "T3CODE_HOME", "M3CODE_HOME", "M3CODE_BASE_DIR"]) {
+    vi.stubEnv(key, undefined);
+  }
+});
 
 afterEach(async () => {
   vi.unstubAllEnvs();
@@ -429,6 +445,60 @@ describe("t3code_local execute", () => {
     expect(env.frames).toEqual([{ tag: "orchestration.getPaperclipRunDrainState", payload: { threadId: "thr-1", admittedRunId: "r-1" } }]);
     expect(onProviderStopped).toHaveBeenCalledOnce();
     await assertAdmission(env, { action: "start", requestId: "run-1", startedAt, selection, environmentId, options: [{ id: option, value }] });
+  });
+
+  it("signs a task snapshot only on a fresh Canicode start and does not publish a reusable session", async () => {
+    const env = await setup({
+      "thread start": [{ stdout: result({ status: "completed", admittedRunId: "r-1" }) }],
+    }, "canicode");
+    const cwd = env.project.workspaceRoot;
+    const taskSnapshot = "0123456789abcdef".repeat(4);
+    const selection = { provider: "ohmypi", model: "openai-codex/gpt-6.3-astra", options: { thinking: "high" } };
+    const startedAt = Math.floor(Date.now() / 1000);
+    const onMeta = vi.fn(async () => {});
+    const res = await execute(makeContext(env, {
+      config: { ...selection, enforcePinnedSession: true, allowedWorkspaceRoots: [cwd], taskSnapshot, canDelegate: false },
+      runtime: { sessionId: "thr-old", sessionParams: {
+        ...selection, threadId: "thr-old", cwd, projectId: env.project.id, projectUpdatedAt: env.project.updatedAt,
+      }, sessionDisplayId: "thr-old", taskKey: null },
+      onMeta,
+    }));
+
+    const threadCalls = (await env.calls()).filter(({ args }) => args[0] === "thread");
+    expect(threadCalls.map(({ args }) => args[1])).toEqual(["start"]);
+    expect(threadCalls[0]!.args.join(" ")).not.toContain(taskSnapshot);
+    expect(threadCalls[0]!.stdin).not.toContain(taskSnapshot);
+    expect(onMeta).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      admissionLookup: { action: "start", requestId: "run-1" },
+    }));
+    expect(res).toMatchObject({
+      errorCode: null, clearSession: true, sessionId: null, sessionDisplayId: null, sessionParams: null,
+      resultJson: { threadId: "thr-1", admittedRunId: "r-1" },
+    });
+    await assertAdmission(env, {
+      action: "start", requestId: "run-1", startedAt, selection, taskSnapshot,
+      options: [{ id: "thinking", value: "high" }],
+    });
+  });
+
+  it.each([
+    { command: "canicode", pinned: false, taskSnapshot: "a".repeat(64) },
+    { command: "t3", pinned: true, taskSnapshot: "a".repeat(64) },
+    { command: "canicode", pinned: true, taskSnapshot: "A".repeat(64) },
+    { command: "canicode", pinned: true, taskSnapshot: "a".repeat(63) },
+    { command: "canicode", pinned: true, taskSnapshot: `${"a".repeat(64)}\n` },
+    { command: "canicode", pinned: true, taskSnapshot: null },
+    { command: "canicode", pinned: true, taskSnapshot: "a".repeat(64), canDelegate: true },
+  ])("rejects an invalid task snapshot configuration before dispatch (%j)", async ({
+    command, pinned, taskSnapshot, canDelegate,
+  }) => {
+    const env = await setup({}, command);
+    const res = await execute(makeContext(env, {
+      config: { ...admittedSelection, enforcePinnedSession: pinned, allowedWorkspaceRoots: [env.workspace],
+        taskSnapshot, canDelegate },
+    }));
+    expect(res).toMatchObject({ errorCode: "t3code_config_invalid", errorMessage: expect.stringContaining("taskSnapshot") });
+    expect(await env.calls()).toEqual([]);
   });
 
   it("rejects malformed or mismatched envelopes in the fixture oracle", () => {
