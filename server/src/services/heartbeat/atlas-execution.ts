@@ -6,7 +6,7 @@ import { hostname } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
-import { readT3Options } from "@paperclipai/adapter-t3code-local/options";
+import { readT3Options, resolveT3Options } from "@paperclipai/adapter-t3code-local/options";
 import { canonicalT3Workspace, nativeProduct, pinnedNativeHomeEnv } from "@paperclipai/adapter-t3code-local/server";
 import { parseObject } from "../../adapters/utils.js";
 import { issues, projects, projectWorkspaces, type Db, type agents } from "@paperclipai/db";
@@ -32,7 +32,7 @@ import {
 
 type Agent = Pick<typeof agents.$inferSelect, "id" | "companyId" | "adapterType" | "adapterConfig" | "runtimeConfig" | "defaultEnvironmentId">;
 
-const ATLAS_T3_CONFIG_KEYS = ["command", "provider", "model", "options", "timeoutSec", "graceSec", "instructionsFilePath", "cwd", "env"];
+const ATLAS_T3_CONFIG_KEYS = ["command", "provider", "model", "effort", "options", "timeoutSec", "graceSec", "instructionsFilePath", "cwd", "env"];
 const execFileAsync = promisify(execFile);
 
 export function pinnedAtlasT3Config(binding: AtlasT3CodeAdmission, saved: Record<string, unknown>, dispatchCwd?: string) {
@@ -68,7 +68,7 @@ function matchesAtlasT3Config(binding: AtlasT3CodeAdmission, config: Record<stri
       config.instructionsFilePath !== binding.instructionsFilePath ||
       !Object.keys(saved).every((key) => ATLAS_T3_CONFIG_KEYS.includes(key)) ||
       (config.cwd !== undefined && (typeof config.cwd !== "string" || !path.isAbsolute(config.cwd) || config.cwd.includes("\0")))) return false;
-  const actualOptions = readT3Options(config.options);
+  const actualOptions = resolveT3Options(config);
   if (actualOptions === null || JSON.stringify(actualOptions) !== JSON.stringify(readT3Options(binding.options))) return false;
   if (config.env === undefined) return !dispatch;
   const env = pinnedNativeHomeEnv(binding.command, binding.baseDir, binding.product);

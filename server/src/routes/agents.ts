@@ -293,6 +293,7 @@ import { DEFAULT_GEMINI_LOCAL_MODEL } from "@paperclipai/adapter-gemini-local";
 import { DEFAULT_KIMI_LOCAL_MODEL } from "@paperclipai/adapter-kimi-local";
 import { DEFAULT_OPENCODE_LOCAL_MODEL } from "@paperclipai/adapter-opencode-local";
 import { requireOpenCodeModelId } from "@paperclipai/adapter-opencode-local/server";
+import { resolveT3Options, T3_OPTIONS_INVALID, T3_OPTIONS_NEED_MODEL } from "@paperclipai/adapter-t3code-local/options";
 import {
   loadDefaultAgentInstructionsBundle,
   resolveDefaultAgentInstructionsBundleRole,
@@ -2539,6 +2540,9 @@ export function agentRoutes(
       if (Boolean(asNonEmptyString(adapterConfig.provider)) !== Boolean(asNonEmptyString(adapterConfig.model))) {
         throw unprocessable("Invalid t3code_local adapterConfig: set provider and model together, or neither");
       }
+      const options = resolveT3Options(adapterConfig);
+      if (options === null) throw unprocessable(T3_OPTIONS_INVALID);
+      if (options && !asNonEmptyString(adapterConfig.model)) throw unprocessable(T3_OPTIONS_NEED_MODEL);
       return;
     }
     if (adapterType !== "opencode_local") return;

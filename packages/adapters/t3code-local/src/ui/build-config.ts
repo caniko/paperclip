@@ -9,6 +9,7 @@ export function buildT3CodeLocalConfig(v: CreateConfigValues): Record<string, un
   const provider = v.adapterSchemaValues?.provider;
   if (typeof provider === "string" && provider.trim()) ac.provider = provider.trim();
   if (v.model) ac.model = v.model;
+  if (v.thinkingEffort) ac.effort = v.thinkingEffort;
   const env = buildAdapterEnvConfig(v.envBindings, v.envVars);
   if (Object.keys(env).length > 0) ac.env = env;
   return ac;

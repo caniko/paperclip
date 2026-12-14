@@ -447,12 +447,12 @@ describe("t3code_local execute", () => {
     await assertAdmission(env, { action: "start", requestId: "run-1", startedAt, selection, environmentId, options: [{ id: option, value }] });
   });
 
-  it.each(["read_only", "scoped_edit"])("signs a one-run %s sandbox without exposing the host token path", async permissions => {
+  it.each([["read_only", "xhigh"], ["scoped_edit", "high"]])("signs a one-run %s sandbox at %s without exposing the host token path", async (permissions, effort) => {
     const env = await setup({
       "thread start": [{ stdout: result({ status: "completed", admittedRunId: "r-1" }) }],
     }, "canicode");
     vi.stubEnv("XDG_RUNTIME_DIR", env.home);
-    const config = { provider: "ohmypi", model: "openai-codex/gpt-6.3-astra", options: { thinking: "medium" },
+    const config = { provider: "ohmypi", model: "openai-codex/gpt-6.3-astra", effort,
       enforcePinnedSession: true, allowedWorkspaceRoots: [env.workspace], taskSnapshot: "ab".repeat(32),
       sandboxPermissions: permissions };
     expect(await execute(makeContext(env, { config }))).toMatchObject({ errorCode: "t3code_config_invalid" });
@@ -465,6 +465,8 @@ describe("t3code_local execute", () => {
     const claim = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
     expect(claim).toMatchObject({ action: "start", sandbox: { permissions, authId: expect.stringMatching(/^[0-9a-f-]{36}$/) } });
     const turn = (await env.calls()).find(({ args }) => args[0] === "thread")!;
+    expect(claim.primary.options).toEqual([{ id: "thinking", value: effort }]);
+    expect(turn.args[turn.args.indexOf("--option") + 1]).toBe(`thinking=${effort}`);
     expect(turn.stdin).toContain("PAPERCLIP_API_KEY_FILE=/run/paperclip/token");
     expect(turn.stdin).not.toContain(claim.sandbox.authId);
     expect(turn.stdin).not.toContain("fixture-per-run-token");
@@ -477,7 +479,7 @@ describe("t3code_local execute", () => {
     }, "canicode");
     const cwd = env.project.workspaceRoot;
     const taskSnapshot = "0123456789abcdef".repeat(4);
-    const selection = { provider: "ohmypi", model: "openai-codex/gpt-6.3-astra", options: { thinking: "high" } };
+    const selection = { provider: "ohmypi", model: "openai-codex/gpt-6.3-astra", effort: "high" };
     const startedAt = Math.floor(Date.now() / 1000);
     const onMeta = vi.fn(async () => {});
     const res = await execute(makeContext(env, {
@@ -490,6 +492,7 @@ describe("t3code_local execute", () => {
 
     const threadCalls = (await env.calls()).filter(({ args }) => args[0] === "thread");
     expect(threadCalls.map(({ args }) => args[1])).toEqual(["start"]);
+    expect(threadCalls[0]!.args).toContain("thinking=high");
     expect(threadCalls[0]!.args.join(" ")).not.toContain(taskSnapshot);
     expect(threadCalls[0]!.stdin).not.toContain(taskSnapshot);
     expect(onMeta).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
@@ -1467,6 +1470,24 @@ describe("t3code_local execute", () => {
 
     expect((await env.calls()).map((call) => call.args.slice(0, 2).join(" "))).toEqual(["thread start"]);
     expect(res.sessionParams).toEqual({ threadId: "thr-new", cwd: env.workspace, provider: "codex", model: "gpt-5.5" });
+  });
+
+  it("defaults Astra to high and reuses a legacy thread only at the same effort", async () => {
+    const env = await setup({
+      "thread start": [{ stdout: result({ status: "completed" }) }],
+      "thread send": [{ stdout: result({ status: "completed" }) }],
+    });
+    const config = { provider: "omp", model: "openai-codex/gpt-6.3-astra" };
+    const runtime = {
+      sessionId: null, sessionDisplayId: null, taskKey: null,
+      sessionParams: { threadId: "thr-old", cwd: env.workspace, ...config, options: { thinking: "medium" } },
+    };
+    const started = await execute(makeContext(env, { config, runtime }));
+    expect(started.sessionParams?.options).toEqual({ thinking: "high" });
+    await execute(makeContext(env, { config: { ...config, effort: "medium" }, runtime }));
+    const [start, send] = await env.calls();
+    expect(start!.args).toContain("thinking=high");
+    expect(send!.args.slice(0, 3)).toEqual(["thread", "send", "thr-old"]);
   });
 
   it("starts a new thread for changed options, then sends without start-only flags", async () => {

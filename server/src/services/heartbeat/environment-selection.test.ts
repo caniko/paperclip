@@ -263,6 +263,14 @@ it("admits only the pinned M3 config and checks workspace containment again at d
     vi.mocked(atlasExecutionPolicy).mockReturnValue({ admissions: [noOptions], home, credentialFiles: {} });
     expect(atlasAdmissionForAgent({ ...agent, adapterConfig: { ...saved, options: {} } }, binding.companyId)).toBe(noOptions);
 
+    const omp = { ...binding, provider: "ohmypi", model: "openai-codex/gpt-6.3-astra", options: { thinking: "medium" } };
+    vi.mocked(atlasExecutionPolicy).mockReturnValue({ admissions: [omp], home, credentialFiles: {} });
+    const withEffort = (effort: string) => atlasAdmissionForAgent({ ...agent,
+      adapterConfig: { ...saved, provider: omp.provider, model: omp.model, options: undefined, effort },
+    }, binding.companyId);
+    expect(withEffort("medium")).toBe(omp);
+    expect(() => withEffort("high")).toThrow("No qualified Atlas");
+
     const target = prepareAtlasT3Target(binding, cwd, "lease");
     assertAtlasDispatch(binding, target, config, canonical);
     expect(() => assertAtlasDispatch(binding, { ...target, environmentId: randomUUID() }, config, canonical)).toThrow("Final Atlas M3");

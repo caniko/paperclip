@@ -243,6 +243,34 @@ describe("AgentConfigForm session replay masking", () => {
     vi.clearAllMocks();
   });
 
+  it("edits a saved OMP Astra effort without dropping unrelated T3 options", async () => {
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push(root);
+    const onSave = vi.fn().mockResolvedValue(undefined);
+    const agent = makeAgent({ adapterType: "t3code_local", adapterConfig: {
+      provider: "ohmypi", model: "openai-codex/gpt-6.3-astra", options: { thinking: "medium", fast: false },
+    } });
+    await act(() => root.render(
+      <QueryClientProvider client={new QueryClient()}><ToastProvider><TooltipProvider>
+        <AgentConfigForm mode="edit" agent={agent} onSave={onSave} hidePromptTemplate />
+      </TooltipProvider></ToastProvider></QueryClientProvider>,
+    ));
+    await flushReact();
+    const trigger = container.querySelector<HTMLButtonElement>('[aria-label="Thinking effort"]')!;
+    expect(trigger.textContent).toContain("Medium");
+    await act(() => trigger.click());
+    await flushReact();
+    expect(document.querySelector('[data-value="minimal"]')).toBeNull();
+    await act(() => document.querySelector<HTMLElement>('[data-value="max"]')!.click());
+    await flushReact();
+    await clickByText(container, "Save");
+    expect(onSave).toHaveBeenCalledWith(expect.objectContaining({
+      adapterConfig: expect.objectContaining({ effort: "max", options: { fast: false } }),
+    }));
+  });
+
   it("shows expiry for an ended OpenAI session after its code deadline", async () => {
     const container = document.createElement("div");
     const root = createRoot(container);

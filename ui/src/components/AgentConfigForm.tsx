@@ -122,6 +122,7 @@ import { buildAgentUpdatePatch, omitUndefinedEntries, type AgentConfigOverlay } 
 import { useAdapterCapabilities } from "../adapters/use-adapter-capabilities";
 import { resolveForcedKubernetesEnvironment } from "../lib/forced-kubernetes-environment";
 import { codexReasoningEffortOptions } from "../lib/codex-reasoning-effort";
+import { t3ThinkingEfforts } from "@paperclipai/adapter-t3code-local/options";
 
 /* ---- Create mode values ---- */
 
@@ -1673,6 +1674,8 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
           ? "variant"
           : harnessType === "grok_local" ? "reasoningEffort"
           : adapterType === "pi_local" ? "thinking" : "effort";
+  const t3Efforts = adapterType === "t3code_local"
+    ? t3ThinkingEfforts(effectiveConfig.provider, currentModelId) : [];
   const thinkingEffortOptions =
     isCodexHarness
       ? codexReasoningEffortOptions(currentModelId, "Auto").map((option) => ({
@@ -1692,9 +1695,21 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
                     id,
                     label: id === "xhigh" ? "X-High" : id[0].toUpperCase() + id.slice(1),
                   }))]
-                : claudeThinkingEffortOptions;
+                : adapterType === "t3code_local"
+                  ? [{ id: "", label: t3Efforts.length ? "Default (High)" : "Provider default" }, ...t3Efforts.map(id => ({
+                      id, label: id === "xhigh" ? "X-High" : id[0].toUpperCase() + id.slice(1),
+                    }))]
+                  : claudeThinkingEffortOptions;
+  const t3Options = adapterType === "t3code_local" ? asObject(effectiveConfig.options) : {};
+  function clearLegacyThinking() {
+    if (!("thinking" in t3Options)) return;
+    const { thinking: _legacy, ...rest } = t3Options;
+    mark("adapterConfig", "options", Object.keys(rest).length ? rest : undefined);
+  }
   const currentThinkingEffort = isCreate
     ? val!.thinkingEffort
+    : adapterType === "t3code_local"
+      ? String(effectiveConfig.effort ?? t3Options.thinking ?? "")
     : isCodexHarness || (adapterType === "paperclip_runner" && ["claude_local", "grok_local"].includes(harnessType))
       ? eff(
           "adapterConfig",
@@ -1707,6 +1722,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
           ? eff("adapterConfig", "variant", String(config.variant ?? ""))
           : eff("adapterConfig", thinkingEffortKey, String(config[thinkingEffortKey] ?? ""));
   const showThinkingEffort = !(harnessType === "pi_local" && fieldsAdapterType === "paperclip_runner")
+    && (adapterType !== "t3code_local" || t3Efforts.length > 0 || Boolean(currentThinkingEffort))
     && adapterType !== "gemini_local"
     && harnessType !== "cursor_cloud"
     && (adapterType !== "paperclip_runner" || isRunnerHarness);
@@ -2186,7 +2202,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
                             : t === "paperclip_runner"
                               ? resolvePaperclipRunnerTransitionModel(adapterType, config.model)
                               : "",
-                        effort: dedicatedAcpx ? undefined : "",
+                        effort: dedicatedAcpx || t === "t3code_local" ? undefined : "",
                         modelReasoningEffort: dedicatedAcpx ? undefined : "",
                         variant: dedicatedAcpx ? undefined : "",
                         mode: dedicatedAcpx ? undefined : "",
@@ -2279,8 +2295,9 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
                 loadingModels={connectionModels?.isLoading ?? (fetchingModels || fetchedModelsView.kind === "reconnecting")}
                 value={currentModelId}
                 onChange={(v) => {
-                  const supportedEfforts = setupEfforts(isRunnerHarness ? harnessType : adapterType, v);
-                  const clearUnsupportedEffort = ["codex_local", "claude_local", "grok_local"].includes(isRunnerHarness ? harnessType : adapterType)
+                  const supportedEfforts = adapterType === "t3code_local"
+                    ? t3ThinkingEfforts(effectiveConfig.provider, v) : setupEfforts(isRunnerHarness ? harnessType : adapterType, v);
+                  const clearUnsupportedEffort = ["codex_local", "claude_local", "grok_local", "t3code_local"].includes(isRunnerHarness ? harnessType : adapterType)
                     && Boolean(currentThinkingEffort)
                     && !supportedEfforts.includes(String(currentThinkingEffort));
                   if (isCreate) {
@@ -2292,6 +2309,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
                   }
                   mark("adapterConfig", "model", connectionModels?.resolveModel(v) || v || undefined);
                   if (clearUnsupportedEffort) {
+                    clearLegacyThinking();
                     for (const key of ["modelReasoningEffort", "reasoningEffort", "effort"]) mark("adapterConfig", key, undefined);
                   }
                 }}
@@ -2353,6 +2371,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
                         ? set!({ thinkingEffort: v })
                         : (() => {
                             mark("adapterConfig", thinkingEffortKey, v || undefined);
+                            clearLegacyThinking();
                             if (isRunnerHarness) {
                               for (const key of ["modelReasoningEffort", "reasoningEffort", "effort"]) if (key !== thinkingEffortKey) mark("adapterConfig", key, undefined);
                             }

@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { resolveT3Options } from "@paperclipai/adapter-t3code-local/options";
 import { SECRET_PAYLOAD_KEY_RE } from "../redaction.js";
 import { atlasOpenCodePins, t3OptionsSchema } from "./runtime.js";
 
@@ -94,14 +95,15 @@ const schemas: Record<string, z.ZodType> = {
   // T3 Code server's provider, so the env configures only the `t3` client.
   t3code_local: z.object({
     command: text.optional(), provider: text.optional(), model: text.optional(), cwd: text.optional(),
-    options: t3OptionsSchema.optional(),
+    effort: text.optional(), options: t3OptionsSchema.optional(),
     env: env.optional(), timeoutSec: duration.optional(), graceSec: duration.optional(),
     instructionsFilePath: text.optional(), promptTemplate: z.string().optional(),
     bootstrapPromptTemplate: z.string().optional(),
   }).strict().refine(config => {
     const provider = Boolean(config.provider?.trim());
     const model = Boolean(config.model?.trim());
-    return provider === model && (!config.options || provider);
+    const options = resolveT3Options(config);
+    return provider === model && options !== null && (!options || provider);
   }),
   hermes_gateway: z.object({
     apiBaseUrl: url, paperclipApiUrl: url.optional(),

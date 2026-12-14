@@ -13,7 +13,7 @@ import {
   runChildProcess,
 } from "@paperclipai/adapter-utils/server-utils";
 import { firstNonEmptyLine, isT3ProjectNotFound, isT3ServerUnavailable } from "./parse.js";
-import { readT3Options, T3_OPTIONS_INVALID, T3_OPTIONS_NEED_MODEL } from "./options.js";
+import { resolveT3Options, T3_OPTIONS_INVALID, T3_OPTIONS_NEED_MODEL } from "./options.js";
 import { readPaperclipAdmissionStatus } from "./native-rpc.js";
 import { canicodeChannelSuffix, nativeProduct, readAdmissionKey, resolveAdmissionLauncher } from "./admission.js";
 
@@ -53,7 +53,7 @@ export async function testEnvironment(ctx: AdapterEnvironmentTestContext): Promi
       message: "Set provider and model together, or neither to use the project's default model.",
     });
   }
-  const options = readT3Options(config.options);
+  const options = resolveT3Options(config);
   if (options === null || (options && (!provider || !model))) {
     checks.push({
       code: "t3code_options_invalid",

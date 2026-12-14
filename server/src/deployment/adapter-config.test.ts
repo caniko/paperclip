@@ -141,6 +141,18 @@ describe("native declaration adapter contracts", () => {
     expect(() => validateDeclaredAdapterConfig("t3code_local", { options: {} }, {})).not.toThrow();
   });
 
+  it("accepts OMP Astra effort levels and rejects ambiguous or unsupported selections", () => {
+    const astra = { provider: "ohmypi", model: "openai-codex/gpt-6.3-astra" };
+    for (const effort of ["off", "auto", "low", "medium", "high", "xhigh", "max"]) {
+      expect(() => validateDeclaredAdapterConfig("t3code_local", { ...astra, effort }, {})).not.toThrow();
+    }
+    for (const config of [
+      { effort: "high" }, { ...astra, effort: "minimal" }, { ...astra, effort: "persistent" },
+      { ...astra, effort: "high", options: { " thinking ": "medium" } },
+      { ...astra, model: "antigravity/gemini-4-neon", effort: "max" },
+    ]) expect(() => validateDeclaredAdapterConfig("t3code_local", config, {})).toThrow("Invalid declared");
+  });
+
   it.each([
     { options: { fast: "  " } }, { options: { fast: "a\0b" } }, { options: { "bad/key": true } },
     { options: { fast: 1 } }, { options: { fast: true, " fast ": false } },
