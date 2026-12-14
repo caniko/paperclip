@@ -5,6 +5,8 @@ import { agents, activityLog, approvals, authUsers, applyPendingMigrations, comp
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { createHeartbeatQueueTestDependencies } from "./helpers/heartbeat-queue.js";
+import * as deployment from "../deployment/runtime.js";
+import { environmentService } from "../services/environments.js";
 import { createHeartbeatQueue } from "../services/heartbeat/queue.js";
 import { createHeartbeatRunPreparation } from "../services/heartbeat/run-preparation.js";
 import { createHeartbeatScheduling } from "../services/heartbeat/scheduling.js";
@@ -136,6 +138,27 @@ describe.skipIf(!support.supported)("agent timer owned deadlines", () => {
     expect(await f.queue.nextTimerHeartbeatAt(f.agent, now)).toBe(now.getTime() + 600_000);
     expect(await f.queue.nextTimerHeartbeatAt({ ...f.agent, lastHeartbeatAt: new Date(now.getTime() + 2000) }, now))
       .toBe(now.getTime() + 602_000);
+  });
+
+  it("advances a Canicode timer without launching a projectless assignment", async () => {
+    const { company, agent } = await fixture({ enabled: true, intervalSec: 900, skipTimerWhenNoActionableWork: true });
+    const { id: environmentId } = await environmentService(db).ensureLocalEnvironment();
+    const adapterConfig = { command: "/bin/canicode", provider: "ohmypi", model: "openai-codex/gpt-6.3-astra" };
+    await db.update(agents).set({ adapterType: "t3code_local", adapterConfig: { ...adapterConfig, effort: "high" },
+      defaultEnvironmentId: environmentId }).where(eq(agents.id, agent.id));
+    vi.spyOn(deployment, "atlasExecutionPolicy").mockReturnValue({
+      home: "/unused", credentialFiles: {}, nativePolicy: { executable: "/unused/native", file: "/unused/policy" },
+      admissions: [{ ...adapterConfig, companyId: company.id, agentId: agent.id, environmentId,
+        adapterType: "t3code_local", product: "canicode", baseDir: "/unused", allowedWorkspaceRoots: ["/unused"],
+        options: { thinking: "high" } }],
+    });
+    await db.insert(issues).values({ companyId: company.id, title: "No project", status: "todo", assigneeAgentId: agent.id });
+    const heartbeat = heartbeatService(db);
+    const due = new Date(now.getTime() + 900_000);
+    expect(await heartbeat.nextAgentTimerAt(now)).toBe(due.getTime());
+    expect(await heartbeat.tickAgentTimers(due)).toEqual({ checked: 1, enqueued: 0, skipped: 1 });
+    expect(await heartbeat.nextAgentTimerAt(due)).toBe(due.getTime() + 900_000);
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agent.id))).toHaveLength(0);
   });
 
   it.each([{ enabled: false, intervalSec: 600 }, { enabled: true, intervalSec: 0 },
