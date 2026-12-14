@@ -244,7 +244,7 @@ export async function prepareHeartbeatWorkspace(db: Db, input: HeartbeatWorkspac
           await input.controllerLease.assertOwned();
           assertSelection(await reload());
           if (source !== identity.gitOwnerRoot) throw new Error("Atlas M3 source repository changed before worktree realization");
-          const targetPath = await assertAtlasWorktreePaths(binding, source, target);
+          const targetPath = await assertAtlasWorktreePaths(binding, source, target, input.task.issueId);
           const checkoutKey = await atlasM3CheckoutKey(targetPath, true);
           // The first target is the configured destination even when Git
           // subsequently tries to reuse a worktree registered elsewhere.
@@ -263,7 +263,7 @@ export async function prepareHeartbeatWorkspace(db: Db, input: HeartbeatWorkspac
           claimedCheckoutKey = checkoutKey;
         },
         beforeWorktreeReuse: async (source, target) => {
-          await assertAtlasLinkedWorktree(await assertAtlasWorktreePaths(binding, source, target), source);
+          await assertAtlasLinkedWorktree(await assertAtlasWorktreePaths(binding, source, target, input.task.issueId), source);
         },
       })
       : null;

@@ -14,7 +14,7 @@ import { and, eq } from "drizzle-orm";
 import { readRemoteWorkspaceAuthority, type Environment, type ExecutionWorkspace } from "@paperclipai/shared";
 import { atlasExecutionPolicy, atlasLocalWritableRoots, isAtlasT3CodeAdmission, readCredential, type AtlasAdmission, type AtlasSshAdmission, type AtlasT3CodeAdmission } from "../../deployment/runtime.js";
 import { forbidden } from "../../errors.js";
-import { checkCanicodeCapacity, evaluateCanicode } from "./canicode-policy.js";
+import { checkCanicodeCapacity, evaluateCanicode, withinCanicodeAssignment } from "./canicode-policy.js";
 import { AtlasM3CheckoutBusyError, type environmentService } from "../environments.js";
 import type { executionWorkspaceService } from "../execution-workspaces.js";
 import { resolveProjectDefaultWorkspaceId } from "../project-default-workspace.js";
@@ -337,10 +337,16 @@ export async function resolveAtlasT3Workspace(
       executionWorkspaceId: issues.executionWorkspaceId, workspaceBindingRevision: issues.workspaceBindingRevision,
       settings: issues.executionWorkspaceSettings, intent: issues.workspaceSelection,
     },
+    assignee: issues.assigneeAgentId, status: issues.status,
     issueRef: { id: issues.id, identifier: issues.identifier, title: issues.title },
   }).from(issues).where(and(eq(issues.id, issueId), eq(issues.companyId, binding.companyId))) : [];
   const issue = selectedIssue?.binding;
   if (issueId && !issue) throw forbidden("Atlas M3 issue workspace binding is unavailable");
+  const scope = binding.assignedWorktrees;
+  if (scope && (!withinCanicodeAssignment(binding, issue?.projectId ?? null, issueId)
+      || selectedIssue?.assignee !== binding.agentId || !["todo", "in_progress"].includes(selectedIssue.status))) {
+    throw forbidden("Canicode requires a current commissioned assignment");
+  }
   let worktree: ExecutionWorkspace | null = null;
   if (issue?.executionWorkspaceId) {
     worktree = await workspaces.getStoredById(binding.companyId, issue.executionWorkspaceId);
@@ -349,6 +355,10 @@ export async function resolveAtlasT3Workspace(
       || readRemoteWorkspaceAuthority(worktree.metadata)) {
       throw forbidden("Atlas M3 requires a bound local git worktree");
     }
+  }
+  if (scope && worktree && (worktree.projectId !== scope.projectId || worktree.sourceIssueId !== issueId
+      || worktree.mode !== "isolated_workspace")) {
+    throw forbidden("Canicode worktree does not belong to this assignment");
   }
   const projectId = worktree?.projectId ?? issue?.projectId ?? null;
   const taskDirectory = !worktree && !issue?.projectWorkspaceId && issue?.intent?.selection?.kind === "task_directory";
@@ -401,6 +411,9 @@ export async function resolveAtlasT3Workspace(
     : effectiveMode;
   const strategy = worktree || (!taskDirectory && mode === "isolated_workspace") ? "git_worktree" : "project_primary";
   if (strategy === "git_worktree" && !source?.cwd) throw forbidden("Atlas M3 project workspace directory is unavailable");
+  if (scope && (strategy !== "git_worktree" || source?.projectId !== scope.projectId || canonicalSourcePath !== scope.source)) {
+    throw forbidden("Canicode assignment requires its isolated Git source");
+  }
   const gitOwnerRoot = strategy === "git_worktree" ? await resolveGitOwnerRepoRoot(canonicalSourcePath, true) : null;
   if (worktree && gitOwnerRoot) await assertAtlasLinkedWorktree(cwd, gitOwnerRoot);
   else if (gitOwnerRoot) requireAtlasT3Workspace(binding, gitOwnerRoot);
@@ -409,12 +422,18 @@ export async function resolveAtlasT3Workspace(
     ? await resolveAtlasWorktreePath(binding, configuredParent.startsWith("~") || path.isAbsolute(configuredParent)
       ? resolveHomeAwarePath(configuredParent) : path.resolve(gitOwnerRoot, configuredParent))
     : null;
+  // Use the immutable issue ID, not a mutable title or project branch template.
+  const assignedBranch = scope ? `paperclip-${issueId}` : null;
+  if (scope && (gitOwnerRoot !== scope.source || worktreeParentDir !== scope.parent
+      || (worktree && cwd !== path.join(scope.parent, assignedBranch!)))) {
+    throw forbidden("Canicode assignment requires its commissioned worktree path");
+  }
   return {
     identity: {
       issue, projectId: resolvedProjectId, projectWorkspaceId: source?.id ?? null,
       canonicalSourcePath, cwd, checkoutKey: taskDirPath ?? await atlasM3CheckoutKey(cwd), strategy,
       ...(taskDirectory ? { taskDirectory: true } : {}),
-      worktreeParentDir, gitOwnerRoot, baseRef: baseRef ?? source?.repoRef ?? null, branchTemplate: branchTemplate ?? null,
+      worktreeParentDir, gitOwnerRoot, baseRef: baseRef ?? source?.repoRef ?? null, branchTemplate: assignedBranch ?? branchTemplate ?? null,
     },
     issueRef: selectedIssue?.issueRef ?? null,
     worktree, repoUrl: worktree?.repoUrl ?? source?.repoUrl ?? null,
@@ -422,9 +441,17 @@ export async function resolveAtlasT3Workspace(
   };
 }
 
-export async function assertAtlasWorktreePaths(binding: AtlasT3CodeAdmission, source: string, target: string) {
+export async function assertAtlasWorktreePaths(
+  binding: AtlasT3CodeAdmission, source: string, target: string, issueId: string | null,
+) {
   requireAtlasT3Workspace(binding, source);
-  return resolveAtlasWorktreePath(binding, target);
+  const resolved = await resolveAtlasWorktreePath(binding, target);
+  const scope = binding.assignedWorktrees;
+  if (scope && (source !== scope.source || !issueId || !scope.issueIds.includes(issueId)
+      || resolved !== path.join(scope.parent, `paperclip-${issueId}`))) {
+    throw forbidden("Canicode worktree destination does not match the assignment");
+  }
+  return resolved;
 }
 
 async function resolveAtlasWorktreePath(binding: AtlasT3CodeAdmission, target: string) {

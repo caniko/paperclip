@@ -23,11 +23,18 @@ interface Queue {
   runId: string;
 }
 
+// A controller restriction can narrow a native project grant, never replace it.
+export function withinCanicodeAssignment(binding: AtlasT3CodeAdmission, projectId: string | null, issueId: string | null) {
+  const scope = binding.assignedWorktrees;
+  return !scope || (projectId === scope.projectId && issueId !== null && scope.issueIds.includes(issueId));
+}
+
 // The controller transports observed facts. Only the pinned native helper decides
 // eligibility, capacity and delegation; a missing/old helper is not a fallback.
 export async function evaluateCanicode(
   binding: AtlasT3CodeAdmission, projectId: string | null, runId: string, issueId: string | null, queue?: Queue,
 ) {
+  if (!withinCanicodeAssignment(binding, projectId, issueId)) throw forbidden("Canicode assignment not commissioned");
   const policy = atlasExecutionPolicy()?.nativePolicy;
   if (!policy?.executable || !policy.file || !projectId) throw forbidden("Canicode requires a pinned native policy and Board project");
   const { companyId, agentId, environmentId, command, adapterType, provider, model, options } = binding;

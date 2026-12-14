@@ -367,10 +367,15 @@ describe("declarative startup credentials", () => {
     }).atlasExecutionPolicy!.admissions[0];
     expect(normalized).toMatchObject({ options: { fast: true, thought_level: "high" } });
     expect(accepts([{ ...m3, command: "/opt/canicode/C2.EXE", product: "canicode" }])).toBe(false);
+    const assignedWorktrees = {
+      projectId: "37627663-6988-49d5-9725-9415a706e492", issueIds: ["a7518376-0038-4d53-a165-58fb26d7783f"],
+      source: "/srv/workspace/source", parent: "/srv/workspace/assigned",
+    };
+    expect(accepts([{ ...m3, assignedWorktrees }])).toBe(false);
     expect(deploymentDescriptorSchema.safeParse({
       ...descriptor,
       atlasExecutionPolicy: {
-        admissions: [{ ...m3, command: "/opt/canicode/C2.EXE", product: "canicode" }],
+        admissions: [{ ...m3, command: "/opt/canicode/C2.EXE", product: "canicode", assignedWorktrees }],
         canicodeAdmissionPrivateKeyFile: "/run/paperclip/canicode-signing-key",
       },
     }).success).toBe(true);

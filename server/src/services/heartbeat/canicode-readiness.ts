@@ -4,7 +4,7 @@ import { agents, environments, environmentLeases, type Db } from "@paperclipai/d
 import { atlasExecutionPolicy, isAtlasT3CodeAdmission } from "../../deployment/runtime.js";
 import { HttpError } from "../../errors.js";
 import { atlasAdmissionForAgent } from "./atlas-execution.js";
-import { evaluateCanicode } from "./canicode-policy.js";
+import { evaluateCanicode, withinCanicodeAssignment } from "./canicode-policy.js";
 
 // A negative scheduling hint, never a launch grant. Real admission and the
 // reservation transaction both repeat native checks with the actual run id.
@@ -40,6 +40,7 @@ export async function canicodeRoute(agent: Parameters<typeof atlasAdmissionForAg
   try {
     const binding = atlasAdmissionForAgent(agent, agent.companyId);
     if (!binding || !isAtlasT3CodeAdmission(binding)) return "binding_mismatch";
+    if (!withinCanicodeAssignment(binding, projectId, issueId)) return "route_not_qualified";
     // The pinned policy is immutable. Missing grants need no process; a
     // matching grant still needs the native decision. Exceptions key by run.
     const index = await routeIndex(policy, policy.file);

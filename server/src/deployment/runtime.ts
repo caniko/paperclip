@@ -68,6 +68,12 @@ const atlasAdmissionSchema = z.discriminatedUnion("adapterType", [
     model: z.string().min(1).max(256).regex(/^(?!-)(?:[^/\s\p{C}#]+\/)*[^/\s\p{C}#]+$/u),
     options: t3OptionsSchema.optional(),
     allowedWorkspaceRoots: z.array(runtimeFile).min(1).readonly(),
+    assignedWorktrees: z.object({
+      projectId: z.string().uuid(),
+      issueIds: z.array(z.string().uuid()).min(1).readonly(),
+      source: runtimeFile,
+      parent: runtimeFile,
+    }).strict().readonly().optional(),
     instructionsFilePath: nixStoreFile.optional(),
   }).strict(),
 ]);
@@ -95,7 +101,8 @@ const atlasExecutionPolicySchema = z.object({
   .refine(({ admissions }) => admissions.every(binding => {
     if (!isAtlasT3CodeAdmission(binding)) return true;
     const product = admissionProduct(binding);
-    return product !== null && (binding.canicodeEnvironmentId === undefined || product === "canicode");
+    return product !== null && (product === "canicode"
+      || (binding.canicodeEnvironmentId === undefined && binding.assignedWorktrees === undefined));
   }), "Contradictory Atlas daemon product configuration")
   .refine(({ admissions, m3AdmissionPrivateKeyFile }) => m3AdmissionPrivateKeyFile !== undefined
     || !admissions.some(binding => {

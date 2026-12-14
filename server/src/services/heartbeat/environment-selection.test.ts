@@ -12,7 +12,7 @@ import { AtlasM3CheckoutBusyError, EnvironmentCapacityExhaustedError, environmen
 import { executionWorkspaceService } from "../execution-workspaces.js";
 import { instanceSettingsService } from "../instance-settings.js";
 import { resolveSshAuthenticationBeforeRouting, selectHeartbeatEnvironment, selectHeartbeatOverflowEnvironmentId, type HeartbeatEnvironmentSelectionInput } from "./environment-selection.js";
-import { acquireAtlasExecution, assertAtlasDispatch, assertAtlasEnvironment, atlasAdmissionForAgent, materializeAtlasTaskDirectory, pinnedAtlasT3Config, prepareAtlasScratch, prepareAtlasT3Target, resolveAtlasT3Workspace } from "./atlas-execution.js";
+import { acquireAtlasExecution, assertAtlasDispatch, assertAtlasEnvironment, assertAtlasWorktreePaths, atlasAdmissionForAgent, materializeAtlasTaskDirectory, pinnedAtlasT3Config, prepareAtlasScratch, prepareAtlasT3Target, resolveAtlasT3Workspace } from "./atlas-execution.js";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import { atlasExecutionPolicy, type AtlasAdmission } from "../../deployment/runtime.js";
 import type { Environment, EnvironmentLease } from "@paperclipai/shared";
@@ -621,6 +621,54 @@ describe.skipIf(!support.supported)("heartbeat environment selection boundary", 
     }).where(eq(environmentLeases.id, held!.id));
     expect(await service.releaseLease(held!.id)).toMatchObject({ status: "released" });
     await expect(reserve(aliasIssue!, agent!.id)).resolves.toMatchObject({ lease: { status: "active" } });
+  });
+
+  it("rechecks the assignment, owner and issue-specific destination before allowing scoped Canicode work", async () => {
+    const { input, issue, project } = await fixture();
+    const { companyId, id: agentId } = input.agent;
+    const root = await mkdtemp(join(home, "assigned-"));
+    const source = join(root, "repo"), parent = join(root, "assigned");
+    const branch = `paperclip-${issue.id}`, cwd = join(parent, branch);
+    const options = { env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_SYSTEM: "/dev/null" } };
+    execFileSync("git", ["init", "-q", source], options);
+    execFileSync("git", ["-C", source, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
+      "commit", "-qm", "Initial", "--allow-empty"], options);
+    const [workspace] = await db.insert(projectWorkspaces).values({ companyId, projectId: project.id,
+      name: "Assigned source", cwd: source, sourceType: "local_path", isPrimary: true }).returning();
+    const scope = { projectId: project.id, issueIds: [issue.id], source, parent };
+    const binding = {
+      adapterType: "t3code_local", companyId, agentId, environmentId: randomUUID(), product: "canicode",
+      command: "/bin/canicode", baseDir: home, provider: "ohmypi", model: "model", allowedWorkspaceRoots: [root],
+      assignedWorktrees: scope,
+    } as const;
+    const resolve = (assignedWorktrees = scope) => resolveAtlasT3Workspace(
+      db, { ...binding, assignedWorktrees }, issue.id, executionWorkspaceService(db));
+    await db.update(issues).set({ status: "in_progress", projectWorkspaceId: workspace.id }).where(eq(issues.id, issue.id));
+    await instanceSettingsService(db).updateExperimental({ enableIsolatedWorkspaces: true });
+    try {
+      await expect(resolve()).rejects.toThrow("isolated Git source");
+      await db.update(projects).set({ executionWorkspacePolicy: {
+        enabled: true, defaultMode: "isolated_workspace", workspaceStrategy: { type: "git_worktree", worktreeParentDir: parent },
+      } }).where(eq(projects.id, project.id));
+      await expect(resolve()).resolves.toMatchObject({ identity: { branchTemplate: branch, worktreeParentDir: parent } });
+      await expect(resolve({ ...scope, issueIds: [randomUUID()] })).rejects.toThrow("current commissioned assignment");
+      await expect(resolve({ ...scope, projectId: randomUUID() })).rejects.toThrow("current commissioned assignment");
+      await expect(resolve({ ...scope, source: root })).rejects.toThrow("isolated Git source");
+      await expect(resolve({ ...scope, parent: root })).rejects.toThrow("commissioned worktree path");
+      await expect(assertAtlasWorktreePaths(binding, source, join(parent, "other"), issue.id)).rejects.toThrow("destination");
+      await expect(assertAtlasWorktreePaths(binding, source, cwd, issue.id)).resolves.toBe(cwd);
+      execFileSync("git", ["-C", source, "worktree", "add", "-qb", branch, cwd], options);
+      const [tree] = await db.insert(executionWorkspaces).values({ companyId, projectId: project.id, projectWorkspaceId: workspace.id,
+        sourceIssueId: issue.id, name: branch, mode: "isolated_workspace", strategyType: "git_worktree", providerType: "git_worktree", cwd }).returning();
+      await db.update(issues).set({ executionWorkspaceId: tree.id }).where(eq(issues.id, issue.id));
+      await expect(resolve()).resolves.toMatchObject({ identity: { cwd, strategy: "git_worktree" } });
+      await db.update(executionWorkspaces).set({ sourceIssueId: null }).where(eq(executionWorkspaces.id, tree.id));
+      await expect(resolve()).rejects.toThrow("does not belong to this assignment");
+      await db.update(issues).set({ assigneeAgentId: null }).where(eq(issues.id, issue.id));
+      await expect(resolve()).rejects.toThrow("current commissioned assignment");
+    } finally {
+      await instanceSettingsService(db).updateExperimental({ enableIsolatedWorkspaces: false });
+    }
   });
 
   it("resolves the worktree parent against the Git owner and rejects an out-of-root owner before lease reservation", async () => {
