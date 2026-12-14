@@ -38,6 +38,7 @@ import { ConfigurationIncompleteFailure } from "./run-preparation.js";
 import { resolveNativeRecoveryExecutionWorkspaceBinding, resolveExecutionWorkspaceReuseRequestForIssue, WorkspaceValidationFailure } from "./workspaces.js";
 import { environmentOverflowDeps, selectOverflowEnvironmentId } from "./environment-overflow.js";
 import { assertAtlasEnvironment, atlasAdmissionForAgent, resolveAtlasT3Workspace } from "./atlas-execution.js";
+import { nativeProduct } from "@paperclipai/adapter-t3code-local/admission";
 import { isAtlasT3CodeAdmission } from "../../deployment/runtime.js";
 import { isDeepStrictEqual } from "node:util";
 
@@ -165,6 +166,14 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
     const worktree = resolvedAtlas?.worktree ?? null;
     const intent = taskWorkspaceIntent?.selection;
     const isolated = atlasWorkspace?.strategy === "git_worktree";
+    const retry = input.task.freshWorkspace;
+    const canRetry = retry && local && !atlasBinding.assignedWorktrees && isolated && issueId &&
+      issueRef?.projectWorkspaceId && nativeProduct(atlasBinding.command, {}, atlasBinding.product) === "canicode";
+    // A previous writer may still own the issue's usual branch. Reserve a new one for this run.
+    const atlasFreshBranch = canRetry && !worktree && retry?.mode === "fresh_isolated_workspace"
+      ? `paperclip-retry-${run.id}` : null;
+    const verifiedReuse = canRetry && worktree && retry?.mode === "reuse_issue_workspace" &&
+      retry.workspaceId === worktree.id && retry.cwd === atlasWorkspace.cwd && worktree.sourceIssueId === issueId;
     const registeredIntent = taskWorkspaceIntent?.source !== "operator_cwd" && (
       intent?.kind === "configured_source" && intent.mode === (isolated ? "managed_isolated" : "shared") &&
         intent.projectWorkspaceId === issueRef?.projectWorkspaceId ||
@@ -177,7 +186,8 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
       setting == null || (key === "mode" && (setting === mode || setting === "inherit" || (worktree && setting === "reuse_existing"))) ||
       (key === "sharedWorkspaceConcurrency" && (setting === "auto" || setting === "serialize" || setting === "allow")) ||
       (key === "workspaceStrategy" && parseObject(setting).type === strategy &&
-        Object.entries(parseObject(setting)).every(([name, value]) => name === "type" || value == null)),
+        Object.entries(parseObject(setting)).every(([name, value]) => name === "type" || value == null ||
+          (name === "baseRef" && isolated && value === atlasWorkspace.baseRef))),
     );
     const unsupportedWorkspace = local
       ? ((issueRef?.executionWorkspaceId || boundSourceWorkspace) && !worktree) ||
@@ -191,7 +201,7 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
         hasSelectedWorkspaceSource || workspaceProjectContext?.hasWorkspace || taskWorkspaceIntent || projectExecutionWorkspacePolicy;
     if (run.runtimeMode === "native" || heartbeatExternalProvider({ run, agent }) || resolveProviderApiPlacement({ run, agent }) ||
         trustPreset.kind !== "standard" || issueAssigneeOverrides || unsupportedWorkspace ||
-        (!local && issueExecutionWorkspaceSettings) || input.task.freshWorkspace) {
+        (!local && issueExecutionWorkspaceSettings) || (retry && !atlasFreshBranch && !verifiedReuse)) {
       throw new Error(local
         ? "Atlas M3 permits only its controller-allowed workspace without execution overrides"
         : "Atlas permits only fresh controller-selected scratch without execution overrides");
@@ -233,7 +243,7 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
     // The local lease uses this canonical workspace snapshot as its lock key.
     // Preparation and dispatch must re-resolve it, not derive another path.
     return {
-      atlasWorkspace,
+      atlasWorkspace, atlasFreshBranch,
       persistedRunnerProfile: {}, persistedNativeExecutionInput: null, isDotRun: false, providerApiPlacement: null,
       existingExecutionWorkspace: null, nativeRecoveryExecutionWorkspaceId: null, workspaceReuseRequest,
       requestedShouldReuseExisting: false, reusableExistingExecutionWorkspace: worktree, requestedReusableExecutionWorkspaceConfig: null,
@@ -713,7 +723,7 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
     ],
   }));
   return {
-    atlasWorkspace: null,
+    atlasWorkspace: null, atlasFreshBranch: null,
     persistedRunnerProfile,
     persistedNativeExecutionInput,
     isDotRun,

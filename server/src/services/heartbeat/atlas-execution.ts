@@ -418,6 +418,22 @@ export async function resolveAtlasT3Workspace(
   if (worktree && gitOwnerRoot) await assertAtlasLinkedWorktree(cwd, gitOwnerRoot);
   else if (gitOwnerRoot) requireAtlasT3Workspace(binding, gitOwnerRoot);
   const { worktreeParentDir: configuredParent, baseRef, branchTemplate } = policy?.workspaceStrategy ?? {};
+  const projectBase = baseRef ?? source?.repoRef ?? null;
+  const pinnedBase = issueSettings?.workspaceStrategy?.baseRef;
+  if (pinnedBase != null) {
+    // A task can freeze the controller's local commit, never select another ref.
+    if (scope || !gitOwnerRoot || !projectBase || !/^[0-9a-f]{40}$/.test(pinnedBase) ||
+        nativeProduct(binding.command, {}, binding.product) !== "canicode") {
+      throw forbidden("Atlas M3 permits only its controller-allowed workspace without execution overrides");
+    }
+    const git = sanitizedWorkspaceGit(["rev-parse", "--verify", "--end-of-options", `${projectBase}^{commit}`]);
+    const expected = worktree ? worktree.baseRef : (await execFileAsync("git", git.args, {
+      cwd: gitOwnerRoot, env: git.env, timeout: 30_000,
+    })).stdout.trim();
+    if (pinnedBase !== expected || (worktree && worktree.sourceIssueId !== issueId)) {
+      throw forbidden("Atlas M3 permits only its controller-allowed workspace without execution overrides");
+    }
+  }
   const worktreeParentDir = gitOwnerRoot && configuredParent
     ? await resolveAtlasWorktreePath(binding, configuredParent.startsWith("~") || path.isAbsolute(configuredParent)
       ? resolveHomeAwarePath(configuredParent) : path.resolve(gitOwnerRoot, configuredParent))
@@ -433,7 +449,7 @@ export async function resolveAtlasT3Workspace(
       issue, projectId: resolvedProjectId, projectWorkspaceId: source?.id ?? null,
       canonicalSourcePath, cwd, checkoutKey: taskDirPath ?? await atlasM3CheckoutKey(cwd), strategy,
       ...(taskDirectory ? { taskDirectory: true } : {}),
-      worktreeParentDir, gitOwnerRoot, baseRef: baseRef ?? source?.repoRef ?? null, branchTemplate: assignedBranch ?? branchTemplate ?? null,
+      worktreeParentDir, gitOwnerRoot, baseRef: pinnedBase ?? projectBase, branchTemplate: assignedBranch ?? branchTemplate ?? null,
     },
     issueRef: selectedIssue?.issueRef ?? null,
     worktree, repoUrl: worktree?.repoUrl ?? source?.repoUrl ?? null,

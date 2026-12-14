@@ -158,6 +158,7 @@ export interface HeartbeatWorkspacePreparationInput {
   environment: {
     atlasLease?: Awaited<ReturnType<typeof acquireAtlasExecution>> | null;
     atlasWorkspace?: AtlasT3WorkspaceSelection | null;
+    atlasFreshBranch?: string | null;
     selectedEnvironmentId: string | null;
     localEnvironment: Environment;
     selectedEnvironmentForConfig: Environment | null;
@@ -201,6 +202,33 @@ function readNonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value : null;
 }
 
+async function attachFreshWorkspaceRecovery(
+  db: Db, input: HeartbeatWorkspacePreparationInput, cwd: string, providerFresh?: PluginFreshWorkspace,
+) {
+  const { issueId, freshWorkspace, context } = input.task;
+  if (!issueId || freshWorkspace?.mode !== "fresh_isolated_workspace") return;
+  const { companyId } = input.agent;
+  const { sourceRunId } = freshWorkspace;
+  const recoveredFiles = providerFresh ? providerFresh.recoverySnapshots.map(snapshot => ({
+    operationId: snapshot.operationId, sourceRunId: snapshot.sourceRunId,
+    path: `.paperclip-recovered/${snapshot.operationId}`,
+  })) : (await attachPreservedWorkspaceSnapshots({ db, companyId, issueId, sourceRunIds: [sourceRunId], cwd }))
+    .map(snapshot => ({ ...snapshot, path: path.relative(cwd, snapshot.path) }));
+  context.recoveredWorkspaceFiles = recoveredFiles;
+  // Atlas only exposes the newly admitted checkout, never a prior writer's directory.
+  const priorWorkspace = providerFresh || input.environment.atlasWorkspace ? null : await describeRetainedPriorWorkspace(db, {
+    companyId, issueId, sourceRunId, successorRunId: input.run.id, freshCwd: cwd });
+  if (priorWorkspace) context.priorWorkspace = priorWorkspace;
+  const continuation = context.executionContinuation as import("@paperclipai/shared").ExecutionContinuationEnvelope | null;
+  if (continuation) {
+    continuation.recoveredFiles = recoveredFiles;
+    if (priorWorkspace) continuation.priorWorkspace = priorWorkspace;
+    // The wake was assembled before filesystem preparation.
+    const wake = context.paperclipWake as Record<string, unknown> | undefined;
+    if (wake) wake.executionContinuation = continuation;
+  }
+}
+
 export async function prepareHeartbeatWorkspace(db: Db, input: HeartbeatWorkspacePreparationInput) {
   const binding = atlasAdmissionForAgent(input.agent, input.run.companyId);
   if (binding) {
@@ -231,6 +259,7 @@ export async function prepareHeartbeatWorkspace(db: Db, input: HeartbeatWorkspac
     let persistedAtlasWorkspace = worktree ?? null;
     let claimedCheckoutKey: string | undefined;
     let freshWorktreePath: string | undefined;
+    const { atlasFreshBranch } = input.environment;
     const realized = local && reload && workspace && identity?.strategy === "git_worktree" && !worktree
       ? await realizeExecutionWorkspace({
         base: {
@@ -238,7 +267,8 @@ export async function prepareHeartbeatWorkspace(db: Db, input: HeartbeatWorkspac
           workspaceId: identity.projectWorkspaceId, repoUrl: workspace.repoUrl, repoRef: identity.baseRef,
         },
         config: { workspaceStrategy: { type: "git_worktree", worktreeParentDir: identity.worktreeParentDir,
-          branchTemplate: identity.branchTemplate } },
+          branchTemplate: atlasFreshBranch ?? identity.branchTemplate } },
+        requireNewWorktree: Boolean(atlasFreshBranch || input.policy.issueExecutionWorkspaceSettings?.workspaceStrategy?.baseRef),
         issue: input.task.issueRef, agent: input.agent, skipHostProvision: true, sanitizeGitExecution: true,
         beforeSourceCopy: async (source, target) => {
           await input.controllerLease.assertOwned();
@@ -283,6 +313,7 @@ export async function prepareHeartbeatWorkspace(db: Db, input: HeartbeatWorkspac
       await assertAtlasLinkedWorktree(cwd, identity.gitOwnerRoot!);
       const checkoutKey = cwd;
       if (checkoutKey !== claimedCheckoutKey) throw new Error("Atlas M3 worktree changed after its checkout claim");
+      if (atlasFreshBranch) await attachFreshWorkspaceRecovery(db, input, cwd);
       const issueId = input.task.issueId;
       const bound = await db.transaction(async transaction => {
         const tx = transaction as unknown as Db;
@@ -1395,29 +1426,7 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
         }),
     },
   ));
-  if (!remoteAuthority && input.task.freshWorkspace?.mode === "fresh_isolated_workspace" && issueId) {
-    const recoveredFiles = providerFresh ? providerFresh.recoverySnapshots.map(snapshot => ({
-      operationId: snapshot.operationId, sourceRunId: snapshot.sourceRunId,
-      path: `.paperclip-recovered/${snapshot.operationId}`,
-    })) : (await attachPreservedWorkspaceSnapshots({ db, companyId: agent.companyId,
-      issueId, sourceRunIds: [input.task.freshWorkspace.sourceRunId], cwd: executionWorkspace.cwd }))
-      .map(snapshot => ({ ...snapshot, path: path.relative(executionWorkspace.cwd, snapshot.path) }));
-    context.recoveredWorkspaceFiles = recoveredFiles;
-    // R2: never drop the previous attempt's files silently. Its directory stays
-    // as it was; tell the agent where it is and what it had changed.
-    const priorWorkspace = providerFresh ? null : await describeRetainedPriorWorkspace(db, { companyId: agent.companyId,
-      issueId, sourceRunId: input.task.freshWorkspace.sourceRunId, successorRunId: run.id, freshCwd: executionWorkspace.cwd });
-    if (priorWorkspace) context.priorWorkspace = priorWorkspace;
-    const continuation = context.executionContinuation as import("@paperclipai/shared").ExecutionContinuationEnvelope | null;
-    if (continuation) {
-      continuation.recoveredFiles = recoveredFiles;
-      if (priorWorkspace) continuation.priorWorkspace = priorWorkspace;
-      // The wake was assembled before filesystem preparation. Update that same
-      // server-authored envelope so every adapter receives the verified paths.
-      const wake = context.paperclipWake as Record<string, unknown> | undefined;
-      if (wake) wake.executionContinuation = continuation;
-    }
-  }
+  if (!remoteAuthority && fresh) await attachFreshWorkspaceRecovery(db, input, executionWorkspace.cwd, providerFresh);
   const resolvedProjectId =
     reusableExistingExecutionWorkspace
       ? reusableExistingExecutionWorkspace.projectId

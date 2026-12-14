@@ -21,6 +21,7 @@ import {
   executionWorkspaces,
   heartbeatRunEvents,
   heartbeatRuns,
+  issueRecoveryActions,
   issues,
   projects,
   projectWorkspaces,
@@ -544,7 +545,7 @@ describeEmbeddedPostgres("heartbeat local environment lifecycle", () => {
     "dispatch-binding-change", "dispatch-policy-change", "override", "missing", "escape", "remote", "unverified",
     "missing-daemon-run-id", "waiting", "timeout", "cancelled", "token-refresh", "canicode-waiting", "canicode-missing-key",
     "c2-early-stop", "canicode-stop-spawn-race", "canicode-recovered-stop", "canicode-recover-lease", "canicode-recover-queued",
-    "canicode-refused-start",
+    "canicode-refused-start", "canicode-fresh-continuation", "canicode-pinned-base", "canicode-foreign-base",
     "canicode-undrained", "canicode-late-stop", "canicode-launcher-other-checkout", "canicode-launcher-disappears"] as const)(
     "dispatches the Atlas daemon only on its pinned local workspace (%s)", async (kind) => {
     const companyId = randomUUID(), agentId = randomUUID();
@@ -577,16 +578,18 @@ describeEmbeddedPostgres("heartbeat local environment lifecycle", () => {
     const singleSlot = capacityCollision || capacityExhausted;
     const defaultIsolation = kind === "default-isolation" || retargetParent;
     const explicitStrategy = kind === "fresh-worktree";
-    const repoRef = kind === "repo-ref" || kind === "repo-ref-drift";
+    const pinnedBase = kind === "canicode-pinned-base" || kind === "canicode-foreign-base";
+    const repoRef = pinnedBase || kind === "repo-ref" || kind === "repo-ref-drift";
     const destinationFilter = kind === "destination-filter";
     const primaryBranch = kind === "primary-branch";
-    const isolated = explicitStrategy || kind === "worktree-escape" || heldWorktree || claimContention || defaultIsolation || singleSlot ||
+    const freshContinuation = kind === "canicode-fresh-continuation";
+    const isolated = freshContinuation || explicitStrategy || kind === "worktree-escape" || heldWorktree || claimContention || defaultIsolation || singleSlot ||
       repoRef || destinationFilter || primaryBranch;
     const worktreeDrift = kind === "preparation-worktree-drift" || kind === "dispatch-worktree-drift";
     const fakeBinding = kind === "fake-worktree" || kind === "foreign-worktree" || kind === "wrong-back-pointer";
     const boundWorktree = kind === "worktree" || fakeBinding || worktreeDrift;
     const dispatchDrift = kind === "dispatch-binding-change" || kind === "dispatch-policy-change" || kind === "dispatch-worktree-drift";
-    const refused = dispatchDrift || worktreeDrift || fakeBinding || destinationFilter || primaryBranch || kind === "repo-ref-drift" ||
+    const refused = dispatchDrift || worktreeDrift || fakeBinding || destinationFilter || primaryBranch || kind === "repo-ref-drift" || kind === "canicode-foreign-base" ||
       ["operator-branch", "missing", "escape", "remote", "binding-change", "worktree-escape", "override"].includes(kind);
     const missingDaemonRunId = kind === "missing-daemon-run-id";
     const waiting = kind === "waiting" || kind === "canicode-waiting" || heldWorktree || undrained;
@@ -601,7 +604,7 @@ describeEmbeddedPostgres("heartbeat local environment lifecycle", () => {
     const m3AdmissionPrivateKeyFile = join(home, "m3-admission.pem");
     const canicodeAdmissionPrivateKeyFile = join(home, "canicode-admission.pem");
     const invocationPath = join(home, "invocation.json");
-    let daemonIdle = lateStop;
+    let daemonIdle = lateStop || freshContinuation || pinnedBase;
     const admittedRunId = canicode ? "canicode-admitted-run" : "m3-run";
     let daemonQueued = recoverLease;
     let pendingBackgroundTasks = earlyStop || recoveredStop || undrained || recoverLease ? 1 : 0;
@@ -824,6 +827,13 @@ else {
         if (repoRef || primaryBranch) {
           execFileSync("git", ["-C", issueWorkspace, "tag", "fixture-base"], gitOptions);
           commit(issueWorkspace, "After base");
+        }
+        if (pinnedBase) {
+          const ref = kind === "canicode-pinned-base" ? "fixture-base" : "HEAD";
+          const baseRef = execFileSync("git", ["-C", issueWorkspace, "rev-parse", ref], gitOptions).toString().trim();
+          await db.update(issues).set({ workspaceSelection: null, executionWorkspaceSettings: {
+            mode: "isolated_workspace", workspaceStrategy: { type: "git_worktree", baseRef },
+          } }).where(eq(issues.id, issueId));
         }
         if (primaryBranch) {
           execFileSync("git", ["-C", issueWorkspace, "update-ref", "refs/remotes/origin/main", "main"], gitOptions);
@@ -1070,7 +1080,22 @@ else {
           ? environmentServices.AtlasM3CheckoutBusyError
           : environmentServices.EnvironmentCapacityExhaustedError);
       }
-      const queued = await heartbeat.invoke(agentId, "on_demand", issueId ? { issueId } : {}, "manual");
+      const wake: Record<string, unknown> = issueId ? { issueId } : {};
+      if (freshContinuation) {
+        await mkdir(worktreeParentDir, { recursive: true });
+        execFileSync("git", ["-C", issueWorkspace, "worktree", "add", "-qb", branch, configuredWorktree]);
+        await writeFile(join(configuredWorktree, "unfinished"), "retain me");
+        const sourceRunId = randomUUID();
+        await db.insert(heartbeatRuns).values({ id: sourceRunId, companyId, agentId, issueId, status: "failed",
+          finishedAt: new Date(), errorCode: "process_lost", contextSnapshot: { issueId } });
+        const [action] = await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: issueId!,
+          kind: "active_run_watchdog", status: "resolved", outcome: "restored", ownerType: "system",
+          cause: "fresh_continuation", fingerprint: `fresh-continuation:${sourceRunId}`, nextAction: "continued",
+          evidence: { runId: sourceRunId, freshContinuation: { isolation: "fresh_isolated_workspace", sourceRunId } },
+        }).returning();
+        Object.assign(wake, { freshContinuationIsolation: action!.id, forceFreshSession: true, previousRunId: sourceRunId });
+      }
+      const queued = await heartbeat.invoke(agentId, "on_demand", wake, "manual");
       expect(queued).not.toBeNull();
       if (lateStop) {
         const adapterResult = await accountingEntered.promise;
@@ -1192,7 +1217,7 @@ else {
           : destinationFilter ? "external Git filters"
           : dispatchDrift ? "workspace binding changed before dispatch"
           : kind === "operator-branch" ? 'does not support execution workspace mode "operator_branch"'
-          : kind === "override" ? "without execution overrides"
+          : kind === "override" || kind === "canicode-foreign-base" ? "without execution overrides"
           : kind === "remote" ? "requires a local project workspace" : "allowed workspace root";
         expect(finished).toMatchObject({
           status: "failed", errorCode: dispatchDrift ? "adapter_failed" : "setup_failed",
@@ -1258,7 +1283,13 @@ else {
       }
       const invocation = JSON.parse(await readFile(invocationPath, "utf8"));
       if (isolated) {
-        expect(invocation.cwd).toMatch(`${await realpath(worktreeParentDir)}/${explicitStrategy ? "atlas-ATLM-1" : "ATLM-1-"}`);
+        if (freshContinuation) {
+          expect(invocation.cwd).toBe(join(await realpath(worktreeParentDir), `paperclip-retry-${queued!.id}`));
+          expect(await readFile(join(configuredWorktree, "unfinished"), "utf8")).toBe("retain me");
+          await expect(readFile(join(invocation.cwd, "unfinished"))).rejects.toMatchObject({ code: "ENOENT" });
+        } else {
+          expect(invocation.cwd).toMatch(`${await realpath(worktreeParentDir)}/${explicitStrategy ? "atlas-ATLM-1" : "ATLM-1-"}`);
+        }
         const git = (cwd: string, args: string[]) => execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8" }).replace(/\r?\n$/, "");
         expect(git(invocation.cwd, ["rev-parse", "--show-toplevel"])).toBe(invocation.cwd);
         if (explicitStrategy) {

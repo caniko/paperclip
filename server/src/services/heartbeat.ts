@@ -3009,14 +3009,17 @@ export function heartbeatService(
         return { ...selection, sourceWorkspaceConfig };
       };
       let workspaceSelection = await selectWorkspace();
+      const atlasLeaseWorkspace = workspaceSelection.atlasWorkspace && workspaceSelection.atlasFreshBranch
+        ? { ...workspaceSelection.atlasWorkspace, branchTemplate: workspaceSelection.atlasFreshBranch }
+        : workspaceSelection.atlasWorkspace;
       const deferWorkspaceContention = async (error: unknown): Promise<never> => {
         const wasIssueAssignee = issueContext?.assigneeAgentId === agent.id;
-        if (error instanceof AtlasM3CheckoutBusyError && atlasBinding?.adapterType === "t3code_local" && workspaceSelection.atlasWorkspace) {
+        if (error instanceof AtlasM3CheckoutBusyError && atlasBinding?.adapterType === "t3code_local" && atlasLeaseWorkspace) {
           throw new WorkspaceBusyDeferral({
             holder: null,
             atlasWait: {
               incumbentClaim: error.incumbentClaim,
-              workspaceBinding: await atlasM3WorkspaceWaitBinding(atlasBinding, issueId, workspaceSelection.atlasWorkspace, issueRef, agent, error.freshWorktree),
+              workspaceBinding: await atlasM3WorkspaceWaitBinding(atlasBinding, issueId, atlasLeaseWorkspace, issueRef, agent, error.freshWorktree),
             },
             deferralAttempt: run.scheduledRetryReason === WORKSPACE_BUSY_RETRY_REASON ? (run.scheduledRetryAttempt ?? 0) : 0,
             wasIssueAssignee,
@@ -3029,7 +3032,7 @@ export function heartbeatService(
       };
       const atlasLease = atlasBinding ? await acquireAtlasExecution({
         environments: environmentsSvc, binding: atlasBinding, runId: run.id, issueId,
-        workspace: workspaceSelection.atlasWorkspace,
+        workspace: atlasLeaseWorkspace,
         worktreeContext: { issue: issueRef, agent },
         assertOwned: controllerLease.assertOwned,
       }).catch(deferWorkspaceContention) : null;

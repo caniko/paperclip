@@ -3546,6 +3546,7 @@ export async function realizeExecutionWorkspace(input: {
   resolveGitAuth?: GitRemoteAuthProvider | null;
   skipHostProvision?: boolean;
   sanitizeGitExecution?: boolean;
+  requireNewWorktree?: boolean;
   beforeSourceCopy?: (sourceCwd: string, targetCwd: string) => Promise<void>;
   beforeWorktreeReuse?: (sourceCwd: string, targetCwd: string) => Promise<void>;
   afterSourceCopy?: (sourceCwd: string, targetCwd: string) => Promise<void>;
@@ -3657,6 +3658,7 @@ export async function realizeExecutionWorkspace(input: {
   await fs.mkdir(worktreeParentDir, { recursive: true });
 
   async function reuseExistingWorktree(reusablePath: string, effectiveBranchName = branchName, extraWarnings: string[] = []) {
+    if (input.requireNewWorktree) throw new Error("Fresh workspace cannot reuse a previous checkout");
     await input.beforeWorktreeReuse?.(repoRoot, reusablePath);
     if (input.sanitizeGitExecution) await assertNoWorkspaceGitFilters(reusablePath);
     // An exact-branch attach must never move the requested branch, so skip
@@ -3927,7 +3929,7 @@ export async function realizeExecutionWorkspace(input: {
       failureLabel: `git worktree add ${worktreePath}`,
     });
   } catch (error) {
-    if (!gitErrorIncludes(error, "already exists")) {
+    if (input.requireNewWorktree || !gitErrorIncludes(error, "already exists")) {
       throw error;
     }
     try {
