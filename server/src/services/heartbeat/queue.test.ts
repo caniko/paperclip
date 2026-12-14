@@ -1,8 +1,13 @@
 import { randomUUID } from "node:crypto";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import * as deployment from "../../deployment/runtime.js";
+import * as readiness from "./canicode-readiness.js";
 import { contextCompactionService } from "../context-compaction.js";
 import { claimNativeSessionResumptions } from "../native-runtime/native-finalization-reconciler.js";
 import type { Db } from "@paperclipai/db";
-import { authUsers, agents, agentTaskSessions, agentWakeupRequests, budgetIncidents, budgetPolicies, caseHandoffs, cases, chatCompletionDeliveries, companies, companyMemberships, costEvents, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, heartbeatRuns, issueComments, issueRecoveryActions, issueThreadInteractions, issues, nativeRunFinalizations, routines, routineRuns } from "@paperclipai/db";
+import { authUsers, agents, agentTaskSessions, agentWakeupRequests, budgetIncidents, budgetPolicies, caseHandoffs, cases, chatCompletionDeliveries, companies, companyMemberships, costEvents, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, environments, heartbeatRuns, issueComments, issueRecoveryActions, issueThreadInteractions, issues, nativeRunFinalizations, routines, routineRuns } from "@paperclipai/db";
 import { eq, inArray, sql } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { resolveExternalTestDatabaseUrl } from "../../__tests__/helpers/external-test-database.js";
@@ -1519,6 +1524,65 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     expect(await queue.startNextQueuedRunForAgent(agent.id)).toEqual([expect.objectContaining({ id: run.id, status: "running" })]);
     expect(deps.executeRun).toHaveBeenCalledExactlyOnceWith(run.id);
   });
+
+  it.each(["same company", "other company", "refused peer", "drain", "simultaneous claims"])(
+    "shares one remaining Canicode slot without losing the queued waiter: %s", async kind => {
+      const [company, other] = await db.insert(companies).values([
+        { name: "Engineering", issuePrefix: "ENG" }, { name: "Platform", issuePrefix: "PLT" },
+      ]).returning();
+      const [env] = await db.select().from(environments).where(eq(environments.driver, "local"));
+      const worker = { adapterType: "t3code_local", status: "idle", defaultEnvironmentId: env.id,
+        runtimeConfig: { heartbeat: { maxConcurrentRuns: 4 } } };
+      const [lead, peer] = await db.insert(agents).values([
+        { ...worker, name: "Lead", companyId: company.id },
+        { ...worker, name: "Worker", companyId: kind === "same company" ? company.id : other.id },
+      ]).returning();
+      const [busy] = await db.insert(heartbeatRuns).values({ companyId: lead.companyId, agentId: lead.id,
+        status: "running", startedAt: new Date() }).returning();
+      await db.insert(environmentLeases).values({ companyId: lead.companyId, environmentId: env.id,
+        heartbeatRunId: busy.id, provider: "local", status: "active" });
+      const queued = await Promise.all([lead, peer].map(async agent => {
+        const owner = { companyId: agent.companyId, agentId: agent.id };
+        const [issue] = await db.insert(issues).values({ companyId: agent.companyId, title: agent.name,
+          status: "todo", assigneeAgentId: agent.id }).returning();
+        const [wake] = await db.insert(agentWakeupRequests).values({ ...owner, source: "assignment", status: "claimed" }).returning();
+        const [run] = await db.insert(heartbeatRuns).values({ ...owner, status: "queued", invocationSource: "assignment",
+          responsibleUserId: "queue-test-user", wakeupRequestId: wake.id, contextSnapshot: { issueId: issue.id } }).returning();
+        return run;
+      }));
+      const home = await mkdtemp(join(tmpdir(), "paperclip-refill-"));
+      const file = join(home, "policy.json");
+      const admissions = [lead, peer].map(agent => ({ companyId: agent.companyId, agentId: agent.id,
+        adapterType: "t3code_local" as const, product: "canicode" as const, environmentId: env.id, command: "/bin/false",
+        baseDir: home, allowedWorkspaceRoots: [home], provider: "test", model: "test" }));
+      await writeFile(file, JSON.stringify({ qualifications: admissions.map(({ agentId }) => ({ agentId, projectId: randomUUID() })) }));
+      const policy = vi.spyOn(deployment, "atlasExecutionPolicy").mockReturnValue({ home, admissions, credentialFiles: {}, nativePolicy: { file } });
+      const route = vi.spyOn(readiness, "canicodeRoute").mockImplementation(async agent =>
+        kind === "refused peer" && agent.id === peer.id ? "route_not_qualified" : null);
+      try {
+        await db.update(environments).set({ config: { capacity: { maxConcurrentRuns: 2 } } }).where(eq(environments.id, env.id));
+        const deps = callbacks(db);
+        deps.getAgent.mockImplementation(async id => [lead, peer].find(agent => agent.id === id)!);
+        const queue = createHeartbeatQueue(db, deps);
+        if (kind === "simultaneous claims") {
+          const claims = await Promise.all(queued.map(run => queue.claimQueuedRun(run)));
+          expect(claims.filter(Boolean)).toHaveLength(1);
+        } else {
+          if (kind === "drain") await queue.resumeQueuedRunsAfterDrain();
+          else await queue.refillAfterRun(lead.id);
+          expect(deps.executeRun).toHaveBeenCalledExactlyOnceWith(queued[kind === "refused peer" ? 0 : 1]!.id);
+        }
+        expect(await readiness.canicodeCapacity(db, env.id)).toEqual({ total: 2, available: 1 });
+        expect(await readiness.canicodeCapacity(db, env.id, "dispatch")).toEqual({ total: 2, available: 0 });
+        const rows = await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(inArray(heartbeatRuns.id, queued.map(run => run.id)));
+        expect(rows.map(row => row.status).sort()).toEqual(["queued", "running"]);
+      } finally {
+        route.mockRestore();
+        policy.mockRestore();
+        await rm(home, { recursive: true });
+        await db.update(environments).set({ config: env.config }).where(eq(environments.id, env.id));
+      }
+    });
 
   it("starts each claimed run before claiming the next, within the agent's concurrency cap", async () => {
     // A claim commits a 60 s legacy controller lease that only the run's own

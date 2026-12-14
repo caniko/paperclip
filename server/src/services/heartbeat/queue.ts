@@ -13,7 +13,7 @@ import { hasAutomaticInteractionDeliveryHold, INTERACTION_DELIVERY_DENIED, reche
 import { deferredWorkIntentWait } from "../work-intent-outbox.js";
 import { notifyIssueGraphRecovery } from "../issue-recovery-notifications.js";
 import { createHeartbeatTimerPolicy } from "./timer-policy.js";
-import { canicodeCapacity, canicodeRoute, usesCanicode } from "./canicode-readiness.js";
+import { canicodeCapacity, canicodeRefillPool, canicodeRoute, usesCanicode } from "./canicode-readiness.js";
 import { recordQueueRefusal } from "./queue-refusals.js";
 import { QUEUED_RUN_AGING_MS, RECOVERY_WAKE_REASONS, createQueuedRunDispatcher, hasQueuedRunAged, isPersonRequestedRun, queuedRunDispatchClass } from "./queued-run-dispatch-order.js";
 import { reserveAutomaticRunStart } from "../recovery/automatic-run-brake.js";
@@ -2378,24 +2378,50 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     const refreshing = refreshRunAdmission();
     if (refreshing) await refreshing;
     if (isRunAdmissionClosed() || (await getSchedulingSuppression()).suppressed) return;
-    const cutoff = await getWorktreeExecutionCutoff();
-    const queuedRuns = await db
-      .selectDistinct({ agentId: heartbeatRuns.agentId })
-      .from(heartbeatRuns)
-      .innerJoin(companies, eq(companies.id, heartbeatRuns.companyId))
-      .where(
-        and(
-          eq(heartbeatRuns.status, "queued"),
-          scope ? eq(heartbeatRuns.companyId, scope.companyId) : undefined,
-          eq(companies.status, "active"),
-          cutoff ? gte(heartbeatRuns.createdAt, cutoff) : undefined,
-        ),
-      );
-
-    for (const { agentId } of queuedRuns) {
+    for (const { agentId } of await queuedAgents(scope)) {
       // Company notifications include unrelated work. Only a global drain
       // release or a changed task stamp should break a refusal backoff.
       await startNextQueuedRunForAgent(agentId, true, !scope);
+    }
+  }
+
+  // Order by concurrent claims, then least recently served. Older queued
+  // tasks break ties without giving a deep backlog priority over idle peers.
+  async function queuedAgents(scope?: { companyId: string }, pool?: { environmentId: string; ids: string[] }) {
+    const cutoff = await getWorktreeExecutionCutoff();
+    const running = sql`count(*) filter (where ${heartbeatRuns.status} = 'running')`;
+    const oldest = sql`min(${heartbeatRuns.createdAt}) filter (where ${heartbeatRuns.status} = 'queued')`;
+    return db
+      .select({ agentId: agents.id })
+      .from(heartbeatRuns)
+      .innerJoin(companies, eq(companies.id, heartbeatRuns.companyId))
+      .innerJoin(agents, and(eq(agents.id, heartbeatRuns.agentId), eq(agents.companyId, heartbeatRuns.companyId)))
+      .where(
+        and(
+          or(eq(heartbeatRuns.status, "running"), and(eq(heartbeatRuns.status, "queued"),
+            cutoff ? gte(heartbeatRuns.createdAt, cutoff) : undefined)),
+          pool ? and(inArray(agents.id, pool.ids), eq(agents.defaultEnvironmentId, pool.environmentId),
+            eq(agents.adapterType, "t3code_local")) : undefined,
+          scope ? eq(heartbeatRuns.companyId, scope.companyId) : undefined,
+          eq(companies.status, "active"),
+        ),
+      )
+      .groupBy(agents.id)
+      .having(sql`${oldest} is not null`)
+      .orderBy(running, sql`${agents.lastHeartbeatAt} nulls first`, oldest, agents.id);
+  }
+
+  async function refillAfterRun(agentId: string) {
+    const pool = await canicodeRefillPool(agentId);
+    if (!pool) {
+      await startNextQueuedRunForAgent(agentId);
+      return;
+    }
+    if (isRunAdmissionClosed() || (await getSchedulingSuppression()).suppressed) return;
+    // Outside all agent locks: a refused or held peer must not strand the
+    // slot, and a successful handoff must not trigger an incumbent refill.
+    for (const peer of await queuedAgents(undefined, pool)) {
+      if ((await startNextQueuedRunForAgent(peer.agentId)).length) break;
     }
   }
 
@@ -2635,6 +2661,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const runningCount = await countRunningRunsForAgent(agentId);
       let availableSlots = Math.max(0, policy.maxConcurrentRuns - runningCount);
       if (availableSlots <= 0) return [];
+      const canicode = usesCanicode(agent);
+      if (canicode) {
+        const capacity = await canicodeCapacity(db, agent.defaultEnvironmentId, "dispatch");
+        if (!capacity?.available) return [];
+        availableSlots = Math.min(availableSlots, capacity.available);
+      }
 
       const queuedRuns = await listQueuedRunCandidates(agentId, cutoff);
       forgetSettledClaimBackoffs(agentId, queuedRuns);
@@ -2658,12 +2690,6 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
       const claimedRuns: Array<typeof heartbeatRuns.$inferSelect> = [];
       const slots: { full: boolean; reason?: string } = { full: false };
-      const canicode = usesCanicode(agent);
-      if (canicode) {
-        const capacity = await canicodeCapacity(db, agent.defaultEnvironmentId);
-        if (!capacity?.available) return [];
-        availableSlots = Math.min(availableSlots, capacity.available);
-      }
       let claimAttempts = 0;
       const triedThisPass: string[] = [];
       for (let candidate = dispatcher.next(); candidate; candidate = dispatcher.next()) {
@@ -5906,6 +5932,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     resumeQueuedRuns,
     resumeDeferredExecutionReceipts,
     resumeQueuedRunsAfterDrain,
+    refillAfterRun,
     resumeFreshQueuedRunsAtStartup,
     parseHeartbeatPolicy,
     nextTimerHeartbeatAt,

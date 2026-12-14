@@ -4639,7 +4639,7 @@ export function heartbeatService(
               logger.warn({ err, runId: run.id }, "failed to deliver settled tool reviews after execution cleanup");
             });
         }
-        await startNextQueuedRunForAgent(run.agentId);
+        await heartbeatQueue.refillAfterRun(run.agentId);
         if (latestRun && isHeartbeatRunTerminalStatus(latestRun.status)) {
           await notifyOtherAgentsQueuedOnSettledIssue(db, latestRun).catch(err => {
             logger.warn({ err, runId: run.id }, "failed to wake the task's next owner after execution cleanup");
