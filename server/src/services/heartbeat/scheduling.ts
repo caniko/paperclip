@@ -59,6 +59,9 @@ import { logger } from "../../middleware/logger.js";
 import { failRunnerGoalAction } from "../runner-goals.js";
 import { evaluateAgentInvokability } from "../agent-invokability.js";
 import { supportsUnscopedTimerHeartbeat } from "../heartbeat-policy.js";
+import { canicodeRoute, usesCanicode } from "./canicode-readiness.js";
+import type { AssignedWorkCheck } from "../recovery/assigned-work-sweep.js";
+import type { SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import type { issueService } from "../issues.js";
 import type { createHeartbeatQueue } from "./queue.js";
@@ -79,6 +82,11 @@ export interface HeartbeatSchedulingDependencies
   extends Pick<HeartbeatRetryDependencies, "getRun" | "getAgent" | "getWorktreeExecutionCutoff">,
     Pick<HeartbeatQueue, "enqueueWakeup" | "parseHeartbeatPolicy" | "nextTimerHeartbeatAt" | "claimDueTimerHeartbeat">,
     Pick<RunPreparation, "toAgentOrgRow" | "groupAgentOrgRowsByCompany"> {
+  assignedWork?: {
+    listSuspects(scope: { companyId: string; createdAfter?: Date | null; changed?: SQL },
+      cursor: string | null, limit: number): Promise<{ id: string }[]>;
+    checkIssue(scope: { companyId: string; issueId: string }): Promise<AssignedWorkCheck | null>;
+  };
   issuesSvc: Pick<ReturnType<typeof issueService>, "listReviewAttention" | "create">;
   scheduleBoundedRetryForRun: ReturnType<typeof createHeartbeatRetries>["scheduleBoundedRetryForRun"];
   getSchedulingSuppression: (fresh?: boolean) => Promise<{ suppressed: boolean }>;
@@ -1407,6 +1415,34 @@ export function createHeartbeatScheduling(
     return next;
   }
 
+  // Only the assigned-work owner can decide whether a stranded task may
+  // continue. A timer isn't a new user request and cannot override a Stop.
+  const timerCursors = new Map<string, string>();
+  async function repairCanicodeAssignment(agent: typeof agents.$inferSelect, canContinue: () => boolean) {
+    const sweep = dependencies.assignedWork;
+    if (!sweep) throw new Error("Canicode timers require assigned-work recovery");
+    const page = await sweep.listSuspects({
+      companyId: agent.companyId, createdAfter: await getWorktreeExecutionCutoff(),
+      changed: and(eq(issues.assigneeAgentId, agent.id), inArray(issues.status, ["todo", "in_progress"]),
+        sql`${issues.projectId} is not null`),
+    }, timerCursors.get(agent.id) ?? null, 32);
+    if (!page.length) { timerCursors.delete(agent.id); return false; }
+    const projects = await db.select({ id: issues.id, project: issues.projectId }).from(issues)
+      .where(and(eq(issues.companyId, agent.companyId), eq(issues.assigneeAgentId, agent.id),
+        inArray(issues.id, page.map(task => task.id))));
+    const byId = new Map(projects.map(row => [row.id, row.project]));
+    for (const task of page) {
+      if (!canContinue()) return false;
+      timerCursors.set(agent.id, task.id);
+      if (await canicodeRoute(agent, byId.get(task.id) ?? null, task.id, task.id)) continue;
+      const check = await sweep.checkIssue({ companyId: agent.companyId, issueId: task.id });
+      if (check?.outcome === "repaired" || check?.outcome === "started_saved_work_recovery") return true;
+      if (check?.outcome === "deferred_rate_limit") break;
+    }
+    if (page.length < 32) timerCursors.delete(agent.id);
+    return false;
+  }
+
   async function tickAgentTimers(now = new Date(), canContinue: () => boolean = () => true) {
     if (!canContinue() || (await getSchedulingSuppression(true)).suppressed) return { checked: 0, enqueued: 0, skipped: 0 };
     let checked = 0, enqueued = 0, skipped = 0;
@@ -1418,6 +1454,10 @@ export function createHeartbeatScheduling(
       if (!canContinue()) break;
       const timerClaim = await claimDueTimerHeartbeat(agent, now, intervalSec);
       if (!timerClaim) continue;
+      if (usesCanicode(agent)) {
+        if (await repairCanicodeAssignment(agent, canContinue)) enqueued++; else skipped++;
+        continue;
+      }
       const run = await enqueueWakeup(agent.id, {
         source: "timer", triggerDetail: "system", reason: "heartbeat_timer",
         requestedByActorType: "system", requestedByActorId: "heartbeat_scheduler",

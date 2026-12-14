@@ -15598,6 +15598,34 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
     expect(mockAdapterExecute).not.toHaveBeenCalled();
   });
 
+  it("looks through 64 proven capacity waits without bypassing a Stop or a fresh Board request", async () => {
+    const source = await seedCommittedChatControlStop();
+    let parentId = source.runId;
+    const waits = [];
+    for (let index = 0; index <= 64; index++) {
+      const child = await seedChatAutomaticChild(source, { parentId });
+      await db.update(agentWakeupRequests).set({ reason: "workspace_busy_retry",
+        payload: { issueId: source.issueId, retryOfRunId: parentId } }).where(eq(agentWakeupRequests.id, child.wakeupRequestId));
+      if (index < 64) {
+        await db.update(heartbeatRuns).set({ status: "cancelled", issueId: source.issueId, scopeKind: "issue",
+          scheduledRetryReason: "workspace_busy", errorCode: "workspace_busy", finishedAt: new Date(),
+          resultJson: { executionRecovery: { kind: "workspace_wait", providerWorkStarted: false },
+            cancellation: { source: "control_plane", expected: true, initiator: { type: "system" } } },
+        }).where(eq(heartbeatRuns.id, child.runId));
+        waits.push(child);
+      }
+      parentId = child.runId;
+    }
+    const scope = chatStopScope(source, parentId);
+    expect(await readChatControlRecoveryStop(db, scope)).toMatchObject({ kind: "stopped", sourceRunId: source.runId });
+    await db.insert(agentWakeupRequests).values({ companyId: source.companyId, agentId: source.agentId,
+      source: "on_demand", requestedByActorType: "user", status: "coalesced", runId: waits[10]!.runId,
+      payload: { issueId: source.issueId } });
+    expect(await readChatControlRecoveryStop(db, scope)).toEqual({ kind: "clear" });
+    await db.update(heartbeatRuns).set({ retryOfRunId: parentId }).where(eq(heartbeatRuns.id, waits[45]!.runId));
+    expect(await readChatControlRecoveryStop(db, scope)).toEqual({ kind: "unresolved" });
+  });
+
   it("defers exhausted automatic ancestry without claiming a close or launching work", async () => {
     const source = await seedCommittedChatControlStop();
     let parentId = source.runId;

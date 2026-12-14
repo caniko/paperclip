@@ -1029,11 +1029,13 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
       const signedAdmissionConfig = daemonBinding ? atlasSignedAdmissionConfig(daemonBinding) : null;
       let stopReceipt: Record<string, unknown> | undefined;
       let stopHoldArmed = false;
-      const persistM3StopState = async (verified: boolean) => {
+      const persistM3StopState = async (verified: boolean, admitted = false) => {
         if (!environmentLeaseId) throw new Error("Atlas M3 stop verification requires an active lease");
         const [updated] = await db.update(environmentLeases).set({
           metadata: sql`${environmentLeases.metadata} || ${JSON.stringify({
             stopVerificationRequired: true, stopVerified: verified,
+            ...(admitted ? { providerAdmittedAt: new Date().toISOString() } : {}),
+            ...(verified && stopReceipt?.runId ? { providerStoppedAt: new Date().toISOString() } : {}),
             ...(stopReceipt ? { atlasM3StopReceipt: stopReceipt } : {}),
           })}::jsonb`,
         }).where(and(eq(environmentLeases.id, environmentLeaseId), eq(environmentLeases.heartbeatRunId, run.id),
@@ -1087,7 +1089,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               } : onAdapterMeta,
               onAdmissionReceipt: daemonBinding ? async ({ threadId, admittedRunId }) => {
                 stopReceipt = { ...stopReceipt, threadId, runId: admittedRunId };
-                await persistM3StopState(false);
+                await persistM3StopState(false, true);
               } : undefined,
               onEvent: onAdapterEvent,
               onUsage: usageRecorder ? async receipt => { await usageRecorder.capture(receipt); } : undefined,

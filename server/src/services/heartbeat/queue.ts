@@ -13,6 +13,8 @@ import { hasAutomaticInteractionDeliveryHold, INTERACTION_DELIVERY_DENIED, reche
 import { deferredWorkIntentWait } from "../work-intent-outbox.js";
 import { notifyIssueGraphRecovery } from "../issue-recovery-notifications.js";
 import { createHeartbeatTimerPolicy } from "./timer-policy.js";
+import { canicodeCapacity, canicodeRoute, usesCanicode } from "./canicode-readiness.js";
+import { recordQueueRefusal } from "./queue-refusals.js";
 import { QUEUED_RUN_AGING_MS, RECOVERY_WAKE_REASONS, createQueuedRunDispatcher, hasQueuedRunAged, isPersonRequestedRun, queuedRunDispatchClass } from "./queued-run-dispatch-order.js";
 import { reserveAutomaticRunStart } from "../recovery/automatic-run-brake.js";
 import { queuedRunDispatchFacts } from "./queued-run-line.js";
@@ -661,6 +663,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     stage: "claim" | "dispatch",
     onClear: (tx: Db) => Promise<typeof heartbeatRuns.$inferSelect | null>,
     nativeRecovery = false,
+    claim?: { reason?: string },
   ) {
     const issueId = readNonEmptyString(
       parseObject(run.contextSnapshot).issueId,
@@ -798,7 +801,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               .where(eq(heartbeatRuns.id, current.id));
           return onClear(tx as unknown as Db);
         }
-        if (proof.kind === "unresolved" && stage === "claim") return null;
+        if (proof.kind === "unresolved" && stage === "claim") {
+          if (claim) claim.reason = CHAT_CONTROL_RECOVERY_UNRESOLVED_CODE;
+          return null;
+        }
         const now = new Date();
         const stopped = proof.kind === "stopped";
         const code = stopped
@@ -1027,7 +1033,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     companyAgents?: AgentOrgRow[],
     deferredPostCommitEffects?: WakeQueuePostCommitEffect[],
     deferredCancellations?: Array<() => Promise<void>>,
-    slots?: { full: boolean },
+    slots?: { full: boolean; reason?: string },
   ) {
     async function cancelAfterDispatchPass(cancel: () => Promise<unknown>) {
       const settle = async () => { await cancel(); };
@@ -1574,8 +1580,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                   },
                   true,
                 );
-                if (proof.kind === "unresolved")
+                if (proof.kind === "unresolved") {
+                  if (slots) slots.reason = CHAT_CONTROL_RECOVERY_UNRESOLVED_CODE;
                   return { kind: "stale" as const, run: null };
+                }
                 if (proof.kind === "stopped") {
                   const error =
                     "Automatic continuation stopped by the committed chat conversation close. Send a fresh request in chat or on the Board.";
@@ -1896,7 +1904,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             confirmRunAdmissionStillOpen(claimedRun);
             return claimedRun;
           });
-        }).catch((error: unknown) => {
+        }, false, slots).catch((error: unknown) => {
           if (error instanceof RunAdmissionClosedDuringClaim) return null;
           if (error instanceof AgentRunSlotsFull) {
             if (slots) slots.full = true;
@@ -2372,7 +2380,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     if (isRunAdmissionClosed() || (await getSchedulingSuppression()).suppressed) return;
     const cutoff = await getWorktreeExecutionCutoff();
     const queuedRuns = await db
-      .select({ agentId: heartbeatRuns.agentId })
+      .selectDistinct({ agentId: heartbeatRuns.agentId })
       .from(heartbeatRuns)
       .innerJoin(companies, eq(companies.id, heartbeatRuns.companyId))
       .where(
@@ -2384,9 +2392,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         ),
       );
 
-    const agentIds = [...new Set(queuedRuns.map((r) => r.agentId))];
-    for (const agentId of agentIds) {
-      await startNextQueuedRunForAgent(agentId, true, true);
+    for (const { agentId } of queuedRuns) {
+      // Company notifications include unrelated work. Only a global drain
+      // release or a changed task stamp should break a refusal backoff.
+      await startNextQueuedRunForAgent(agentId, true, !scope);
     }
   }
 
@@ -2471,8 +2480,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
   const declinedAgedClaimAt = new Map<string, number>();
 
   function noteDeclinedAgedClaim(run: QueuedRunCandidate, reason: string) {
+    recordQueueRefusal(db, run.id, reason);
     const now = Date.now();
     if (!hasQueuedRunAged(run, new Date(now))) return;
+    if (declinedAgedClaimAt.has(run.id)) return;
     declinedAgedClaimAt.set(run.id, now);
     logger.warn({ runId: run.id, agentId: run.agentId, companyId: run.companyId, reason,
       queuedForMs: now - run.createdAt.getTime() },
@@ -2622,7 +2633,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       }
       const policy = parseHeartbeatPolicy(agent);
       const runningCount = await countRunningRunsForAgent(agentId);
-      const availableSlots = Math.max(0, policy.maxConcurrentRuns - runningCount);
+      let availableSlots = Math.max(0, policy.maxConcurrentRuns - runningCount);
       if (availableSlots <= 0) return [];
 
       const queuedRuns = await listQueuedRunCandidates(agentId, cutoff);
@@ -2637,6 +2648,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       }))];
       const issueRows = queuedIssueIds.length > 0
         ? await db.select({ id: issues.id, status: issues.status, priority: issues.priority, updatedAt: issues.updatedAt,
+          projectId: issues.projectId,
           executionRunId: issues.executionRunId, createdByUserId: issues.createdByUserId }).from(issues)
           .where(and(eq(issues.companyId, agent.companyId), inArray(issues.id, queuedIssueIds)))
         : [];
@@ -2645,7 +2657,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const dispatcher = await queuedRunDispatcherForAgent(agent, queuedRuns, dependencyReadiness, issueById);
 
       const claimedRuns: Array<typeof heartbeatRuns.$inferSelect> = [];
-      const slots = { full: false };
+      const slots: { full: boolean; reason?: string } = { full: false };
+      const canicode = usesCanicode(agent);
+      if (canicode) {
+        const capacity = await canicodeCapacity(db, agent.defaultEnvironmentId);
+        if (!capacity?.available) return [];
+        availableSlots = Math.min(availableSlots, capacity.available);
+      }
       let claimAttempts = 0;
       const triedThisPass: string[] = [];
       for (let candidate = dispatcher.next(); candidate; candidate = dispatcher.next()) {
@@ -2656,6 +2674,16 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           void requestQueuedDispatch(agentId, { attachSetupRequest: false, retryRefused,
             continuesChain: true, triedRunIds: new Set([...triedRunIds, ...triedThisPass]) });
           break;
+        }
+        if (canicode && !candidate.startedAt) {
+          const issueId = readNonEmptyString(parseObject(candidate.contextSnapshot).issueId);
+          const projectId = issueId ? issueById.get(issueId)?.projectId ?? null : null;
+          const reason = await canicodeRoute(agent, projectId, candidate.id, issueId);
+          if (reason) {
+            noteDeclinedAgedClaim(candidate, reason);
+            backOffClaim(candidate, dispatcher.personRun(candidate), taskStamp);
+            continue;
+          }
         }
         const start = await reserveAutomaticRunStart(db, candidate, { personOrigin: dispatcher.personOrigin(candidate) });
         if (start.held) continue;
@@ -2669,6 +2697,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         }
         let claimed: typeof heartbeatRuns.$inferSelect | null;
         try {
+          slots.reason = undefined;
           claimed = await claimQueuedRun(queuedRun, companyAgents, deferredPostCommitEffects, deferredCancellations, slots);
         } catch (err) {
           await start.release();
@@ -2681,14 +2710,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             { err, runId: queuedRun.id, agentId: queuedRun.agentId, companyId: queuedRun.companyId },
             "queued heartbeat run claim was rejected; leaving it queued for the next recovery pass",
           );
-          noteDeclinedAgedClaim(candidate, err.message);
+          noteDeclinedAgedClaim(candidate, "claim_deferred");
           backOffClaim(candidate, dispatcher.personRun(candidate), taskStamp);
           continue;
         }
         if (!claimed) {
           await start.release();
           if (slots.full) break;
-          noteDeclinedAgedClaim(candidate, "claim_declined");
+          noteDeclinedAgedClaim(candidate, slots.reason ?? "claim_declined");
           backOffClaim(candidate, dispatcher.personRun(candidate), taskStamp);
           continue;
         }

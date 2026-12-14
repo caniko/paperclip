@@ -6,7 +6,10 @@ import {
   MAX_WINDOW_WEEKS,
   recoveryObservabilityService,
 } from "../services/recovery-observability.js";
-import { assertCompanyAccess } from "./authz.js";
+import { assertBoard, assertCompanyAccess } from "./authz.js";
+import { accessService } from "../services/access.js";
+import { issueReadSqlCondition } from "../services/authorization.js";
+import { workActivity } from "../services/work-activity.js";
 
 function parsePositiveNumber(
   value: unknown,
@@ -23,6 +26,22 @@ export function dashboardRoutes(db: Db) {
   const router = Router();
   const svc = dashboardService(db);
   const recoveryObservability = recoveryObservabilityService(db);
+  const access = accessService(db);
+
+  router.get("/companies/:companyId/work-activity", async (req, res) => {
+    assertBoard(req);
+    const companyId = req.params.companyId as string;
+    assertCompanyAccess(req, companyId);
+    const permission = await access.decide({
+      actor: req.actor, action: "company_scope:read", resource: { type: "company", companyId },
+    });
+    if (!permission.allowed) {
+      res.status(403).json({ error: "Company activity is outside this actor's authorization boundary" });
+      return;
+    }
+    res.set("Cache-Control", "private, no-store");
+    res.json(await workActivity(db, companyId, await issueReadSqlCondition(db, req.actor)));
+  });
 
   router.get("/companies/:companyId/dashboard", async (req, res) => {
     const companyId = req.params.companyId as string;

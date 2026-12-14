@@ -66,7 +66,9 @@ async function contenders(tx: Db, environmentId: string, runId: string) {
       sql`${issues.id}::text = coalesce(${heartbeatRuns.issueId}::text, ${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId')`))
     .leftJoin(environmentLeases, and(eq(environmentLeases.heartbeatRunId, heartbeatRuns.id),
       inArray(environmentLeases.status, ["active", "pending_cleanup"])))
-    .where(and(eq(agents.defaultEnvironmentId, environmentId), inArray(agents.status, ["idle", "running"]),
+    // Admission precedes the transition to running. A recoverable setup error
+    // must not exclude an otherwise invokable worker from its own reservation.
+    .where(and(eq(agents.defaultEnvironmentId, environmentId), inArray(agents.status, ["active", "idle", "running", "error"]),
       eq(heartbeatRuns.status, "running"), isNull(environmentLeases.id)));
   return { occupied: occupied.map(row => row.agentId), ready: ready.filter(row => row.projectId !== null), runId };
 }

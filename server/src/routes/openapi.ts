@@ -6748,6 +6748,15 @@ registry.registerPath({
 
 registry.registerPath({
   method: "get",
+  path: "/api/companies/{companyId}/work-activity",
+  tags: ["dashboard"],
+  summary: "Board only: visible issue queue, provider execution intervals and 14 UTC days of outcomes",
+  request: { params: z.object({ companyId: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden },
+});
+
+registry.registerPath({
+  method: "get",
   path: "/api/companies/{companyId}/dashboard",
   tags: ["dashboard"],
   summary: "Get dashboard data",

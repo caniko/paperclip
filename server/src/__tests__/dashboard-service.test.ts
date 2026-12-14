@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import { agents, companies, createDb, heartbeatRuns, issues } from "@paperclipai/db";
+import { agents, companies, createDb, environmentLeases, heartbeatRuns, issues } from "@paperclipai/db";
+import { eq } from "drizzle-orm";
+import { workActivity } from "../services/work-activity.js";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
@@ -48,6 +50,7 @@ describeEmbeddedPostgres("dashboard service", () => {
   }, 20_000);
 
   afterEach(async () => {
+    await db.delete(environmentLeases);
     await db.delete(heartbeatRuns);
     await db.delete(issues);
     await db.delete(agents);
@@ -56,6 +59,40 @@ describeEmbeddedPostgres("dashboard service", () => {
 
   afterAll(async () => {
     await tempDb?.cleanup();
+  });
+
+  it("counts admitted execution separately from setup, excludes inaccessible tasks and follows recovered retries", async () => {
+    const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), privateId = randomUUID();
+    const now = new Date("2026-03-15T12:00:00Z");
+    await db.insert(companies).values({ id: companyId, name: "Activity", issuePrefix: "ACT" });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Engineer", adapterType: "process" });
+    await db.insert(issues).values([
+      { id: issueId, companyId, title: "Work", status: "in_progress" },
+      { id: privateId, companyId, title: "Private", status: "done", completedAt: now },
+    ]);
+    const run = { agentId, companyId, issueId, scopeKind: "issue" as const, createdAt: now };
+    const parent = randomUUID(), admitted = randomUUID(), setup = randomUUID();
+    await db.insert(heartbeatRuns).values([
+      { ...run, id: parent, status: "failed", finishedAt: now },
+      { ...run, retryOfRunId: parent, status: "succeeded", finishedAt: now },
+      { ...run, id: admitted, status: "running" }, { ...run, id: setup, status: "running" },
+      { ...run, issueId: privateId, status: "succeeded", finishedAt: now },
+    ]);
+    await db.insert(environmentLeases).values([admitted, setup].map(heartbeatRunId => ({
+      companyId, heartbeatRunId, provider: "local", leasePolicy: "ephemeral", metadata: {
+        stopVerified: false, ...(heartbeatRunId === admitted ? { providerAdmittedAt: now.toISOString() } : {}),
+      },
+    })));
+    const data = await workActivity(db, companyId, eq(issues.id, issueId), now.getTime() + 30_000);
+    expect(data.days).toHaveLength(14);
+    expect(data.days.at(-1)).toMatchObject({ date: "2026-03-15", completed: 0, succeeded: 1, recovered: 1, failed: 0 });
+    expect(data.executions).toEqual([{ runId: admitted, agentId, issue: null, start: now.getTime(), end: null }]);
+    expect(data).toMatchObject({ state: "executing", completed: 0, reasons: { preparing: 1 } });
+    expect(data.agents).toMatchObject([{ id: agentId, succeeded: 1, failed: 1 }]);
+    await db.delete(environmentLeases);
+    await db.delete(heartbeatRuns);
+    const withoutRun = await workActivity(db, companyId, eq(issues.id, issueId), now.getTime());
+    expect(withoutRun).toMatchObject({ state: "blocked", ready: 0, reasons: { unassigned: 1 } });
   });
 
   it("selects distinct task cards before limiting and keeps taskless runs separate", async () => {

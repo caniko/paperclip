@@ -6,6 +6,7 @@ import { notifyRetainedNativeSessionCleanup } from "./retained-native-session-cl
 import { notifyChatInboundWakeNotices } from "./chat-inbound-wake-notice-notifications.js";
 import { notifyEnvironmentCleanup } from "./environment-cleanup-notifications.js";
 import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
+import { notifyQueuedRunDispatch } from "./run-dispatch-notifications.js";
 import { withoutCleanupVerification } from "./cleanup-verification-proof.js";
 import { ENVIRONMENT_LEASE_CONTROLLER_KEY, withEnvironmentLeaseController } from "./environment-lease-controller.js";
 import { atlasM3LeaseCanRelease } from "./environment-lease-release-state.js";
@@ -1939,6 +1940,11 @@ export function environmentService(db: Db) {
         .returning()
         .then((rows) => rows[0] ?? null);
         if (released) await clearRemoteWorkspaceLocationForReleasedLease({ db: tx, lease: toEnvironmentLease(released) });
+        // Atlas capacity is shared across companies. A slot can unblock a
+        // different company's queued run without a change to that task.
+        if (released?.metadata?.atlasM3 === true && released.releasedAt && !previous?.releasedAt) {
+          await notifyQueuedRunDispatch(tx);
+        }
         return released;
       });
       return row ? toEnvironmentLease(row) : null;

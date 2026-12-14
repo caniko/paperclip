@@ -66,6 +66,7 @@ export function readChatControlRecoveryAdmission(
   return value.phase;
 }
 const MAX_ANCESTRY = 64;
+const MAX_WORKSPACE_WAITS = 512;
 const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 function record(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value)
@@ -182,6 +183,39 @@ export async function readChatControlNativeParent(
     : { kind: "clear" };
 }
 
+// Only skip intermediate system retries which never reached a provider. The
+// original request (including the first wait) still goes through every gate.
+// One bounded traversal rather than four round trips per cancelled attempt.
+async function workspaceWaitParents(db: Db, scope: ChatControlRecoveryScope, parent: string) {
+  return db.execute<{ id: string; parent: string }>(sql`
+    with recursive chain(id, depth) as (
+      values (${parent}::uuid, 0)
+      union all
+      select r.retry_of_run_id, c.depth + 1
+      from chain c
+      join heartbeat_runs r on r.id = c.id
+      join agent_wakeup_requests w on w.id = r.wakeup_request_id
+        and w.company_id = r.company_id and w.agent_id = r.agent_id and w.run_id = r.id
+      where c.depth < ${MAX_WORKSPACE_WAITS}
+        and r.company_id = ${scope.companyId} and r.agent_id = ${scope.agentId}
+        and r.issue_id = ${scope.issueId} and (r.native_issue_id is null or r.native_issue_id = r.issue_id)
+        and r.context_snapshot->>'issueId' = r.issue_id::text
+        and r.status = 'cancelled' and r.error_code = 'workspace_busy'
+        and r.result_json->'executionRecovery' @> '{"kind":"workspace_wait","providerWorkStarted":false}'::jsonb
+        and r.result_json->'cancellation' @> '{"source":"control_plane","expected":true,"initiator":{"type":"system"}}'::jsonb
+        and r.invocation_source = 'automation' and r.scheduled_retry_reason = 'workspace_busy'
+        and w.source = 'automation' and w.requested_by_actor_type = 'system' and w.requested_by_actor_id is null
+        and w.reason = 'workspace_busy_retry' and w.payload->>'issueId' = r.issue_id::text
+        and w.payload->>'retryOfRunId' = r.retry_of_run_id::text
+        and not exists (select 1 from chat_actions a where a.id = w.id and a.company_id = w.company_id)
+        and not exists (select 1 from agent_wakeup_requests other where other.company_id = r.company_id
+          and other.run_id = r.id and other.id <> w.id)
+    )
+    select prev.id, next.id as parent from chain prev join chain next on next.depth = prev.depth + 1
+    order by prev.depth
+  `);
+}
+
 /** Historical stop evidence, never a grant to execute. A later explicit Board
  * cause breaks the ancestry; a chat-looking context string proves nothing.
  * lockConversation is used inside the caller's claim transaction. Close receipt
@@ -195,6 +229,7 @@ export async function readChatControlRecoveryStop(
   if (!Object.values(scope).every(id)) return { kind: "unresolved" };
   let runId = scope.sourceRunId;
   const seen = new Set<string>();
+  let remainingWaits = MAX_WORKSPACE_WAITS;
   for (let depth = 0; depth < MAX_ANCESTRY; depth++) {
     if (seen.has(runId)) return { kind: "unresolved" };
     seen.add(runId);
@@ -299,6 +334,14 @@ export async function readChatControlRecoveryStop(
       if (!automatic) return { kind: "clear" };
       if (id(run.retryOfRunId)) {
         runId = run.retryOfRunId;
+        if (wake.reason === "workspace_busy_retry" && remainingWaits > 0) {
+          for (const wait of await workspaceWaitParents(db, scope, runId)) {
+            if (wait.id !== runId || seen.has(runId) || --remainingWaits < 0)
+              return { kind: "unresolved" };
+            seen.add(runId);
+            runId = wait.parent;
+          }
+        }
         continue;
       }
       const [previous] = await db

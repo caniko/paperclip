@@ -1725,6 +1725,7 @@ export function heartbeatService(
     recoverActiveSessionGoals,
     recoverPendingSessionGoalActions,
   } = createHeartbeatScheduling(db, {
+    assignedWork: recovery.assignedWork,
     issuesSvc,
     enqueueWakeup,
     getRun,
