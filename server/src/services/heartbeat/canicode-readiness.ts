@@ -69,7 +69,7 @@ export async function canicodeRoute(agent: Parameters<typeof atlasAdmissionForAg
 export async function canicodeCapacity(db: Db, environmentId: string | null) {
   if (!environmentId) return null;
   const [row] = await db.select({ config: environments.config,
-    occupied: sql<number>`(select count(*)::int from ${environmentLeases} where ${environmentLeases.environmentId} = ${environments.id}
+    occupied: sql<number>`(select count(*)::int from ${environmentLeases} where ${environmentLeases.environmentId} = ${environmentId}
       and ${inArray(environmentLeases.status, ["active", "pending_cleanup"])})`,
   }).from(environments).where(and(eq(environments.id, environmentId), eq(environments.driver, "local"), eq(environments.status, "active")));
   if (!row) return null;

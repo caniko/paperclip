@@ -35,6 +35,7 @@ import { agentEnvironmentTestService } from "../services/agent-environment-test.
 import * as deployment from "../deployment/runtime.js";
 import * as environmentServices from "../services/environments.js";
 import * as atlas from "../services/heartbeat/atlas-execution.js";
+import { canicodeCapacity } from "../services/heartbeat/canicode-readiness.js";
 import { recheckHeldAtlasM3Lease, settleEnvironmentRunLease } from "../services/environment-run-lease-settlement.js";
 import { executionWorkspaceService } from "../services/execution-workspaces.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
@@ -424,6 +425,7 @@ describeEmbeddedPostgres("heartbeat local environment lifecycle", () => {
             stopVerified: false, atlasM3StopReceipt: receipt },
         }).returning();
         if (singleSlot) {
+          expect(await canicodeCapacity(db, environmentId)).toEqual({ total: 1, available: 0 });
           await expect(svc.acquireLease({
             companyId: waiter!.id, environmentId, maxConcurrentRuns: 1, atlasM3Workspace: await realpath(home),
           })).rejects.toBeInstanceOf(capacityExhausted
