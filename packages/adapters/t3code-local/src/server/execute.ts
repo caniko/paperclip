@@ -598,7 +598,11 @@ async function executeTurn(ctx: AdapterExecutionContext, runContext: string, aut
     }
   };
 
-  const addProject = () => runT3(["project", "add", cwd], { helper: "project-add", signal });
+  const addProject = (baseDir?: string) => {
+    const args = ["project", "add", cwd];
+    if (baseDir) args.push("--base-dir", baseDir);
+    return runT3(args, { helper: "project-add", signal });
+  };
 
   const startThread = async (): Promise<Attempt | null> => {
     if (pinned) return runTurn(null);
@@ -659,7 +663,12 @@ async function executeTurn(ctx: AdapterExecutionContext, runContext: string, aut
     if (canonicalT3Workspace(cwd, allowedRoots) !== cwd) {
       return configError(`Pinned ${pinnedProduct} workspace changed before project registration`);
     }
-    const registered = await addProject();
+    // In a linked worktree, Canicode's project CLI prefers .canicode-dev over CANICODE_HOME.
+    const projectHome = canicode ? env.CANICODE_HOME?.trim() : undefined;
+    if (canicode && !projectHome) {
+      return configError("Pinned Canicode requires an explicit CANICODE_HOME for project registration.");
+    }
+    const registered = await addProject(projectHome);
     if (signal?.aborted) return stoppedBeforeTurn();
     // a330e6230a reports an exact active duplicate as a tagged error, exit 1.
     const duplicate = registered.exitCode === 1 && [registered.stderr, registered.stdout].some(output =>
