@@ -378,6 +378,42 @@ describe("t3code_local execute", () => {
     expect(onProviderStopped).toHaveBeenCalledOnce();
   });
 
+  it.each([100, 125_000])("preserves the task and recovery decision with %i characters of evidence", async (length) => {
+    const env = await setup({ "thread start": [{ stdout: result({ status: "completed" }) }] });
+    const decision = { actionOutcome: "mixed", outcomeEvidence: "proof:" + "x".repeat(length), workspaceRepairEvidence: "repair record" };
+    const context = {
+      paperclipTaskMarkdown: "Keep both review gates.",
+      paperclipWake: {
+        reason: "issue_disposition_repair",
+        executionContinuation: {
+          version: 1, issueId: "issue-1", messages: [{ id: "comment-1", body: "Preserve my edits." }],
+          recoveryOutcomes: [{ recoveryActionId: "action-1", decision }],
+        },
+      },
+    };
+    const res = await execute(makeContext(env, { context }));
+    expect(res.exitCode).toBe(0);
+    const [call] = await env.calls();
+    expect(call.stdin!.length).toBeLessThanOrEqual(120_000);
+    for (const text of ["Keep both review gates.", "Preserve my edits.", "action-1", "mixed"]) {
+      expect(call.stdin).toContain(text);
+    }
+    expect(call.stdin!.includes("proof:")).toBe(length === 100);
+    expect(call.stdin!.includes("repair record")).toBe(length === 100);
+    expect(call.stdin!.includes('"contentOmitted":true')).toBe(length > 120_000);
+    expect(decision.outcomeEvidence.length).toBe(length + 6);
+  });
+
+  it("rejects an oversized brief before dispatch instead of truncating user input", async () => {
+    const env = await setup({});
+    const res = await execute(makeContext(env, { context: { paperclipTaskMarkdown: "a".repeat(120_001) } }));
+    expect(res).toMatchObject({
+      errorCode: "t3code_config_invalid",
+      executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+    });
+    expect(await env.calls()).toEqual([]);
+  });
+
   it("queues the message on the stored thread when the cwd matches", async () => {
     const env = await setup({ "thread send": [{ stdout: result({ threadId: "thr-old", status: "completed", reply: "ok" }) }] });
     const res = await execute(makeContext(env, {

@@ -51,6 +51,7 @@ import {
 const HELPER_TIMEOUT_SEC = 30;
 const STOP_POLL_MS = 1000;
 const ADMISSION_LIFETIME_SEC = 180;
+const T3_MESSAGE_LIMIT = 120_000;
 
 function admissionRequestId(runId: string): string {
   return /^[A-Za-z0-9_-]{1,128}$/.test(runId)
@@ -376,27 +377,47 @@ async function executeTurn(ctx: AdapterExecutionContext, runContext: string, aut
 
   const buildPrompt = async (resumed: boolean) => {
     await hydrateFreshSessionHandoff(ctx, { resumedSession: resumed });
-    const sections = selectPaperclipPromptSections(context, {
-      resumedSession: resumed,
-      includeCommunicationGuidance: false,
-    });
     const bootstrapPrompt = !resumed && bootstrapPromptTemplate.trim().length > 0
       ? renderTemplate(bootstrapPromptTemplate, templateData).trim()
       : "";
-    const renderedPrompt = (resumed && sections.wakePrompt.length > 0)
-      || isPaperclipRecoveryWakePayload(context.paperclipWake)
-      ? ""
-      : renderTemplate(promptTemplate, templateData);
-    return joinPromptSections([
-      runContext,
-      selectInitialCommunicationGuidance(context, { resumedSession: resumed }),
-      instructionsPrefix,
-      bootstrapPrompt,
-      sections.wakePrompt,
-      sections.taskContextNote,
-      sessionHandoffNote,
-      renderedPrompt,
-    ]);
+    const guidance = selectInitialCommunicationGuidance(context, { resumedSession: resumed });
+    const renderPrompt = (input: typeof context) => {
+      const { wakePrompt, taskContextNote } = selectPaperclipPromptSections(input, {
+        resumedSession: resumed,
+        includeCommunicationGuidance: false,
+      });
+      const renderedPrompt = (resumed && wakePrompt.length > 0)
+        || isPaperclipRecoveryWakePayload(input.paperclipWake)
+        ? ""
+        : renderTemplate(promptTemplate, templateData);
+      return joinPromptSections([
+        runContext,
+        guidance,
+        instructionsPrefix,
+        bootstrapPrompt,
+        wakePrompt,
+        taskContextNote,
+        sessionHandoffNote,
+        renderedPrompt,
+      ]);
+    };
+    const prompt = renderPrompt(context);
+    if (prompt.length <= T3_MESSAGE_LIMIT) return prompt;
+
+    // Keep every decision and its record ID. Only the stored proof bodies are
+    // optional on the wire; the brief, messages and approvals must stay intact.
+    const wake = parseObject(context.paperclipWake);
+    const continuation = parseObject(wake.executionContinuation);
+    if (!Array.isArray(continuation.recoveryOutcomes)) return prompt;
+    const recoveryOutcomes = continuation.recoveryOutcomes.map((outcome) => {
+      const { outcomeEvidence, workspaceRepairEvidence, ...decision } = parseObject(outcome.decision);
+      if (outcomeEvidence == null && workspaceRepairEvidence == null) return outcome;
+      return { ...outcome, decision: { ...decision, contentOmitted: true } };
+    });
+    return renderPrompt({
+      ...context,
+      paperclipWake: { ...wake, executionContinuation: { ...continuation, recoveryOutcomes } },
+    });
   };
 
   const runT3 = (args: string[], options: { helper?: string; stdin?: string; timeoutSec?: number; signal?: AbortSignal; onSpawn?: typeof onSpawn; onStdoutChunk?: (chunk: string) => void } = {}) =>
@@ -424,6 +445,10 @@ async function executeTurn(ctx: AdapterExecutionContext, runContext: string, aut
     if (signal?.aborted) return null;
     const prompt = await buildPrompt(Boolean(threadId));
     if (signal?.aborted) return null;
+    if (prompt.length > T3_MESSAGE_LIMIT) {
+      bootstrapError = `T3 Code message exceeds ${T3_MESSAGE_LIMIT} characters after recovery evidence compaction.`;
+      return null;
+    }
     const args = threadId
       ? ["thread", "send", threadId, "-", "--wait", "--json"]
       : [
