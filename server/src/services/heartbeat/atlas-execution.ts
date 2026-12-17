@@ -321,6 +321,21 @@ export async function assertAtlasLinkedWorktree(cwd: string, gitOwnerRoot: strin
   }
 }
 
+async function resolveAllowedAtlasCanicodePinnedBases(gitOwnerRoot: string, projectBase: string): Promise<Set<string>> {
+  const readGit = async (args: string[]) => {
+    const git = sanitizedWorkspaceGit(args);
+    const { stdout } = await execFileAsync("git", git.args, { cwd: gitOwnerRoot, env: git.env, timeout: 30_000 });
+    return stdout.trim();
+  };
+  const [base, heads] = await Promise.all([
+    readGit(["rev-parse", "--verify", "--end-of-options", `${projectBase}^{commit}`]),
+    readGit(["for-each-ref", "--format=%(objectname)", "refs/remotes/origin/auto/canicode-*"]),
+  ]);
+  const allowed = new Set([base]);
+  if (heads) for (const head of heads.split("\n")) allowed.add(head);
+  return allowed;
+}
+
 export async function resolveAtlasT3Workspace(
   db: Db, binding: AtlasT3CodeAdmission, issueId: string | null,
   workspaces: Pick<ReturnType<typeof executionWorkspaceService>, "getStoredById">,
@@ -421,16 +436,15 @@ export async function resolveAtlasT3Workspace(
   const projectBase = baseRef ?? source?.repoRef ?? null;
   const pinnedBase = issueSettings?.workspaceStrategy?.baseRef;
   if (pinnedBase != null) {
-    // A task can freeze the controller's local commit, never select another ref.
-    if (scope || !gitOwnerRoot || !projectBase || !/^[0-9a-f]{40}$/.test(pinnedBase) ||
+    if (!gitOwnerRoot || !projectBase || !/^[0-9a-f]{40}$/.test(pinnedBase) ||
         nativeProduct(binding.command, {}, binding.product) !== "canicode") {
       throw forbidden("Atlas M3 permits only its controller-allowed workspace without execution overrides");
     }
-    const git = sanitizedWorkspaceGit(["rev-parse", "--verify", "--end-of-options", `${projectBase}^{commit}`]);
-    const expected = worktree ? worktree.baseRef : (await execFileAsync("git", git.args, {
-      cwd: gitOwnerRoot, env: git.env, timeout: 30_000,
-    })).stdout.trim();
-    if (pinnedBase !== expected || (worktree && worktree.sourceIssueId !== issueId)) {
+    // Once bound, the issue's recorded base stays fixed even if the remote-tracking ref moves.
+    const allowed = worktree
+      ? pinnedBase === worktree.baseRef && worktree.sourceIssueId === issueId
+      : (await resolveAllowedAtlasCanicodePinnedBases(gitOwnerRoot, projectBase)).has(pinnedBase);
+    if (!allowed) {
       throw forbidden("Atlas M3 permits only its controller-allowed workspace without execution overrides");
     }
   }

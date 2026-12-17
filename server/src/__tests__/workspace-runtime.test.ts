@@ -37,6 +37,7 @@ import {
   ensurePersistedExecutionWorkspaceAvailable,
   ensureServerWorkspaceLinksCurrent,
   ensureRuntimeServicesForRun,
+  inspectManagedGitWorktreeBranch,
   listConfiguredRuntimeServiceEntries,
   normalizeAdapterManagedRuntimeServices,
   reconcilePersistedRuntimeServicesOnStartup,
@@ -1508,6 +1509,25 @@ process.stderr.write(${JSON.stringify(stderr)}, () => { process.exitCode = ${cod
       ["ls-remote", "--symref", "origin", "HEAD"],
     ]);
     expect(error.defaultBranch).toBeNull();
+  });
+
+  it("inspects a registered branch when the Git worktree list exceeds 256 KiB", async () => {
+    const repoRoot = await createTempRepo();
+    try {
+      const worktreePath = path.join(repoRoot, "linked");
+      await runGit(repoRoot, ["worktree", "add", "-b", "work", worktreePath]);
+      // Pad a real porcelain record without creating thousands of worktrees.
+      const lock = await readGit(worktreePath, ["rev-parse", "--git-path", "locked"]);
+      await fs.writeFile(lock, "x".repeat(256 * 1024));
+      const listing = await readGit(repoRoot, ["worktree", "list", "--porcelain"]);
+      expect(Buffer.byteLength(listing)).toBeGreaterThan(256 * 1024);
+
+      await expect(inspectManagedGitWorktreeBranch({
+        repoRoot, worktreePath, expectedBranchName: "work", sanitizeGitExecution: true,
+      })).resolves.toMatchObject({ valid: true, actualBranchName: "work", reasonCode: null });
+    } finally {
+      await fs.rm(repoRoot, { recursive: true, force: true });
+    }
   });
 
   it("rejects reusing an empty directory that only looks like a worktree because it sits inside the repo", async () => {

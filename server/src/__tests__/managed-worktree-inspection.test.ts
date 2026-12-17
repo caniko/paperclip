@@ -64,7 +64,7 @@ describe("managed worktree registration inspection", () => {
 
   it("fails closed on truncated output even if a matching registration was captured", async () => {
     const { root, repo, worktree } = await fixture();
-    await replaceListProbe(root, `process.stdout.write("x".repeat(300_000) + ${JSON.stringify(`\nworktree ${worktree}\n\n`)});`);
+    await replaceListProbe(root, `process.stdout.write("x".repeat(8 * 1024 * 1024) + ${JSON.stringify(`\nworktree ${worktree}\n\n`)});`);
     expect(await inspectManagedGitWorktreeBranch({ repoRoot: repo, worktreePath: worktree, expectedBranchName: "work" })).toMatchObject({
       valid: false, reasonCode: "git_inspection_failed", inspectionDiagnostic: { command: "worktree_list", failure: "output_truncated" },
     });

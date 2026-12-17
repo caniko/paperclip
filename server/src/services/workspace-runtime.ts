@@ -2951,7 +2951,12 @@ async function listLinkedGitWorktreePaths(repoRoot: string): Promise<
 > {
   let proc: Awaited<ReturnType<typeof executeProcess>>;
   try {
-    proc = await executeProcess({ command: "git", args: ["worktree", "list", "--porcelain"], cwd: repoRoot });
+    proc = await executeProcess({
+      command: "git",
+      args: ["worktree", "list", "--porcelain"],
+      cwd: repoRoot,
+      maxStdoutBytes: 8 * 1024 * 1024,
+    });
   } catch (error) {
     return { diagnostic: readManagedGitInspectionDiagnostic({
       command: "worktree_list", failure: "spawn_failed", errorCode: (error as NodeJS.ErrnoException)?.code,

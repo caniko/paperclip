@@ -671,6 +671,76 @@ describe.skipIf(!support.supported)("heartbeat environment selection boundary", 
     }
   });
 
+  it.each([false, true])("admits only current Canicode tips and preserves a bound issue's pin (scoped: %s)", async (scoped) => {
+    const { input, issue, project } = await fixture();
+    const { companyId, id: agentId } = input.agent;
+    const root = await realpath(await mkdtemp(join(home, "pinned-")));
+    const source = join(root, "repo"), parent = join(root, "assigned");
+    const branch = `paperclip-${issue.id}`, cwd = join(parent, branch);
+    const git = (...args: string[]) => execFileSync("git", args, {
+      cwd: source, encoding: "utf8", env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_SYSTEM: "/dev/null" },
+    }).trim();
+    const commit = (message: string) => {
+      git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit", "-qm", message, "--allow-empty");
+      return git("rev-parse", "HEAD");
+    };
+    await mkdir(source);
+    git("init", "-q", "--initial-branch=main");
+    const main = commit("Main");
+    git("update-ref", "refs/remotes/origin/main", main);
+    const other = commit("Unrelated tip");
+    git("update-ref", "refs/remotes/origin/auto/other", other);
+    git("update-ref", "refs/remotes/upstream/auto/canicode-other", other);
+    const pr = commit("Canicode PR");
+    const prRef = "refs/remotes/origin/auto/canicode-review";
+    const [workspace] = await db.insert(projectWorkspaces).values({
+      companyId, projectId: project.id, name: "Source", cwd: source, sourceType: "local_path", repoRef: "origin/main",
+    }).returning();
+    await db.update(projects).set({ executionWorkspacePolicy: {
+      enabled: true, defaultMode: "isolated_workspace", workspaceStrategy: { type: "git_worktree", worktreeParentDir: parent },
+    } }).where(eq(projects.id, project.id));
+    const binding = {
+      adapterType: "t3code_local", companyId, agentId, environmentId: randomUUID(), product: "canicode",
+      command: "/bin/canicode", baseDir: home, provider: "ohmypi", model: "model", allowedWorkspaceRoots: [root],
+      ...(scoped ? { assignedWorktrees: { projectId: project.id, issueIds: [issue.id], source, parent } } : {}),
+    } as const;
+    const pin = (baseRef: string) => db.update(issues).set({
+      status: "in_progress", projectWorkspaceId: workspace.id,
+      executionWorkspaceSettings: { mode: "isolated_workspace", workspaceStrategy: { type: "git_worktree", baseRef } },
+    }).where(eq(issues.id, issue.id));
+    const resolve = () => resolveAtlasT3Workspace(db, binding, issue.id, executionWorkspaceService(db));
+    const denied = "Atlas M3 permits only its controller-allowed workspace without execution overrides";
+    await instanceSettingsService(db).updateExperimental({ enableIsolatedWorkspaces: true });
+    try {
+      await pin(main);
+      await expect(resolve()).resolves.toMatchObject({ identity: { baseRef: main } });
+      git("update-ref", prRef, pr);
+      for (const invalid of [other, "origin/auto/canicode-review", "--all"]) {
+        await pin(invalid);
+        await expect(resolve()).rejects.toThrow(denied);
+      }
+      await pin(pr);
+      await expect(resolve()).resolves.toMatchObject({ identity: { baseRef: pr } });
+      git("update-ref", "-d", prRef);
+      await expect(resolve()).rejects.toThrow(denied);
+
+      git("worktree", "add", "-qb", branch, cwd, pr);
+      const [tree] = await db.insert(executionWorkspaces).values({
+        companyId, projectId: project.id, projectWorkspaceId: workspace.id, sourceIssueId: issue.id, name: branch,
+        mode: "isolated_workspace", strategyType: "git_worktree", providerType: "git_worktree", cwd, baseRef: pr,
+      }).returning();
+      await db.update(issues).set({ executionWorkspaceId: tree.id }).where(eq(issues.id, issue.id));
+      await expect(resolve()).resolves.toMatchObject({ identity: { cwd, baseRef: pr } });
+      await pin(main);
+      await expect(resolve()).rejects.toThrow(denied);
+      await pin(pr);
+      await db.update(executionWorkspaces).set({ sourceIssueId: null }).where(eq(executionWorkspaces.id, tree.id));
+      await expect(resolve()).rejects.toThrow(scoped ? "does not belong to this assignment" : denied);
+    } finally {
+      await instanceSettingsService(db).updateExperimental({ enableIsolatedWorkspaces: false });
+    }
+  });
+
   it("resolves the worktree parent against the Git owner and rejects an out-of-root owner before lease reservation", async () => {
     const { input, issue, project } = await fixture();
     await instanceSettingsService(db).updateExperimental({ enableIsolatedWorkspaces: true });
